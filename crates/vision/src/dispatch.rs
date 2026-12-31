@@ -678,6 +678,8 @@ pub fn detect_duty_action_charges_for_candidates(
                 state: IconAvailabilityState::Disabled,
                 v_ratio: last_assess.v_ratio,
                 chroma_ratio: last_assess.chroma_ratio,
+                state_gain: last_assess.state_gain,
+                veil_alpha: last_assess.veil_alpha,
                 confidence: min_conf_disabled,
             }
         } else if any_ref && all_bright {
@@ -685,6 +687,8 @@ pub fn detect_duty_action_charges_for_candidates(
                 state: IconAvailabilityState::Bright,
                 v_ratio: last_assess.v_ratio,
                 chroma_ratio: last_assess.chroma_ratio,
+                state_gain: last_assess.state_gain,
+                veil_alpha: last_assess.veil_alpha,
                 confidence: min_conf_bright,
             }
         } else {

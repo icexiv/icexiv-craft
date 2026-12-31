@@ -71,13 +71,17 @@ pub use gcd_detector::{
     HotbarGcdSlot, measure_slot_inner_mean_v, unconditional_action_cp_cost,
 };
 pub use icon_availability::{
-    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityAssessment,
-    IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma, IconSampleRegion,
-    IconSampleRegionKind, IconShippedReference, IconSignalSample, MIN_OPAQUE_ALPHA_FOR_COLD_START,
+    BRIGHT_REFERENCE_GAIN_DARK_REJECT_MIN, BRIGHT_REFERENCE_GAIN_MAX, BRIGHT_REFERENCE_GAIN_MIN,
+    DISABLED_HYSTERESIS_MAX_GAIN, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
+    IconAvailabilityAssessment, IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma,
+    IconSampleRegion, IconSampleRegionKind, IconShippedReference, IconSignalSample,
+    MAX_BASELINE_UPDATE_VEIL_ALPHA, MAX_SLOPE_DIVERGENCE_REL, MAX_VEIL_ALPHA,
+    MIN_BASELINE_UPDATE_SHIPPED_GAIN, MIN_DV_FOR_RANGE_SLOPE, MIN_OPAQUE_ALPHA_FOR_COLD_START,
     SPECIALIST_AVAILABILITY_ACTIONS, SpecialistActionAvailability, SpecialistHotbarSlot,
-    classify_icon_against_baseline, classify_icon_cold_start, rects_overlap,
+    WHITE_VEIL_REF_V, classify_icon_against_baseline, classify_icon_cold_start, rects_overlap,
     sample_icon_luminance_chroma, sample_icon_signal, sample_region_within_frame,
-    shipped_icon_reference, shipped_job_invariant_hotbar_bright_v,
+    sanitize_bright_reference_gain, shipped_icon_reference, shipped_job_invariant_hotbar_bright_v,
+    update_self_baseline_guarded,
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
 pub use reader::{

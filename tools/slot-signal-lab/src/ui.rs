@@ -1424,10 +1424,10 @@ fn draw_top_telemetry_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) 
 
             draw_vsep(ui, 118.0, p.border);
 
-            // Column B: Ratios & Gain
+            // Column B: De-veiled State Gain & Ratios
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("相对比值与增益")
+                    egui::RichText::new("去白膜增益与比值")
                         .size(11.0)
                         .strong()
                         .color(p.text_muted),
@@ -1437,6 +1437,21 @@ fn draw_top_telemetry_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) 
                     .num_columns(2)
                     .spacing([10.0, 2.0])
                     .show(ui, |ui| {
+                        let g_hat = r.and_then(|v| v.g_hat);
+                        let g_col = match g_hat {
+                            Some(g) if g <= 0.65 => p.state_disabled,
+                            Some(g) if g >= 0.80 => p.trace_g_hat,
+                            Some(_) => p.state_unknown,
+                            None => p.text_muted,
+                        };
+                        metric_row(ui, "g_hat (状态)", fmt_opt_f32(g_hat, 3), g_col, p);
+                        let alpha_hat = r.and_then(|v| v.alpha_hat);
+                        let a_col = if alpha_hat.is_some_and(|a| a > 0.06) {
+                            p.trace_alpha_hat
+                        } else {
+                            p.text
+                        };
+                        metric_row(ui, "alpha_hat (白膜)", fmt_opt_f32(alpha_hat, 3), a_col, p);
                         metric_row(
                             ui,
                             "v_ratio",
@@ -1453,20 +1468,6 @@ fn draw_top_telemetry_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) 
                         );
                         metric_row(
                             ui,
-                            "p90_v_ratio",
-                            fmt_opt_f32(r.and_then(|v| v.p90_v_ratio), 3),
-                            p.trace_p90_v_ratio,
-                            p,
-                        );
-                        metric_row(
-                            ui,
-                            "p90_c_ratio",
-                            fmt_opt_f32(r.and_then(|v| v.p90_chroma_ratio), 3),
-                            p.trace_p90_chroma_ratio,
-                            p,
-                        );
-                        metric_row(
-                            ui,
                             "ref_gain",
                             fmt_opt_f32(r.and_then(|v| v.bright_reference_gain), 3),
                             p.text,
@@ -1479,7 +1480,7 @@ fn draw_top_telemetry_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) 
                         } else {
                             p.text
                         };
-                        metric_row(ui, "alpha", alpha_str, alpha_col, p);
+                        metric_row(ui, "HUD alpha", alpha_str, alpha_col, p);
                     });
             });
 
@@ -1637,10 +1638,10 @@ fn draw_top_telemetry_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) 
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "V={:.2} p10={:.2} rV={}",
+                                        "g={} a={} V={:.2}",
+                                        fmt_opt_f32(cmp.ratios.g_hat, 2),
+                                        fmt_opt_f32(cmp.ratios.alpha_hat, 2),
                                         cmp.sample.mean_v,
-                                        cmp.sample.p10_v,
-                                        fmt_opt_f32(cmp.ratios.v_ratio, 2)
                                     ))
                                     .family(egui::FontFamily::Monospace)
                                     .size(10.5)
@@ -1994,15 +1995,15 @@ fn draw_oscilloscope_card(ui: &mut egui::Ui, state: &mut LabState, p: Palette) {
 
         ui.add_space(6.0);
 
-        // --- Plot 2: Ratios & Chroma (0.00..=1.40) ---
+        // --- Plot 2: De-veiled State Gain, Veil Alpha & Ratios (0.00..=1.40) ---
         draw_plot_header(
             ui,
-            "图 2 · 比值与鲜艳度 (0.00–1.40)",
+            "图 2 · 去白膜增益与比值 (0.00–1.40)",
             &[
+                ("g_hat (增益)", p.trace_g_hat, false),
+                ("alpha_hat (白膜)", p.trace_alpha_hat, false),
                 ("v_ratio", p.trace_v_ratio, false),
                 ("chroma_ratio", p.trace_chroma_ratio, false),
-                ("p90_v_ratio", p.trace_p90_v_ratio, false),
-                ("p90_c_ratio", p.trace_p90_chroma_ratio, false),
                 ("base.chroma", p.trace_baseline_chroma, true),
             ],
             None,
@@ -2095,8 +2096,15 @@ fn draw_crosshair_readout_strip(
                     };
                     ui.label(mono(format!("t={:.1}s", pt.elapsed_s), p.text));
                     ui.label(mono(format!("V={:.3}", pt.sample.mean_v), p.trace_mean_v));
-                    ui.label(mono(format!("p90V={:.3}", pt.sample.p90_v), p.trace_p90_v));
                     ui.label(mono(format!("p10V={:.3}", pt.sample.p10_v), p.trace_p10_v));
+                    ui.label(mono(
+                        format!("g_hat={}", fmt_opt_f32(pt.ratios.g_hat, 3)),
+                        p.trace_g_hat,
+                    ));
+                    ui.label(mono(
+                        format!("alpha_hat={}", fmt_opt_f32(pt.ratios.alpha_hat, 3)),
+                        p.trace_alpha_hat,
+                    ));
                     ui.label(mono(
                         format!("rV={}", fmt_opt_f32(pt.ratios.v_ratio, 3)),
                         p.trace_v_ratio,
@@ -2104,14 +2112,6 @@ fn draw_crosshair_readout_strip(
                     ui.label(mono(
                         format!("rC={}", fmt_opt_f32(pt.ratios.chroma_ratio, 3)),
                         p.trace_chroma_ratio,
-                    ));
-                    ui.label(mono(
-                        format!("rp90V={}", fmt_opt_f32(pt.ratios.p90_v_ratio, 3)),
-                        p.trace_p90_v_ratio,
-                    ));
-                    ui.label(mono(
-                        format!("rp90C={}", fmt_opt_f32(pt.ratios.p90_chroma_ratio, 3)),
-                        p.trace_p90_chroma_ratio,
                     ));
                     let (fg, bg) = state_badge_colors(pt.raw_assessment.state, p);
                     pill_badge(
@@ -2446,12 +2446,12 @@ fn draw_ratio_plot(
         );
     }
 
-    // Threshold dashed reference lines (0.65 disabled max, 0.78 bright min)
+    // Threshold dashed reference lines (0.65 disabled max, 0.80 bright min)
     let cfg = IconAvailabilityConfig::default();
     let y_dis = to_y(cfg.disabled_v_ratio_max);
     let y_bri = to_y(cfg.bright_v_ratio_min);
 
-    // Subtle shaded hysteresis band between 0.65 and 0.78
+    // Subtle shaded hysteresis band between 0.65 and 0.80
     let hyst_rect = egui::Rect::from_min_max(
         egui::pos2(plot.min.x + 1.0, y_bri),
         egui::pos2(plot.max.x - 1.0, y_dis),
@@ -2482,7 +2482,7 @@ fn draw_ratio_plot(
         4.0,
     );
 
-    // Left-aligned crisp threshold badges (placed cleanly in the open 0.65/0.78 corridor on the left)
+    // Left-aligned crisp threshold badges (placed cleanly in the open 0.65/0.80 corridor on the left)
     draw_threshold_label(
         &painter,
         egui::pos2(plot.min.x + 6.0, y_bri - 3.0),
@@ -2516,7 +2516,7 @@ fn draw_ratio_plot(
         }
     }
 
-    // Curves inside plot clip
+    // Curves inside plot clip (g_hat and alpha_hat drawn last on top with bold strokes)
     let plot_painter = ui.painter_at(plot.shrink(1.0));
     draw_opt_series(
         &plot_painter,
@@ -2525,28 +2525,8 @@ fn draw_ratio_plot(
         to_x,
         to_y,
         p.trace_baseline_chroma,
-        1.5,
+        1.4,
         true,
-    );
-    draw_opt_series(
-        &plot_painter,
-        points,
-        |pt| pt.ratios.p90_chroma_ratio,
-        to_x,
-        to_y,
-        p.trace_p90_chroma_ratio,
-        1.5,
-        false,
-    );
-    draw_opt_series(
-        &plot_painter,
-        points,
-        |pt| pt.ratios.p90_v_ratio,
-        to_x,
-        to_y,
-        p.trace_p90_v_ratio,
-        1.7,
-        false,
     );
     draw_opt_series(
         &plot_painter,
@@ -2554,8 +2534,8 @@ fn draw_ratio_plot(
         |pt| pt.ratios.chroma_ratio,
         to_x,
         to_y,
-        p.trace_chroma_ratio,
-        1.9,
+        p.trace_chroma_ratio.gamma_multiply(0.85),
+        1.5,
         false,
     );
     draw_opt_series(
@@ -2564,8 +2544,28 @@ fn draw_ratio_plot(
         |pt| pt.ratios.v_ratio,
         to_x,
         to_y,
-        p.trace_v_ratio,
-        2.1,
+        p.trace_v_ratio.gamma_multiply(0.85),
+        1.5,
+        false,
+    );
+    draw_opt_series(
+        &plot_painter,
+        points,
+        |pt| pt.ratios.alpha_hat,
+        to_x,
+        to_y,
+        p.trace_alpha_hat,
+        2.0,
+        false,
+    );
+    draw_opt_series(
+        &plot_painter,
+        points,
+        |pt| pt.ratios.g_hat,
+        to_x,
+        to_y,
+        p.trace_g_hat,
+        2.3,
         false,
     );
 

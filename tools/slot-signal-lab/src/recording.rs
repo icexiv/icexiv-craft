@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use image::{ImageFormat, RgbaImage};
 
-use crate::model::{SignalSamplePoint, SlotDescriptor};
+use crate::model::{SignalSamplePoint, SingleSlotTracker, SlotDescriptor};
 
 /// Default recording path inside the OS temp directory (never touches `~/.config/icexiv-craft-helper`).
 pub fn default_recording_path() -> PathBuf {
@@ -126,6 +126,11 @@ pub fn load_jsonl_recording(path: &Path) -> Result<LoadedRecording> {
         anyhow::bail!("JSONL 文件 {} 中没有有效采样帧", path.display());
     }
 
+    // Backwards-compatible offline recomputation: legacy JSONL recordings without `g_hat` /
+    // `alpha_hat` are replayed through the current de-veiling tracker so offline inspection shows
+    // live `g_hat`, `alpha_hat`, unpoisoned `self_baseline`, and updated states.
+    recompute_legacy_recording_if_needed(&mut points);
+
     Ok(LoadedRecording {
         path: path.to_path_buf(),
         points,
@@ -134,6 +139,63 @@ pub fn load_jsonl_recording(path: &Path) -> Result<LoadedRecording> {
         compare_slot,
         latest_crop,
     })
+}
+
+/// Recompute `g_hat`, `alpha_hat`, `self_baseline`, and states for legacy recordings that predate
+/// the physical de-veiling model (i.e. when no frame carries `ratios.g_hat` / `state_gain`).
+pub fn recompute_legacy_recording_if_needed(points: &mut [SignalSamplePoint]) -> bool {
+    let has_deveil_fields = points
+        .iter()
+        .any(|p| p.ratios.g_hat.is_some() || p.raw_assessment.state_gain.is_some());
+    if has_deveil_fields {
+        return false;
+    }
+
+    let mut primary_tracker = SingleSlotTracker::default();
+    let mut compare_tracker = SingleSlotTracker::default();
+    let mut last_primary_key = None;
+    let mut last_compare_key = None;
+
+    for pt in points.iter_mut() {
+        if last_primary_key != Some(pt.slot.key) {
+            primary_tracker.reset();
+            last_primary_key = Some(pt.slot.key);
+        }
+        let pri_sig = pt.sample.to_icon_signal();
+        let pri_out = primary_tracker.observe(
+            &pt.slot,
+            pri_sig,
+            pt.ratios.bright_reference_gain,
+            pt.gcd_active,
+        );
+        pt.ratios = pri_out.ratios;
+        pt.self_baseline = pri_out.self_baseline;
+        pt.shipped_bright = pri_out.shipped_bright;
+        pt.raw_assessment = pri_out.raw_assessment;
+        pt.debounced_state = pri_out.debounced_state;
+        pt.debounce_streak = pri_out.debounce_streak;
+        pt.basis = pri_out.basis;
+
+        if let Some(ref mut cmp) = pt.compare {
+            if last_compare_key != Some(cmp.slot.key) {
+                compare_tracker.reset();
+                last_compare_key = Some(cmp.slot.key);
+            }
+            let cmp_sig = cmp.sample.to_icon_signal();
+            let cmp_out = compare_tracker.observe(
+                &cmp.slot,
+                cmp_sig,
+                cmp.ratios.bright_reference_gain,
+                pt.gcd_active,
+            );
+            cmp.ratios = cmp_out.ratios;
+            cmp.self_baseline = cmp_out.self_baseline;
+            cmp.raw_state = cmp_out.raw_assessment.state;
+            cmp.raw_confidence = cmp_out.raw_assessment.confidence;
+            cmp.debounced_state = cmp_out.debounced_state;
+        }
+    }
+    true
 }
 
 /// Encode a small RGBA slot crop as a compact PNG + RFC 4648 base64 string.
@@ -300,10 +362,13 @@ mod tests {
                 p90_v_ratio: Some(1.0),
                 p90_chroma_ratio: Some(1.0),
                 bright_reference_gain: Some(1.02),
+                g_hat: Some(1.0),
+                alpha_hat: Some(0.0),
             },
             self_baseline: Some(IconLuminanceChroma {
                 mean_v: 0.640,
                 p90_v: 0.960,
+                p10_v: 0.145,
                 mean_chroma: 0.193,
                 p90_chroma: 0.451,
                 sample_count: 1575,
@@ -311,6 +376,7 @@ mod tests {
             shipped_bright: Some(IconLuminanceChroma {
                 mean_v: 0.6405,
                 p90_v: 0.9647,
+                p10_v: 0.1294,
                 mean_chroma: 0.1927,
                 p90_chroma: 0.4549,
                 sample_count: 1575,
@@ -319,6 +385,8 @@ mod tests {
                 state: IconAvailabilityState::Bright,
                 v_ratio: Some(1.0),
                 chroma_ratio: Some(1.0),
+                state_gain: Some(1.0),
+                veil_alpha: Some(0.0),
                 confidence: 0.96,
             },
             debounced_state: IconAvailabilityState::Bright,
@@ -342,6 +410,8 @@ mod tests {
                     p90_v_ratio: Some(1.0),
                     p90_chroma_ratio: Some(1.0),
                     bright_reference_gain: Some(1.02),
+                    g_hat: Some(1.0),
+                    alpha_hat: Some(0.0),
                 },
                 self_baseline: None,
                 raw_state: IconAvailabilityState::Bright,
@@ -390,6 +460,103 @@ mod tests {
         let decoded_crop = loaded.latest_crop.expect("decoded crop");
         assert_eq!(decoded_crop.dimensions(), (16, 16));
         assert_eq!(decoded_crop.get_pixel(4, 5).0, [255, 255, 255, 255]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_jsonl_without_g_hat_or_alpha_hat_recomputes_deveil_metrics_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "slot-signal-lab-legacy-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("legacy.jsonl");
+        let _ = fs::remove_file(&path);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Legacy schema v1 lines (without g_hat / alpha_hat / state_gain / veil_alpha / p10_v in self_baseline)
+        // covering pre-craft dark (gain=0.55), bright, bright+hover, and dark+hover.
+        let mk_line = |seq: u64,
+                       t: f64,
+                       gain: f32,
+                       v: f32,
+                       p90: f32,
+                       p10: f32,
+                       c: f32,
+                       p90c: f32| {
+            format!(
+                concat!(
+                    r#"{{"schema_version":1,"seq":{seq},"timestamp_ms":1700000000000,"elapsed_s":{t},"source":"live","#,
+                    r#""slot":{{"key":{{"bar":3,"slot":5,"is_duty_action":false}},"job":"Wvr","action":"CarefulObservation","action_name":"设计变动","shortcut":"B","alpha":255,"rect":{{"x":0.0,"y":0.0,"width":60.0,"height":60.0}},"region_kind":"HotbarInner","hud_visible":true}},"#,
+                    r#""sample":{{"mean_v":{v},"p90_v":{p90},"p10_v":{p10},"mean_chroma":{c},"p90_chroma":{p90c},"chroma_over_v":0.3,"sample_count":1050}},"#,
+                    r#""ratios":{{"v_ratio":1.0,"chroma_ratio":1.0,"p90_v_ratio":1.0,"p90_chroma_ratio":1.0,"bright_reference_gain":{gain}}},"#,
+                    r#""self_baseline":{{"mean_v":{v},"p90_v":{p90},"mean_chroma":{c},"p90_chroma":{p90c},"sample_count":1050}},"#,
+                    r#""shipped_bright":{{"mean_v":0.6405,"p90_v":0.9647,"mean_chroma":0.1927,"p90_chroma":0.4549,"sample_count":1575}},"#,
+                    r#""raw_assessment":{{"state":"Bright","v_ratio":1.0,"chroma_ratio":1.0,"confidence":0.97}},"#,
+                    r#""debounced_state":"Bright","debounce_streak":3,"gcd_active":false,"basis":"self_baseline"}}"#
+                ),
+                seq = seq,
+                t = t,
+                v = v,
+                p90 = p90,
+                p10 = p10,
+                c = c,
+                p90c = p90c,
+                gain = gain,
+            )
+        };
+
+        let lines = [
+            // 0: pre-craft dark with bogus 0.55 gain -> must recompute as Disabled, self_baseline = None
+            mk_line(1, 0.1, 0.55, 0.3202, 0.4902, 0.0784, 0.1049, 0.2510),
+            // 1: normal bright -> Bright, establishes self_baseline
+            mk_line(2, 0.2, 0.9794, 0.6305, 0.9490, 0.1569, 0.2099, 0.5020),
+            // 2: bright + hover -> Bright, alpha_hat ≈ 0.26, self_baseline unchanged
+            mk_line(3, 0.3, 0.9794, 0.7265, 0.9608, 0.3725, 0.1573, 0.3765),
+            // 3: dark + hover -> Disabled, g_hat ≈ 0.52, alpha_hat ≈ 0.26
+            mk_line(4, 0.4, 0.9794, 0.4961, 0.6235, 0.3137, 0.0797, 0.1922),
+        ];
+        fs::write(&path, lines.join("\n") + "\n").expect("write legacy jsonl");
+
+        let loaded = load_jsonl_recording(&path).expect("load legacy jsonl");
+        assert_eq!(loaded.points.len(), 4);
+
+        // Frame 0: pre-craft dark -> Disabled, no baseline poisoning
+        assert_eq!(
+            loaded.points[0].raw_assessment.state,
+            IconAvailabilityState::Disabled
+        );
+        assert!(loaded.points[0].self_baseline.is_none());
+        assert!(loaded.points[0].ratios.g_hat.expect("g_hat") < 0.60);
+
+        // Frame 1: clean bright -> Bright, establishes baseline
+        assert_eq!(
+            loaded.points[1].raw_assessment.state,
+            IconAvailabilityState::Bright
+        );
+        let base_v = loaded.points[1].self_baseline.expect("baseline").mean_v;
+        assert!((base_v - 0.6305).abs() < 1e-3);
+
+        // Frame 2: bright + hover -> Bright, alpha_hat ≈ 0.26, baseline untouched
+        assert_eq!(
+            loaded.points[2].raw_assessment.state,
+            IconAvailabilityState::Bright
+        );
+        assert!(loaded.points[2].ratios.alpha_hat.expect("alpha") > 0.20);
+        assert!((loaded.points[2].self_baseline.expect("baseline").mean_v - base_v).abs() < 1e-5);
+
+        // Frame 3: disabled + hover -> Disabled, g_hat ≈ 0.52, alpha_hat ≈ 0.26
+        assert_eq!(
+            loaded.points[3].raw_assessment.state,
+            IconAvailabilityState::Disabled
+        );
+        let g3 = loaded.points[3].ratios.g_hat.expect("g_hat");
+        let a3 = loaded.points[3].ratios.alpha_hat.expect("alpha_hat");
+        assert!(g3 > 0.45 && g3 < 0.60, "expected g_hat ≈ 0.52, got {g3}");
+        assert!(
+            a3 > 0.20 && a3 < 0.32,
+            "expected alpha_hat ≈ 0.26, got {a3}"
+        );
 
         let _ = fs::remove_file(&path);
     }

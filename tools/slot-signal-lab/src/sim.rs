@@ -40,10 +40,10 @@ impl SimPhase {
     pub const fn label_cn(self) -> &'static str {
         match self {
             Self::BrightNormal => "阶段1 · 正常亮态",
-            Self::BrightHoverPoison => "阶段2 · 亮态悬停毒化",
-            Self::BrightAfterPoison => "阶段3 · 悬停离开回归",
+            Self::BrightHoverPoison => "阶段2 · 亮态悬停 (去白膜)",
+            Self::BrightAfterPoison => "阶段3 · 悬停离开 (零漂移)",
             Self::DisabledNormal => "阶段4 · 无悬停 0.50× 置灰",
-            Self::DisabledHoverLift => "阶段5 · 置灰悬停抬升",
+            Self::DisabledHoverLift => "阶段5 · 置灰悬停 (稳态判暗)",
         }
     }
 }
@@ -464,13 +464,13 @@ pub fn synthesize_slot_icon_crop(
                 }
             }
 
-            // Apply additive white mouse-hover glow inside the frame border (matches FFXIV DX11
-            // hover sheen: lifts dark floor p10_v & mean_v sharply while preserving midtone chroma)
+            // Apply linear affine white mouse-hover veil inside the frame border matching real
+            // FFXIV DX11 hover blending: I_obs = (1 - alpha) * (g * I_0) + alpha * W (W ≈ 250/255).
             if veil > 0.001 && x >= 3 && y >= 3 && x < size - 3 && y < size - 3 {
-                let sheen = (1.0 - (fy / size as f32) * 0.14).clamp(0.80, 1.0);
-                let add = (veil * sheen * 255.0).clamp(0.0, 105.0);
+                let sheen = (1.0 - (fy / size as f32) * 0.08).clamp(0.90, 1.0);
+                let eff_alpha = (veil * sheen).clamp(0.0, 0.50);
                 for c in &mut rgb {
-                    *c = (*c + add).clamp(0.0, 255.0);
+                    *c = (*c * (1.0 - eff_alpha) + 250.0 * eff_alpha).clamp(0.0, 255.0);
                 }
             }
 
@@ -534,7 +534,7 @@ mod tests {
     use crate::model::SingleSlotTracker;
 
     #[test]
-    fn sim_multi_phase_demonstrates_hover_poisoning_and_50pct_dimming() {
+    fn sim_multi_phase_deveiling_prevents_hover_poisoning_and_preserves_disabled_hover() {
         let slots = sim_slot_catalog(DoHJob::Wvr);
         let primary = &slots[0];
         let compare = &slots[1];
@@ -554,7 +554,7 @@ mod tests {
             points.push(pt);
         }
 
-        // Phase 1 (t=4s): normal bright, low p10_v dark floor
+        // Phase 1 (t=4s): normal bright, low p10_v dark floor, g_hat ≈ 1.0, alpha_hat ≈ 0.0
         let p_bright = &points[40];
         assert_eq!(p_bright.raw_assessment.state, IconAvailabilityState::Bright);
         assert_eq!(p_bright.debounced_state, IconAvailabilityState::Bright);
@@ -563,33 +563,43 @@ mod tests {
             "normal bright p10_v={}",
             p_bright.sample.p10_v
         );
+        assert!(p_bright.ratios.g_hat.expect("g_hat") >= 0.90);
+        assert!(p_bright.ratios.alpha_hat.expect("alpha_hat") <= 0.06);
 
-        // Phase 2 (t=12s): bright hover lifts p10_v and poisons self_baseline upward
+        // Phase 2 (t=12s): bright hover lifts p10_v & alpha_hat, stays Bright, ZERO baseline drift!
         let p_bhover = &points[120];
+        assert_eq!(p_bhover.raw_assessment.state, IconAvailabilityState::Bright);
+        assert_eq!(p_bhover.debounced_state, IconAvailabilityState::Bright);
         assert!(
-            p_bhover.sample.p10_v > p_bright.sample.p10_v + 0.15,
+            p_bhover.sample.p10_v > p_bright.sample.p10_v + 0.12,
             "bright hover must lift p10_v: normal={}, hover={}",
             p_bright.sample.p10_v,
             p_bhover.sample.p10_v
         );
-        let base_normal = p_bright.self_baseline.expect("normal baseline").mean_v;
-        let base_poisoned = p_bhover.self_baseline.expect("poisoned baseline").mean_v;
         assert!(
-            base_poisoned > base_normal + 0.05,
-            "bright hover must pull self_baseline upward: {base_normal} -> {base_poisoned}"
+            p_bhover.ratios.alpha_hat.expect("alpha_hat") > 0.16,
+            "bright hover must register alpha_hat: {:?}",
+            p_bhover.ratios.alpha_hat
+        );
+        let base_normal = p_bright.self_baseline.expect("normal baseline").mean_v;
+        let base_during_hover = p_bhover.self_baseline.expect("hover baseline").mean_v;
+        assert!(
+            (base_during_hover - base_normal).abs() < 0.015,
+            "bright hover must NOT poison self_baseline: {base_normal} -> {base_during_hover}"
         );
 
         // Phase 4 (t=24s): clean 0.50x disabled
         let p_dim = &points[240];
         assert_eq!(p_dim.raw_assessment.state, IconAvailabilityState::Disabled);
         assert_eq!(p_dim.debounced_state, IconAvailabilityState::Disabled);
+        assert!(p_dim.ratios.g_hat.expect("g_hat") <= 0.58);
         assert!(
             p_dim.sample.p10_v < 0.18,
             "clean disabled p10_v={}",
             p_dim.sample.p10_v
         );
 
-        // Phase 5 (t=31.2s): disabled hover lifts p10_v and v_ratio
+        // Phase 5 (t=31.2s): disabled hover lifts p10_v & v_ratio, yet g_hat stays ≈ 0.50 (Disabled!)
         let p_dhover = &points[312];
         assert!(
             p_dhover.sample.p10_v > p_dim.sample.p10_v + 0.15,
@@ -599,7 +609,22 @@ mod tests {
         );
         assert!(
             p_dhover.ratios.v_ratio.unwrap_or(0.0) > p_dim.ratios.v_ratio.unwrap_or(0.0) + 0.15,
-            "disabled hover must lift v_ratio"
+            "disabled hover must lift raw v_ratio"
         );
+        assert!(
+            p_dhover.ratios.alpha_hat.expect("alpha_hat") > 0.22,
+            "disabled hover must register alpha_hat: {:?}",
+            p_dhover.ratios.alpha_hat
+        );
+        assert!(
+            p_dhover.ratios.g_hat.expect("g_hat") <= 0.65,
+            "disabled hover g_hat must remain <= 0.65: {:?}",
+            p_dhover.ratios.g_hat
+        );
+        assert_eq!(
+            p_dhover.raw_assessment.state,
+            IconAvailabilityState::Disabled
+        );
+        assert_eq!(p_dhover.debounced_state, IconAvailabilityState::Disabled);
     }
 }

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use vision::{
     IconAvailabilityAssessment, IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma,
     IconSampleRegionKind, IconSignalSample, SPECIALIST_AVAILABILITY_ACTIONS,
-    classify_icon_against_baseline, classify_icon_cold_start, shipped_icon_reference,
+    classify_icon_against_baseline, classify_icon_cold_start, sanitize_bright_reference_gain,
+    shipped_icon_reference, update_self_baseline_guarded,
 };
 
 /// Consecutive identical non-`Unknown` frames required before committing the debounced state
@@ -229,6 +230,23 @@ impl From<IconSignalSample> for RecordedSampleFeatures {
     }
 }
 
+impl RecordedSampleFeatures {
+    /// Reconstruct an [`IconSignalSample`] (including `p10_v`) for offline replay recomputation.
+    pub fn to_icon_signal(self) -> IconSignalSample {
+        IconSignalSample {
+            base: IconLuminanceChroma {
+                mean_v: self.mean_v,
+                p90_v: self.p90_v,
+                p10_v: self.p10_v,
+                mean_chroma: self.mean_chroma,
+                p90_chroma: self.p90_chroma,
+                sample_count: self.sample_count,
+            },
+            p10_v: self.p10_v,
+        }
+    }
+}
+
 /// Serialized ratio block for each frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordedRatios {
@@ -237,6 +255,12 @@ pub struct RecordedRatios {
     pub p90_v_ratio: Option<f32>,
     pub p90_chroma_ratio: Option<f32>,
     pub bright_reference_gain: Option<f32>,
+    /// Physical de-veiled state gain `g_hat = s / (1 - alpha_hat)` (Bright ≈ 1.0, Disabled ≈ 0.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g_hat: Option<f32>,
+    /// Physical de-veiled hover/click white-veil blend factor `alpha_hat ∈ [0.0, 0.65]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_hat: Option<f32>,
 }
 
 /// Compact summary for the optional compare slot.
@@ -344,10 +368,30 @@ impl SingleSlotTracker {
         let shipped_bright = shipped_ref.map(|r| r.bright);
 
         if gcd_active {
-            let target = self
-                .self_baseline
-                .or_else(|| shipped_bright.map(|b| b.scaled(sanitize_gain(bright_reference_gain))));
-            let ratios = compute_ratios(signal.base, target, bright_reference_gain, &self.config);
+            let target = self.self_baseline.or_else(|| {
+                shipped_bright
+                    .map(|b| b.scaled(sanitize_bright_reference_gain(bright_reference_gain)))
+            });
+            // Compute read-only g_hat / alpha_hat during GCD for oscilloscope continuity without
+            // mutating baseline, last_state, or debounced verdict.
+            let diag_assess = if let Some(base) = self.self_baseline {
+                classify_icon_against_baseline(signal.base, base, self.last_state, &self.config)
+            } else if let Some(reference) = shipped_ref {
+                classify_icon_cold_start(
+                    signal.base,
+                    reference,
+                    slot.alpha,
+                    bright_reference_gain,
+                    self.last_state,
+                    &self.config,
+                )
+            } else {
+                IconAvailabilityAssessment::default()
+            };
+            let mut ratios =
+                compute_ratios(signal.base, target, bright_reference_gain, &self.config);
+            ratios.g_hat = diag_assess.state_gain;
+            ratios.alpha_hat = diag_assess.veil_alpha;
             return TrackerStepOutput {
                 sample: sample_features,
                 ratios,
@@ -372,7 +416,7 @@ impl SingleSlotTracker {
                     Some(
                         reference
                             .bright
-                            .scaled(sanitize_gain(bright_reference_gain)),
+                            .scaled(sanitize_bright_reference_gain(bright_reference_gain)),
                     ),
                 )
             } else {
@@ -386,7 +430,7 @@ impl SingleSlotTracker {
                 );
                 let scaled = reference
                     .bright
-                    .scaled(sanitize_gain(bright_reference_gain));
+                    .scaled(sanitize_bright_reference_gain(bright_reference_gain));
                 (a, AssessmentBasis::ColdStart, Some(scaled))
             }
         } else if signal.base.mean_v >= self.config.min_valid_baseline_v {
@@ -410,42 +454,29 @@ impl SingleSlotTracker {
             )
         };
 
-        let ratios = compute_ratios(
+        let mut ratios = compute_ratios(
             signal.base,
             target_used,
             bright_reference_gain,
             &self.config,
         );
+        ratios.g_hat = assessment.state_gain;
+        ratios.alpha_hat = assessment.veil_alpha;
 
         if assessment.state != IconAvailabilityState::Unknown {
             self.last_state = Some(assessment.state);
         }
 
-        // Exact mirror of `HotbarSpecialistAvailabilityDetector::observe_frame` baseline update rule.
-        if assessment.state == IconAvailabilityState::Bright
-            && signal.base.mean_v >= self.config.min_valid_baseline_v
-        {
-            match self.self_baseline {
-                None => {
-                    self.self_baseline = Some(signal.base);
-                    self.bright_samples = 1;
-                }
-                Some(prev) => {
-                    let next = if signal.base.mean_v > prev.mean_v {
-                        if self.bright_samples <= 2 || signal.base.mean_v > prev.mean_v * 1.12 {
-                            signal.base
-                        } else {
-                            blend_luminance_chroma(prev, signal.base, 0.70)
-                        }
-                    } else if prev.mean_v > 1e-4 && (signal.base.mean_v / prev.mean_v) >= 0.88 {
-                        blend_luminance_chroma(prev, signal.base, 0.015)
-                    } else {
-                        prev
-                    };
-                    self.self_baseline = Some(next);
-                    self.bright_samples = self.bright_samples.saturating_add(1);
-                }
-            }
+        // Exact mirror of `HotbarSpecialistAvailabilityDetector::observe_frame` guarded baseline rule.
+        if update_self_baseline_guarded(
+            &mut self.self_baseline,
+            signal.base,
+            assessment,
+            shipped_ref,
+            bright_reference_gain,
+            &self.config,
+        ) {
+            self.bright_samples = self.bright_samples.saturating_add(1);
         }
 
         // Exact 3-frame debouncer matching `icexiv-craft-helper/src/runtime.rs`.
@@ -474,28 +505,6 @@ impl SingleSlotTracker {
             debounce_streak: streak,
             basis,
         }
-    }
-}
-
-fn sanitize_gain(gain: Option<f32>) -> f32 {
-    match gain {
-        Some(g) if g.is_finite() && g > 0.0 => g.clamp(0.55, 1.60),
-        _ => 1.0,
-    }
-}
-
-fn blend_luminance_chroma(
-    prev: IconLuminanceChroma,
-    next: IconLuminanceChroma,
-    alpha: f32,
-) -> IconLuminanceChroma {
-    let keep = 1.0 - alpha;
-    IconLuminanceChroma {
-        mean_v: prev.mean_v * keep + next.mean_v * alpha,
-        p90_v: prev.p90_v * keep + next.p90_v * alpha,
-        mean_chroma: prev.mean_chroma * keep + next.mean_chroma * alpha,
-        p90_chroma: prev.p90_chroma * keep + next.p90_chroma * alpha,
-        sample_count: next.sample_count,
     }
 }
 
@@ -541,6 +550,8 @@ pub fn compute_ratios(
         p90_v_ratio,
         p90_chroma_ratio,
         bright_reference_gain,
+        g_hat: None,
+        alpha_hat: None,
     }
 }
 
@@ -652,6 +663,7 @@ mod tests {
             base: IconLuminanceChroma {
                 mean_v: 0.64,
                 p90_v: 0.96,
+                p10_v: 0.15,
                 mean_chroma: 0.193,
                 p90_chroma: 0.45,
                 sample_count: 1575,
@@ -662,6 +674,7 @@ mod tests {
             base: IconLuminanceChroma {
                 mean_v: 0.32,
                 p90_v: 0.48,
+                p10_v: 0.075,
                 mean_chroma: 0.096,
                 p90_chroma: 0.225,
                 sample_count: 1575,

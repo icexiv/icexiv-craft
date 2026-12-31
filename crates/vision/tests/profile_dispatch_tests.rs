@@ -1166,6 +1166,7 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
                          ly: f32,
                          border_rgb: [u8; 3],
                          body_hi: [u8; 3],
+                         body_mid: [u8; 3],
                          body_lo: [u8; 3]|
      -> PixelRect {
         let sx = (wx + lx * scale).round() as u32;
@@ -1175,10 +1176,13 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         for dy in 0..sh {
             for dx in 0..sw {
                 let border = dx < 5 || dx + 5 >= sw || dy < 5 || dy + 5 >= sh;
+                let phase = (dx + dy) % 10;
                 let rgb = if border {
                     border_rgb
-                } else if (dx + dy) % 7 < 4 {
+                } else if phase < 2 {
                     body_hi
+                } else if phase < 8 {
+                    body_mid
                 } else {
                     body_lo
                 };
@@ -1196,13 +1200,15 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         ]
     };
 
-    // 1. StellarSteadyHand (001953): bright mean_V≈0.58, mean_Chroma≈0.23, HSV S≈0.40+.
+    // 1. StellarSteadyHand (001953): bright mean_V≈0.58, p90≈0.90, p10≈0.16, mean_Chroma≈0.23, HSV S≈0.40+.
     //    Under real DX11 MultiplyRGB=50 (0.50×), HSV S stays ~0.40 (old S<0.14 completely misses!).
-    let ssh_hi = [178u8, 144, 106];
-    let ssh_lo = [108u8, 88, 64];
+    let ssh_hi = [230u8, 195, 138];
+    let ssh_mid = [148u8, 120, 88];
+    let ssh_lo = [42u8, 34, 24];
     let ssh_dim_hi = mul50(ssh_hi);
+    let ssh_dim_mid = mul50(ssh_mid);
     let ssh_dim_lo = mul50(ssh_lo);
-    let (_, ssh_dim_s, _) = rgb_to_hsv(ssh_dim_hi[0], ssh_dim_hi[1], ssh_dim_hi[2]);
+    let (_, ssh_dim_s, _) = rgb_to_hsv(ssh_dim_mid[0], ssh_dim_mid[1], ssh_dim_mid[2]);
     assert!(
         ssh_dim_s > 0.35,
         "real 0.50x multiply preserves high HSV S={ssh_dim_s:.3}, proving old S<0.14 fails"
@@ -1215,6 +1221,7 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         26.0,
         [228, 192, 98],
         ssh_hi,
+        ssh_mid,
         ssh_lo,
     );
     draw_slot_rgb(
@@ -1222,8 +1229,9 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         93.0,
         26.0,
         [228, 192, 98],
-        [190, 160, 120],
-        [110, 92, 70],
+        [220, 186, 138],
+        [150, 126, 94],
+        [52, 44, 32],
     );
     let obs_ssh_bright =
         detect_duty_steady_hand_charges(&ssh_bright_img, widget, 2, DutyActionLayoutMode::Dual);
@@ -1245,6 +1253,7 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         26.0,
         [164, 140, 92],
         ssh_dim_hi,
+        ssh_dim_mid,
         ssh_dim_lo,
     );
     draw_slot_rgb(
@@ -1252,8 +1261,9 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         93.0,
         26.0,
         [228, 192, 98],
-        [190, 160, 120],
-        [110, 92, 70],
+        [220, 186, 138],
+        [150, 126, 94],
+        [52, 44, 32],
     );
     let obs_ssh_dim =
         detect_duty_steady_hand_charges(&ssh_dim_img, widget, 2, DutyActionLayoutMode::Dual);
@@ -1271,12 +1281,14 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
     assert!((obs_ssh_dim.icon_mean_value - 0.29).abs() < 0.04);
     assert!((obs_ssh_dim.icon_mean_chroma - 0.115).abs() < 0.04);
 
-    // 2. MaterialMiracle (061277, BC7): bright mean_V≈0.794, mean_Chroma≈0.404 -> 0.50× V≈0.398, Chroma≈0.202, S≈0.51.
-    let mm_hi = [238u8, 178, 116];
-    let mm_lo = [156u8, 116, 76];
+    // 2. MaterialMiracle (061277, BC7): bright mean_V≈0.794, p90≈1.00, p10≈0.44, mean_Chroma≈0.404 -> 0.50× V≈0.398, Chroma≈0.202, S≈0.51.
+    let mm_hi = [254u8, 188, 124];
+    let mm_mid = [208u8, 154, 102];
+    let mm_lo = [114u8, 86, 56];
     let mm_dim_hi = mul50(mm_hi);
+    let mm_dim_mid = mul50(mm_mid);
     let mm_dim_lo = mul50(mm_lo);
-    let (_, mm_dim_s, _) = rgb_to_hsv(mm_dim_hi[0], mm_dim_hi[1], mm_dim_hi[2]);
+    let (_, mm_dim_s, _) = rgb_to_hsv(mm_dim_mid[0], mm_dim_mid[1], mm_dim_mid[2]);
     assert!(mm_dim_s > 0.45);
 
     let mut mm_dim_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
@@ -1286,6 +1298,7 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         26.0,
         [164, 140, 92],
         mm_dim_hi,
+        mm_dim_mid,
         mm_dim_lo,
     );
     draw_slot_rgb(
@@ -1293,8 +1306,9 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         93.0,
         26.0,
         [228, 192, 98],
-        [190, 160, 120],
-        [110, 92, 70],
+        [220, 186, 138],
+        [150, 126, 94],
+        [52, 44, 32],
     );
     let obs_mm_dim = detect_duty_action_charges(
         &mm_dim_img,
@@ -1900,16 +1914,23 @@ fn duty_action_dx11_bottom_aligned_badge_and_top_margin_neighbor_border_regressi
                     } else {
                         Rgba([228, 192, 98, 255])
                     }
-                } else if dimmed {
-                    if (dx + dy) % 7 < 4 {
-                        Rgba([88, 72, 53, 255])
-                    } else {
-                        Rgba([54, 44, 32, 255])
-                    }
-                } else if (dx + dy) % 7 < 4 {
-                    Rgba([178, 144, 106, 255])
                 } else {
-                    Rgba([108, 88, 64, 255])
+                    let phase = (dx + dy) % 10;
+                    if dimmed {
+                        if phase < 2 {
+                            Rgba([115, 98, 69, 255])
+                        } else if phase < 8 {
+                            Rgba([74, 60, 44, 255])
+                        } else {
+                            Rgba([21, 17, 12, 255])
+                        }
+                    } else if phase < 2 {
+                        Rgba([230, 195, 138, 255])
+                    } else if phase < 8 {
+                        Rgba([148, 120, 88, 255])
+                    } else {
+                        Rgba([42, 34, 24, 255])
+                    }
                 };
                 img.put_pixel(sx + dx, sy + dy, px);
             }

@@ -6,6 +6,7 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::icon_availability::{
+    BRIGHT_REFERENCE_GAIN_DARK_REJECT_MIN, BRIGHT_REFERENCE_GAIN_MAX, BRIGHT_REFERENCE_GAIN_MIN,
     IconSampleRegion, sample_icon_luminance_chroma, sample_region_within_frame,
     shipped_job_invariant_hotbar_bright_v,
 };
@@ -343,7 +344,12 @@ impl HotbarGcdDetector {
                 {
                     return None;
                 }
-                Some((base_v / shipped_v).clamp(0.55, 1.60))
+                let ratio = base_v / shipped_v;
+                // 制作前全栏处于 0.50× 置暗态时 ratio ≈ 0.50，绝不能将其误当成显示增益
+                if !ratio.is_finite() || ratio < BRIGHT_REFERENCE_GAIN_DARK_REJECT_MIN {
+                    return None;
+                }
+                Some(ratio.clamp(BRIGHT_REFERENCE_GAIN_MIN, BRIGHT_REFERENCE_GAIN_MAX))
             })
             .collect();
         if gains.is_empty() {

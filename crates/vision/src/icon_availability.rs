@@ -70,18 +70,41 @@ impl IconSampleRegionKind {
     }
 }
 
+/// 同屏亮态参照增益的合理显示器/HDR 钳位区间（防止制作前全暗栏将 `0.50×` 误当显示增益）
+pub const BRIGHT_REFERENCE_GAIN_MIN: f32 = 0.78;
+pub const BRIGHT_REFERENCE_GAIN_MAX: f32 = 1.25;
+/// 低于此值的 `bright_reference_gain` 表明参照热键栏本身整体处于 `0.50×` 置暗态，冷启动回退至 `1.0`
+pub const BRIGHT_REFERENCE_GAIN_DARK_REJECT_MIN: f32 = 0.72;
+/// FF14 悬停/点击白膜叠加模型的近似纯白亮度参考值 `W`
+pub const WHITE_VEIL_REF_V: f32 = 0.98;
+/// 去白膜反演允许的最大白膜混合系数 `alpha_hat` 上限
+pub const MAX_VEIL_ALPHA: f32 = 0.65;
+/// 启用动态范围斜率 `s_dv` 交叉校验所需的最小参考明度动态范围 `p90_v0 - p10_v0`
+pub const MIN_DV_FOR_RANGE_SLOPE: f32 = 0.20;
+/// `s_c` 与 `s_dv` 相对背离上限（超出则视为弹窗/Tooltip 半遮挡，返回 `Unknown`）
+pub const MAX_SLOPE_DIVERGENCE_REL: f32 = 0.38;
+/// 允许写入或更新 `self_baseline` 的最大白膜系数 `alpha_hat`（严禁悬停/白闪毒化基线）
+pub const MAX_BASELINE_UPDATE_VEIL_ALPHA: f32 = 0.06;
+/// 允许写入或更新 `self_baseline` 相对 `shipped * clamped_gain` 的最小真实状态增益下限
+pub const MIN_BASELINE_UPDATE_SHIPPED_GAIN: f32 = 0.82;
+/// 迟滞区间内 `prev == Disabled` 维持 `Disabled` 的 `g_hat` 上限
+pub const DISABLED_HYSTERESIS_MAX_GAIN: f32 = 0.78;
+
 /// 图标干净内部 ROI 的明度（`V = max(r,g,b)/255`）与 RGB 色度（`Chroma = (max-min)/255`）特征。
 ///
 /// 由 `ffxiv_dx11.exe` DX11 UI 着色器（`PrimitiveUIVS`/`PrimitiveUIPS`）与 `AtkComponentIcon`
-/// 逆向实证：常规热键栏（`ActionBar`）与任务栏（`_ActionContents`）在不可用/置暗时共享唯一变换
-/// `MultiplyRGB = 50/100`（`RGB_disabled = round(0.50 * RGB_bright)`，零去饱和），
-/// 因此 `V` 与 `Chroma` 同步腰斩为 `0.50×`，而 HSV 饱和度 `S = Chroma / V` 数学上严格不变。
+/// 逆向及实机波形实证：
+/// - 置暗不可用：`MultiplyRGB = 50/100`（`RGB_disabled = round(0.50 * RGB_bright)`，零去饱和）；
+/// - 鼠标悬停/点击白闪：线性仿射混合 `I_obs = (1 - alpha) * (g * I_0) + alpha * W`（`W ≈ 0.98`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct IconLuminanceChroma {
     /// 像素明度均值 `mean(max(r, g, b) / 255.0)`
     pub mean_v: f32,
     /// 像素明度 90 分位 `p90(max(r, g, b) / 255.0)`
     pub p90_v: f32,
+    /// 像素明度 10 分位 `p10(max(r, g, b) / 255.0)`（暗部底噪，供动态范围斜率 `s_dv` 交叉校验）
+    #[serde(default)]
+    pub p10_v: f32,
     /// 像素 RGB 色度均值 `mean((max(r, g, b) - min(r, g, b)) / 255.0)`
     pub mean_chroma: f32,
     /// 像素 RGB 色度 90 分位 `p90((max(r, g, b) - min(r, g, b)) / 255.0)`
@@ -97,6 +120,7 @@ impl IconLuminanceChroma {
         Self {
             mean_v: (self.mean_v * g).clamp(0.0, 1.0),
             p90_v: (self.p90_v * g).clamp(0.0, 1.0),
+            p10_v: (self.p10_v * g).clamp(0.0, 1.0),
             mean_chroma: (self.mean_chroma * g).clamp(0.0, 1.0),
             p90_chroma: (self.p90_chroma * g).clamp(0.0, 1.0),
             sample_count: self.sample_count,
@@ -137,6 +161,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.5763,
                     p90_v: 0.9020,
+                    p10_v: 0.1608,
                     mean_chroma: 0.2275,
                     p90_chroma: 0.3529,
                     sample_count: 2373,
@@ -144,6 +169,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.2877,
                     p90_v: 0.4510,
+                    p10_v: 0.0824,
                     mean_chroma: 0.1134,
                     p90_chroma: 0.1765,
                     sample_count: 2373,
@@ -158,6 +184,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.6905,
                     p90_v: 0.9020,
+                    p10_v: 0.2902,
                     mean_chroma: 0.2785,
                     p90_chroma: 0.3569,
                     sample_count: 1575,
@@ -165,6 +192,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3448,
                     p90_v: 0.4510,
+                    p10_v: 0.1451,
                     mean_chroma: 0.1384,
                     p90_chroma: 0.1765,
                     sample_count: 1575,
@@ -179,6 +207,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.7942,
                     p90_v: 1.0000,
+                    p10_v: 0.4431,
                     mean_chroma: 0.4035,
                     p90_chroma: 0.7647,
                     sample_count: 2373,
@@ -186,6 +215,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3983,
                     p90_v: 0.5020,
+                    p10_v: 0.2235,
                     mean_chroma: 0.2020,
                     p90_chroma: 0.3804,
                     sample_count: 2373,
@@ -200,6 +230,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.8122,
                     p90_v: 1.0000,
+                    p10_v: 0.4549,
                     mean_chroma: 0.3904,
                     p90_chroma: 0.7176,
                     sample_count: 1575,
@@ -207,6 +238,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.4073,
                     p90_v: 0.5020,
+                    p10_v: 0.2275,
                     mean_chroma: 0.1954,
                     p90_chroma: 0.3569,
                     sample_count: 1575,
@@ -221,6 +253,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.6405,
                     p90_v: 0.9647,
+                    p10_v: 0.1294,
                     mean_chroma: 0.1927,
                     p90_chroma: 0.4549,
                     sample_count: 1575,
@@ -228,6 +261,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3199,
                     p90_v: 0.4824,
+                    p10_v: 0.0667,
                     mean_chroma: 0.0963,
                     p90_chroma: 0.2275,
                     sample_count: 1575,
@@ -242,6 +276,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.6109,
                     p90_v: 0.9647,
+                    p10_v: 0.1608,
                     mean_chroma: 0.2120,
                     p90_chroma: 0.5176,
                     sample_count: 2373,
@@ -249,6 +284,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3050,
                     p90_v: 0.4824,
+                    p10_v: 0.0824,
                     mean_chroma: 0.1059,
                     p90_chroma: 0.2588,
                     sample_count: 2373,
@@ -263,6 +299,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.5297,
                     p90_v: 1.0000,
+                    p10_v: 0.0941,
                     mean_chroma: 0.2001,
                     p90_chroma: 0.4549,
                     sample_count: 1575,
@@ -270,6 +307,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.2651,
                     p90_v: 0.5020,
+                    p10_v: 0.0471,
                     mean_chroma: 0.1006,
                     p90_chroma: 0.2275,
                     sample_count: 1575,
@@ -284,6 +322,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.5710,
                     p90_v: 1.0000,
+                    p10_v: 0.1294,
                     mean_chroma: 0.2247,
                     p90_chroma: 0.4824,
                     sample_count: 2373,
@@ -291,6 +330,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.2857,
                     p90_v: 0.5020,
+                    p10_v: 0.0667,
                     mean_chroma: 0.1129,
                     p90_chroma: 0.2431,
                     sample_count: 2373,
@@ -305,6 +345,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.6785,
                     p90_v: 1.0000,
+                    p10_v: 0.2588,
                     mean_chroma: 0.4191,
                     p90_chroma: 0.7098,
                     sample_count: 1575,
@@ -312,6 +353,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3392,
                     p90_v: 0.5020,
+                    p10_v: 0.1294,
                     mean_chroma: 0.2098,
                     p90_chroma: 0.3569,
                     sample_count: 1575,
@@ -326,6 +368,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.6625,
                     p90_v: 0.9647,
+                    p10_v: 0.2588,
                     mean_chroma: 0.3690,
                     p90_chroma: 0.6784,
                     sample_count: 2373,
@@ -333,6 +376,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3312,
                     p90_v: 0.4824,
+                    p10_v: 0.1294,
                     mean_chroma: 0.1847,
                     p90_chroma: 0.3373,
                     sample_count: 2373,
@@ -347,6 +391,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.7458,
                     p90_v: 0.9647,
+                    p10_v: 0.4824,
                     mean_chroma: 0.4364,
                     p90_chroma: 0.7098,
                     sample_count: 1575,
@@ -354,6 +399,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3729,
                     p90_v: 0.4824,
+                    p10_v: 0.2431,
                     mean_chroma: 0.2181,
                     p90_chroma: 0.3529,
                     sample_count: 1575,
@@ -368,6 +414,7 @@ pub const fn shipped_icon_reference(
                 bright: IconLuminanceChroma {
                     mean_v: 0.7789,
                     p90_v: 0.9647,
+                    p10_v: 0.5176,
                     mean_chroma: 0.4673,
                     p90_chroma: 0.7098,
                     sample_count: 2373,
@@ -375,6 +422,7 @@ pub const fn shipped_icon_reference(
                 disabled_50pct: IconLuminanceChroma {
                     mean_v: 0.3893,
                     p90_v: 0.4824,
+                    p10_v: 0.2588,
                     mean_chroma: 0.2333,
                     p90_chroma: 0.3569,
                     sample_count: 2373,
@@ -424,32 +472,38 @@ pub struct IconAvailabilityAssessment {
     pub v_ratio: Option<f32>,
     /// 相对亮态基线或参考值的色度比 `sample.mean_chroma / ref.mean_chroma`（低彩度图标为 `None`）
     pub chroma_ratio: Option<f32>,
+    /// 物理去白膜反演还原的真实状态增益 `g_hat = s / (1 - alpha_hat)`（亮态 ≈ 1.0，置灰 ≈ 0.5）
+    #[serde(default)]
+    pub state_gain: Option<f32>,
+    /// 物理去白膜反演估计的悬停/点击白膜混合系数 `alpha_hat ∈ [0.0, 0.65]`
+    #[serde(default)]
+    pub veil_alpha: Option<f32>,
     /// 置信度（`0.0..=1.0`）
     pub confidence: f32,
 }
 
-/// `0.50× V + Chroma` 统一判暗阈值配置
+/// 物理去白膜（`g_hat` / `alpha_hat`）统一判暗阈值配置
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IconAvailabilityConfig {
-    /// 相对亮态基线判定为 `Disabled` 的 `V` 比值上限（默认 `0.65`，对应精确 `0.50×` 含宽容裕量）
+    /// 相对亮态基线判定为 `Disabled` 的状态增益 `g_hat` 上限（默认 `0.65`，对应精确 `0.50×` 含宽容裕量）
     pub disabled_v_ratio_max: f32,
-    /// 高彩图标（`chroma_bright >= min_chroma_for_check`）交叉核验 `Chroma` 比值上限（默认 `0.65`）
+    /// 高彩图标（`chroma_bright >= min_chroma_for_check`）色度斜率参考上限（默认 `0.65`）
     pub disabled_chroma_ratio_max: f32,
-    /// 亮态恢复迟滞门槛（`V` 比值 `>= bright_v_ratio_min` 判为 `Bright`，默认 `0.78`）
+    /// 亮态判定门槛（`g_hat >= bright_v_ratio_min` 判为 `Bright`，默认 `0.80`）
     pub bright_v_ratio_min: f32,
-    /// 判定变暗的最小绝对明度降幅（防极暗噪声误触发，默认 `0.045`）
+    /// 判定变暗的最小有效明度降幅（防极暗噪声误触发，默认 `0.045`）
     pub min_abs_v_drop: f32,
     /// 有效亮态基线的最小明度下限（默认 `0.08`）
     pub min_valid_baseline_v: f32,
-    /// 触发色度交叉核验的最小亮态色度（默认 `0.10`；低于此值如低彩度「制作」图标以 `V` 为主）
+    /// 触发色度斜率去白膜反演的最小亮态色度（默认 `0.10`；低于此值走低彩 `v_ratio` + `s_dv` 安全路径）
     pub min_chroma_for_check: f32,
     /// 无基线冷启动绝对判定允许的最小 `ADDON.DAT` 不透明度（默认 `220`）
     pub min_opaque_alpha_for_cold_start: u8,
-    /// 冷启动无基线判定为 `Disabled` 的 `V` 比值上限（相对 shipped 亮态参考值，默认 `0.66`）
+    /// 冷启动无基线判定为 `Disabled` 的状态增益 `g_hat` 上限（相对 shipped 亮态参考值，默认 `0.65`）
     pub cold_start_disabled_v_ratio_max: f32,
-    /// 冷启动无基线判定为 `Disabled` 的 `Chroma` 比值上限（默认 `0.68`）
+    /// 冷启动无基线判定为 `Disabled` 的色度斜率参考上限（默认 `0.68`）
     pub cold_start_disabled_chroma_ratio_max: f32,
-    /// 冷启动无基线判定为 `Bright` 的 `V` 比值下限（默认 `0.78`）
+    /// 冷启动无基线判定为 `Bright` 的状态增益 `g_hat` 下限（默认 `0.80`）
     pub cold_start_bright_v_ratio_min: f32,
 }
 
@@ -458,14 +512,14 @@ impl Default for IconAvailabilityConfig {
         Self {
             disabled_v_ratio_max: 0.65,
             disabled_chroma_ratio_max: 0.65,
-            bright_v_ratio_min: 0.78,
+            bright_v_ratio_min: 0.80,
             min_abs_v_drop: 0.045,
             min_valid_baseline_v: 0.08,
             min_chroma_for_check: 0.10,
             min_opaque_alpha_for_cold_start: MIN_OPAQUE_ALPHA_FOR_COLD_START,
-            cold_start_disabled_v_ratio_max: 0.66,
+            cold_start_disabled_v_ratio_max: 0.65,
             cold_start_disabled_chroma_ratio_max: 0.68,
-            cold_start_bright_v_ratio_min: 0.78,
+            cold_start_bright_v_ratio_min: 0.80,
         }
     }
 }
@@ -602,6 +656,7 @@ pub fn sample_icon_signal(
         base: IconLuminanceChroma {
             mean_v: (sum_v as f64 / denom) as f32,
             p90_v,
+            p10_v,
             mean_chroma: (sum_c as f64 / denom) as f32,
             p90_chroma,
             sample_count: count.min(u64::from(u32::MAX)) as u32,
@@ -650,6 +705,19 @@ pub fn classify_icon_against_baseline(
     )
 }
 
+/// 将同屏亮态参照增益钳位在合理的显示器亮度/伽马范围 `[0.78, 1.25]`。
+///
+/// 若上游观测到的参照增益低于 `0.72`（例如开炉制作前整条热键栏处于 `0.50×` 置暗状态导致
+/// 参照增益跌至 `0.55`），说明参照槽位本身非亮态，保守回退至 `1.0`，避免把暗态误判为 `Bright`。
+pub fn sanitize_bright_reference_gain(gain: Option<f32>) -> f32 {
+    match gain {
+        Some(g) if g.is_finite() && g >= BRIGHT_REFERENCE_GAIN_DARK_REJECT_MIN => {
+            g.clamp(BRIGHT_REFERENCE_GAIN_MIN, BRIGHT_REFERENCE_GAIN_MAX)
+        }
+        _ => 1.0,
+    }
+}
+
 /// 模式 2：冷启动无单槽自基线时，基于客户端原生贴图参考值（可选乘以同屏亮态参照增益）进行判定。
 ///
 /// 半透明栏（`addon_alpha < cfg.min_opaque_alpha_for_cold_start`，默认 `< 220`）保守关闭
@@ -665,7 +733,7 @@ pub fn classify_icon_cold_start(
     if addon_alpha < cfg.min_opaque_alpha_for_cold_start {
         return IconAvailabilityAssessment::default();
     }
-    let gain = sanitize_bright_gain(bright_reference_gain);
+    let gain = sanitize_bright_reference_gain(bright_reference_gain);
     let target = reference.bright.scaled(gain);
     classify_against_target(
         sample,
@@ -680,11 +748,65 @@ pub fn classify_icon_cold_start(
     )
 }
 
-fn sanitize_bright_gain(gain: Option<f32>) -> f32 {
-    match gain {
-        Some(g) if g.is_finite() && g > 0.0 => g.clamp(0.55, 1.60),
-        _ => 1.0,
+/// 防毒化 `self_baseline` 更新规则（供 `HotbarSpecialistAvailabilityDetector` 与 `slot-signal-lab` 共享）：
+/// - 严禁 `> 1.12×` 瞬间覆写；
+/// - 仅在 `assessment.state == Bright`、`veil_alpha <= 0.06`（无悬停/无点击白闪）且相对
+///   `shipped * clamped_gain` 满足亮态下限（`g_hat_vs_shipped >= 0.82` 且无白膜）时，
+///   才允许首次建立或用温和 EMA（`alpha = 0.04`）平稳追踪 `self_baseline`。
+pub fn update_self_baseline_guarded(
+    self_baseline: &mut Option<IconLuminanceChroma>,
+    sample: IconLuminanceChroma,
+    assessment: IconAvailabilityAssessment,
+    shipped_ref: Option<IconShippedReference>,
+    bright_reference_gain: Option<f32>,
+    cfg: &IconAvailabilityConfig,
+) -> bool {
+    if assessment.state != IconAvailabilityState::Bright
+        || sample.sample_count == 0
+        || sample.mean_v < cfg.min_valid_baseline_v
+    {
+        return false;
     }
+    if assessment
+        .veil_alpha
+        .is_none_or(|a| a > MAX_BASELINE_UPDATE_VEIL_ALPHA)
+    {
+        return false;
+    }
+    if let Some(reference) = shipped_ref {
+        let gain = sanitize_bright_reference_gain(bright_reference_gain);
+        let shipped_target = reference.bright.scaled(gain);
+        let vs_shipped = classify_against_target(
+            sample,
+            shipped_target,
+            None,
+            cfg.cold_start_disabled_v_ratio_max,
+            cfg.cold_start_disabled_chroma_ratio_max,
+            cfg.cold_start_bright_v_ratio_min,
+            cfg.min_abs_v_drop,
+            cfg.min_valid_baseline_v,
+            cfg.min_chroma_for_check,
+        );
+        if vs_shipped
+            .state_gain
+            .is_none_or(|g| g < MIN_BASELINE_UPDATE_SHIPPED_GAIN)
+            || vs_shipped
+                .veil_alpha
+                .is_none_or(|a| a > MAX_BASELINE_UPDATE_VEIL_ALPHA)
+        {
+            return false;
+        }
+    }
+
+    match *self_baseline {
+        None => {
+            *self_baseline = Some(sample);
+        }
+        Some(prev) => {
+            *self_baseline = Some(blend_luminance_chroma(prev, sample, 0.04));
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,9 +814,9 @@ fn classify_against_target(
     sample: IconLuminanceChroma,
     target: IconLuminanceChroma,
     previous: Option<IconAvailabilityState>,
-    disabled_v_max: f32,
-    disabled_c_max: f32,
-    bright_v_min: f32,
+    disabled_g_max: f32,
+    _disabled_c_max: f32,
+    bright_g_min: f32,
     min_abs_v_drop: f32,
     min_valid_baseline_v: f32,
     min_chroma_for_check: f32,
@@ -704,71 +826,101 @@ fn classify_against_target(
     }
 
     let v_ratio = (sample.mean_v / target.mean_v).clamp(0.0, 2.5);
-    let chroma_ratio = if target.mean_chroma >= min_chroma_for_check {
-        Some((sample.mean_chroma / target.mean_chroma).clamp(0.0, 2.5))
+    let dv0 = (target.p90_v - target.p10_v).max(0.0);
+    let sample_dv = (sample.p90_v - sample.p10_v).max(0.0);
+
+    let (chroma_ratio, g_hat, alpha_hat) = if target.mean_chroma >= min_chroma_for_check {
+        let s_c = (sample.mean_chroma / target.mean_chroma).clamp(0.0, 2.5);
+        // 动态范围斜率 s_dv 交叉校验（忽略数学上完全平坦的纯色测试块，但严格拦截真实半遮挡/弹窗）
+        let s = if dv0 >= MIN_DV_FOR_RANGE_SLOPE
+            && !(sample_dv <= 1e-4 && sample.mean_chroma >= 0.05)
+        {
+            let s_dv = (sample_dv / dv0).clamp(0.0, 2.5);
+            let abs_diff = (s_c - s_dv).abs();
+            let rel_diff = abs_diff / s_c.max(s_dv).max(0.1);
+            if abs_diff > 0.12 && rel_diff > MAX_SLOPE_DIVERGENCE_REL {
+                return IconAvailabilityAssessment {
+                    state: IconAvailabilityState::Unknown,
+                    v_ratio: Some(v_ratio),
+                    chroma_ratio: Some(s_c),
+                    state_gain: None,
+                    veil_alpha: None,
+                    confidence: 0.0,
+                };
+            }
+            0.70 * s_c + 0.30 * s_dv
+        } else {
+            s_c
+        };
+
+        let b = (sample.mean_v - s * target.mean_v).max(0.0);
+        let alpha_hat = (b / WHITE_VEIL_REF_V).clamp(0.0, MAX_VEIL_ALPHA);
+        let g_hat = (s / (1.0 - alpha_hat).max(0.25)).clamp(0.0, 2.5);
+        (Some(s_c), g_hat, alpha_hat)
     } else {
-        None
+        // 低彩/近灰图标：保留原 v_ratio 安全路径，并在参考具备有效动态范围时结合 s_dv 做去白膜兜底
+        let (g_hat, alpha_hat) = if dv0 >= MIN_DV_FOR_RANGE_SLOPE && sample_dv > 1e-4 {
+            let s_dv = (sample_dv / dv0).clamp(0.0, 2.5);
+            let b = (sample.mean_v - s_dv * target.mean_v).max(0.0);
+            let alpha_hat = (b / WHITE_VEIL_REF_V).clamp(0.0, MAX_VEIL_ALPHA);
+            if alpha_hat > 0.03 {
+                let g = (s_dv / (1.0 - alpha_hat).max(0.25)).clamp(0.0, 2.5);
+                (g, alpha_hat)
+            } else {
+                (v_ratio, 0.0)
+            }
+        } else {
+            (v_ratio, 0.0)
+        };
+        (None, g_hat, alpha_hat)
     };
-    let abs_v_drop = target.mean_v - sample.mean_v;
 
-    let v_disabled = v_ratio <= disabled_v_max && abs_v_drop >= min_abs_v_drop;
-    let c_disabled = chroma_ratio.is_none_or(|cr| cr <= disabled_c_max);
-
-    if v_disabled && c_disabled {
-        // 越靠近真实 0.50× 乘暗（或更低），置信度越高
-        let v_margin = ((disabled_v_max - v_ratio) / disabled_v_max.max(0.1)).clamp(0.0, 1.0);
-        let c_margin = chroma_ratio
-            .map(|cr| ((disabled_c_max - cr) / disabled_c_max.max(0.1)).clamp(0.0, 1.0))
-            .unwrap_or(v_margin);
-        let conf = (0.72 + 0.24 * (0.6 * v_margin + 0.4 * c_margin)).clamp(0.68, 0.96);
+    let effective_v_drop = (1.0 - g_hat) * target.mean_v;
+    if g_hat <= disabled_g_max && effective_v_drop >= min_abs_v_drop {
+        let margin = ((disabled_g_max - g_hat) / disabled_g_max.max(0.1)).clamp(0.0, 1.0);
+        let conf = (0.74 + 0.22 * margin).clamp(0.70, 0.96);
         return IconAvailabilityAssessment {
             state: IconAvailabilityState::Disabled,
             v_ratio: Some(v_ratio),
             chroma_ratio,
+            state_gain: Some(g_hat),
+            veil_alpha: Some(alpha_hat),
             confidence: conf,
         };
     }
 
-    let v_bright = v_ratio >= bright_v_min;
-    let c_bright = chroma_ratio.is_none_or(|cr| cr >= disabled_c_max);
-    if v_bright && c_bright {
-        let margin = ((v_ratio - bright_v_min) / (1.0 - bright_v_min).max(0.1)).clamp(0.0, 1.0);
-        let conf = (0.75 + 0.22 * margin).clamp(0.75, 0.97);
+    if g_hat >= bright_g_min {
+        let margin = ((g_hat - bright_g_min) / (1.0 - bright_g_min).max(0.1)).clamp(0.0, 1.0);
+        let conf = (0.76 + 0.21 * margin).clamp(0.75, 0.97);
         return IconAvailabilityAssessment {
             state: IconAvailabilityState::Bright,
             v_ratio: Some(v_ratio),
             chroma_ratio,
+            state_gain: Some(g_hat),
+            veil_alpha: Some(alpha_hat),
             confidence: conf,
         };
     }
 
-    // 迟滞带：保持上一稳定态，防止临界抖动
-    if let Some(prev) = previous {
-        match prev {
-            IconAvailabilityState::Disabled if v_ratio < bright_v_min && c_disabled => {
-                return IconAvailabilityAssessment {
-                    state: IconAvailabilityState::Disabled,
-                    v_ratio: Some(v_ratio),
-                    chroma_ratio,
-                    confidence: 0.65,
-                };
-            }
-            IconAvailabilityState::Bright if v_ratio > disabled_v_max && c_bright => {
-                return IconAvailabilityAssessment {
-                    state: IconAvailabilityState::Bright,
-                    v_ratio: Some(v_ratio),
-                    chroma_ratio,
-                    confidence: 0.65,
-                };
-            }
-            _ => {}
-        }
+    // 迟滞灰区（disabled_g_max..bright_g_min）：若上一稳态为 Disabled 且 g_hat < 0.78，维持 Disabled；否则 Unknown
+    let hyst_max = DISABLED_HYSTERESIS_MAX_GAIN.min(bright_g_min);
+    if previous == Some(IconAvailabilityState::Disabled) && g_hat < hyst_max {
+        return IconAvailabilityAssessment {
+            state: IconAvailabilityState::Disabled,
+            v_ratio: Some(v_ratio),
+            chroma_ratio,
+            state_gain: Some(g_hat),
+            veil_alpha: Some(alpha_hat),
+            confidence: 0.65,
+        };
     }
 
     IconAvailabilityAssessment {
         state: IconAvailabilityState::Unknown,
         v_ratio: Some(v_ratio),
         chroma_ratio,
+        state_gain: Some(g_hat),
+        veil_alpha: Some(alpha_hat),
         confidence: 0.0,
     }
 }
@@ -803,6 +955,12 @@ pub struct SpecialistActionAvailability {
     pub v_ratio: Option<f32>,
     /// 代表性相对色度比
     pub chroma_ratio: Option<f32>,
+    /// 代表性去白膜真实状态增益 `g_hat`
+    #[serde(default)]
+    pub state_gain: Option<f32>,
+    /// 代表性去白膜悬停白膜系数 `alpha_hat`
+    #[serde(default)]
+    pub veil_alpha: Option<f32>,
     pub confidence: f32,
 }
 
@@ -818,6 +976,8 @@ impl SpecialistActionAvailability {
             learned_baseline_slots: 0,
             v_ratio: None,
             chroma_ratio: None,
+            state_gain: None,
+            veil_alpha: None,
             confidence: 0.0,
         }
     }
@@ -1084,11 +1244,11 @@ impl HotbarSpecialistAvailabilityDetector {
             };
             per_action_samples[action_idx].0 += 1;
 
+            let shipped_ref =
+                shipped_icon_reference(tracked.slot.action, IconSampleRegionKind::HotbarInner);
             let assessment = if let Some(base) = tracked.self_baseline {
                 classify_icon_against_baseline(sample, base, tracked.last_state, &cfg)
-            } else if let Some(reference) =
-                shipped_icon_reference(tracked.slot.action, IconSampleRegionKind::HotbarInner)
-            {
+            } else if let Some(reference) = shipped_ref {
                 classify_icon_cold_start(
                     sample,
                     reference,
@@ -1105,31 +1265,19 @@ impl HotbarSpecialistAvailabilityDetector {
                 tracked.last_state = Some(assessment.state);
             }
 
-            // 单槽自基线学习：仅在确认亮态时建立/温和跟踪亮态基准，绝不让暗态帧拉低基线
-            if assessment.state == IconAvailabilityState::Bright
-                && sample.mean_v >= cfg.min_valid_baseline_v
-            {
-                match tracked.self_baseline {
-                    None => {
-                        tracked.self_baseline = Some(sample);
-                        tracked.bright_samples = 1;
-                        per_action_samples[action_idx].2 += 1;
-                    }
-                    Some(prev) => {
-                        let next = if sample.mean_v > prev.mean_v {
-                            if tracked.bright_samples <= 2 || sample.mean_v > prev.mean_v * 1.12 {
-                                sample
-                            } else {
-                                blend_luminance_chroma(prev, sample, 0.70)
-                            }
-                        } else if prev.mean_v > 1e-4 && (sample.mean_v / prev.mean_v) >= 0.88 {
-                            blend_luminance_chroma(prev, sample, 0.015)
-                        } else {
-                            prev
-                        };
-                        tracked.self_baseline = Some(next);
-                        tracked.bright_samples = tracked.bright_samples.saturating_add(1);
-                    }
+            // 单槽自基线防毒化更新：仅在无白膜亮态（alpha_hat <= 0.06）且相对 shipped 满足亮态下限时温和 EMA 追踪
+            let had_baseline = tracked.self_baseline.is_some();
+            if update_self_baseline_guarded(
+                &mut tracked.self_baseline,
+                sample,
+                assessment,
+                shipped_ref,
+                bright_reference_gain,
+                &cfg,
+            ) {
+                tracked.bright_samples = tracked.bright_samples.saturating_add(1);
+                if !had_baseline {
+                    per_action_samples[action_idx].2 += 1;
                 }
             }
 
@@ -1219,6 +1367,7 @@ fn blend_luminance_chroma(
     IconLuminanceChroma {
         mean_v: prev.mean_v * keep + next.mean_v * alpha,
         p90_v: prev.p90_v * keep + next.p90_v * alpha,
+        p10_v: prev.p10_v * keep + next.p10_v * alpha,
         mean_chroma: prev.mean_chroma * keep + next.mean_chroma * alpha,
         p90_chroma: prev.p90_chroma * keep + next.p90_chroma * alpha,
         sample_count: next.sample_count,
@@ -1270,12 +1419,14 @@ fn aggregate_specialist_action(
     // OR-bright / AND-dark 聚合策略：
     // - 只要任意可见未遮挡槽位判定为亮，即判 Bright（防单槽被鼠标悬浮提示遮挡误判暗）；
     // - 必须全部可见未遮挡槽位一致判定为置暗，才判 Disabled。
-    let (state, v_ratio, chroma_ratio, confidence) = if bright_slots > 0 {
+    let (state, v_ratio, chroma_ratio, state_gain, veil_alpha, confidence) = if bright_slots > 0 {
         let rep = best_bright.unwrap_or_default();
         (
             IconAvailabilityState::Bright,
             rep.v_ratio,
             rep.chroma_ratio,
+            rep.state_gain,
+            rep.veil_alpha,
             rep.confidence,
         )
     } else if visible_slots > 0 && disabled_slots == visible_slots {
@@ -1284,10 +1435,12 @@ fn aggregate_specialist_action(
             IconAvailabilityState::Disabled,
             rep.v_ratio,
             rep.chroma_ratio,
+            rep.state_gain,
+            rep.veil_alpha,
             rep.confidence,
         )
     } else {
-        (IconAvailabilityState::Unknown, None, None, 0.0)
+        (IconAvailabilityState::Unknown, None, None, None, None, 0.0)
     };
 
     SpecialistActionAvailability {
@@ -1300,6 +1453,8 @@ fn aggregate_specialist_action(
         learned_baseline_slots: learned_baseline_slots.min(u8::MAX as usize) as u8,
         v_ratio,
         chroma_ratio,
+        state_gain,
+        veil_alpha,
         confidence,
     }
 }
@@ -1379,10 +1534,11 @@ mod tests {
         assert_eq!(dim_res.state, IconAvailabilityState::Disabled);
         assert!(dim_res.confidence >= 0.72);
 
-        // 2. 兼容合成灰度图（Chroma = 0，V = 0.28）同样判定 Disabled
+        // 2. 兼容合成灰度图（Chroma ≈ 0，V = 0.28，低动态范围）同样判定 Disabled
         let synth_gray = IconLuminanceChroma {
             mean_v: 0.28,
-            p90_v: 0.32,
+            p90_v: 0.30,
+            p10_v: 0.26,
             mean_chroma: 0.005,
             p90_chroma: 0.01,
             sample_count: 1000,
@@ -1390,7 +1546,7 @@ mod tests {
         let gray_res = classify_icon_against_baseline(synth_gray, ref_ssh.bright, None, &cfg);
         assert_eq!(gray_res.state, IconAvailabilityState::Disabled);
 
-        // 3. 迟滞区（v_ratio = 0.71）：从 Disabled 保持 Disabled，从 Bright 保持 Bright，无历史则 Unknown
+        // 3. 迟滞区（g_hat = 0.71）：从 Disabled 保持 Disabled，无历史或从 Bright 落入灰区保守返 Unknown
         let mid_sample = ref_ssh.bright.scaled(0.71);
         assert_eq!(
             classify_icon_against_baseline(mid_sample, ref_ssh.bright, None, &cfg).state,
@@ -1404,15 +1560,11 @@ mod tests {
                 &cfg
             )
             .state,
-            IconAvailabilityState::Bright
+            IconAvailabilityState::Unknown
         );
-        let mid_dim_chroma = IconLuminanceChroma {
-            mean_chroma: ref_ssh.bright.mean_chroma * 0.60,
-            ..mid_sample
-        };
         assert_eq!(
             classify_icon_against_baseline(
-                mid_dim_chroma,
+                mid_sample,
                 ref_ssh.bright,
                 Some(IconAvailabilityState::Disabled),
                 &cfg
@@ -1421,7 +1573,7 @@ mod tests {
             IconAvailabilityState::Disabled
         );
 
-        // 4. 亮态恢复（v_ratio >= 0.78）明确回到 Bright
+        // 4. 亮态恢复（g_hat >= 0.80）明确回到 Bright
         let recovered = ref_ssh.bright.scaled(0.84);
         assert_eq!(
             classify_icon_against_baseline(
@@ -1815,5 +1967,533 @@ mod tests {
             sig.p10_v,
             sig_hover.p10_v
         );
+    }
+
+    #[test]
+    fn deveil_replay_253_frames_real_waveform_all_phases() {
+        let cfg = IconAvailabilityConfig::default();
+
+        // Pure numeric feature segments extracted from a 253-frame live hotbar capture covering:
+        // pre-craft dark (0..48) -> bright (49..98) -> bright+hover (99..124) -> bright (125..146)
+        // -> bright+hover (147..150) -> click white flash (151) -> dark+hover (152..161)
+        // -> pure dark (162..171) -> bright recovery (172..252).
+        #[derive(Clone, Copy)]
+        struct Seg {
+            start: usize,
+            end_incl: usize,
+            gain: f32,
+            sample: IconLuminanceChroma,
+        }
+        let mk = |mean_v: f32,
+                  p90_v: f32,
+                  p10_v: f32,
+                  mean_chroma: f32,
+                  p90_chroma: f32,
+                  sample_count: u32| IconLuminanceChroma {
+            mean_v,
+            p90_v,
+            p10_v,
+            mean_chroma,
+            p90_chroma,
+            sample_count,
+        };
+
+        let co_segments = [
+            Seg {
+                start: 0,
+                end_incl: 48,
+                gain: 0.5500,
+                sample: mk(0.3202, 0.4902, 0.0784, 0.1049, 0.2510, 1050),
+            },
+            Seg {
+                start: 49,
+                end_incl: 98,
+                gain: 0.9794,
+                sample: mk(0.6305, 0.9490, 0.1569, 0.2099, 0.5059, 1050),
+            },
+            Seg {
+                start: 99,
+                end_incl: 124,
+                gain: 0.9794,
+                sample: mk(0.7265, 0.9608, 0.3725, 0.1573, 0.3765, 1050),
+            },
+            Seg {
+                start: 125,
+                end_incl: 125,
+                gain: 0.9794,
+                sample: mk(0.6397, 0.9490, 0.1804, 0.2047, 0.4941, 1050),
+            },
+            Seg {
+                start: 126,
+                end_incl: 146,
+                gain: 0.9794,
+                sample: mk(0.6305, 0.9490, 0.1569, 0.2099, 0.5059, 1050),
+            },
+            Seg {
+                start: 147,
+                end_incl: 150,
+                gain: 0.9794,
+                sample: mk(0.7265, 0.9608, 0.3725, 0.1573, 0.3765, 1050),
+            },
+            Seg {
+                start: 151,
+                end_incl: 151,
+                gain: 0.9794,
+                sample: mk(0.7488, 0.9922, 0.3725, 0.1341, 0.3765, 1050),
+            },
+            Seg {
+                start: 152,
+                end_incl: 161,
+                gain: 0.9794,
+                sample: mk(0.4961, 0.6235, 0.3137, 0.0797, 0.1882, 1050),
+            },
+            Seg {
+                start: 162,
+                end_incl: 171,
+                gain: 0.9794,
+                sample: mk(0.3202, 0.4902, 0.0784, 0.1049, 0.2510, 1050),
+            },
+            Seg {
+                start: 172,
+                end_incl: 252,
+                gain: 0.9794,
+                sample: mk(0.6305, 0.9490, 0.1569, 0.2099, 0.5059, 1050),
+            },
+        ];
+
+        let co_ref = shipped_icon_reference(
+            ExpertAction::CarefulObservation,
+            IconSampleRegionKind::HotbarInner,
+        )
+        .expect("CarefulObservation shipped ref");
+
+        let mut self_base: Option<IconLuminanceChroma> = None;
+        let mut last_state: Option<IconAvailabilityState> = None;
+        let mut base_before_hover: Option<IconLuminanceChroma> = None;
+        let mut base_before_flash: Option<IconLuminanceChroma> = None;
+        let mut total_frames = 0usize;
+
+        for seg in co_segments {
+            for idx in seg.start..=seg.end_incl {
+                total_frames += 1;
+                let a = if let Some(base) = self_base {
+                    classify_icon_against_baseline(seg.sample, base, last_state, &cfg)
+                } else {
+                    classify_icon_cold_start(
+                        seg.sample,
+                        co_ref,
+                        255,
+                        Some(seg.gain),
+                        last_state,
+                        &cfg,
+                    )
+                };
+                if a.state != IconAvailabilityState::Unknown {
+                    last_state = Some(a.state);
+                }
+                let updated = update_self_baseline_guarded(
+                    &mut self_base,
+                    seg.sample,
+                    a,
+                    Some(co_ref),
+                    Some(seg.gain),
+                    &cfg,
+                );
+
+                let g = a.state_gain.expect("g_hat present");
+                let al = a.veil_alpha.expect("alpha_hat present");
+
+                match idx {
+                    0..=48 => {
+                        assert_eq!(a.state, IconAvailabilityState::Disabled, "frame {idx}");
+                        assert!(self_base.is_none(), "frame {idx} must not poison baseline");
+                        assert!(!updated);
+                    }
+                    49..=98 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "frame {idx}");
+                        assert!(self_base.is_some(), "frame {idx} must establish baseline");
+                        if idx == 98 {
+                            base_before_hover = self_base;
+                        }
+                    }
+                    99..=124 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "frame {idx}");
+                        assert!(
+                            (0.22..=0.30).contains(&al),
+                            "frame {idx} bright+hover alpha_hat ≈ 0.26, got {al}"
+                        );
+                        assert!(
+                            !updated,
+                            "frame {idx} bright+hover must not update baseline"
+                        );
+                        assert_eq!(
+                            self_base, base_before_hover,
+                            "frame {idx} self_baseline must not move during bright+hover"
+                        );
+                    }
+                    125..=146 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "frame {idx}");
+                        if idx == 146 {
+                            base_before_flash = self_base;
+                        }
+                    }
+                    147..=150 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "frame {idx}");
+                        assert!((0.22..=0.30).contains(&al));
+                        assert!(!updated);
+                        assert_eq!(self_base, base_before_flash);
+                    }
+                    151 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "click flash");
+                        assert!(
+                            (0.30..=0.38).contains(&al),
+                            "click flash alpha_hat ≈ 0.33..0.35, got {al}"
+                        );
+                        assert!(!updated, "click flash must not update baseline");
+                        assert_eq!(
+                            self_base, base_before_flash,
+                            "self_baseline must not move during click white flash"
+                        );
+                    }
+                    152..=161 => {
+                        assert_eq!(
+                            a.state,
+                            IconAvailabilityState::Disabled,
+                            "frame {idx} dark+hover"
+                        );
+                        assert!(
+                            (0.47..=0.56).contains(&g),
+                            "frame {idx} dark+hover g_hat ≈ 0.51, got {g}"
+                        );
+                        assert!(
+                            (0.22..=0.30).contains(&al),
+                            "frame {idx} dark+hover alpha_hat ≈ 0.26, got {al}"
+                        );
+                        assert!(!updated);
+                    }
+                    162..=171 => {
+                        assert_eq!(
+                            a.state,
+                            IconAvailabilityState::Disabled,
+                            "frame {idx} pure dark"
+                        );
+                        assert!(
+                            (0.46..=0.55).contains(&g),
+                            "frame {idx} pure dark g_hat ≈ 0.50, got {g}"
+                        );
+                        assert!(al <= 0.03, "frame {idx} pure dark alpha_hat={al}");
+                        assert!(!updated);
+                    }
+                    172..=252 => {
+                        assert_eq!(
+                            a.state,
+                            IconAvailabilityState::Bright,
+                            "frame {idx} bright recovery"
+                        );
+                        assert!((0.95..=1.05).contains(&g), "frame {idx} recovery g_hat={g}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        assert_eq!(total_frames, 253);
+
+        // Also replay the full 253-frame TrainedPerfection primary-slot waveform
+        let tp_segments = [
+            Seg {
+                start: 0,
+                end_incl: 48,
+                gain: 0.5500,
+                sample: mk(0.3944, 0.4980, 0.2118, 0.2028, 0.3294, 945),
+            },
+            Seg {
+                start: 49,
+                end_incl: 151,
+                gain: 0.9794,
+                sample: mk(0.7881, 1.0000, 0.4275, 0.4063, 0.6588, 945),
+            },
+            Seg {
+                start: 152,
+                end_incl: 171,
+                gain: 0.9794,
+                sample: mk(0.3944, 0.4980, 0.2118, 0.2028, 0.3294, 945),
+            },
+            Seg {
+                start: 172,
+                end_incl: 252,
+                gain: 0.9794,
+                sample: mk(0.7881, 1.0000, 0.4275, 0.4063, 0.6588, 945),
+            },
+        ];
+        let tp_ref = shipped_icon_reference(
+            ExpertAction::TrainedPerfection,
+            IconSampleRegionKind::HotbarInner,
+        )
+        .expect("TrainedPerfection shipped ref");
+
+        let mut tp_base: Option<IconLuminanceChroma> = None;
+        let mut tp_last: Option<IconAvailabilityState> = None;
+        let mut tp_frames = 0usize;
+        for seg in tp_segments {
+            for idx in seg.start..=seg.end_incl {
+                tp_frames += 1;
+                let a = if let Some(base) = tp_base {
+                    classify_icon_against_baseline(seg.sample, base, tp_last, &cfg)
+                } else {
+                    classify_icon_cold_start(seg.sample, tp_ref, 255, Some(seg.gain), tp_last, &cfg)
+                };
+                if a.state != IconAvailabilityState::Unknown {
+                    tp_last = Some(a.state);
+                }
+                let _ = update_self_baseline_guarded(
+                    &mut tp_base,
+                    seg.sample,
+                    a,
+                    Some(tp_ref),
+                    Some(seg.gain),
+                    &cfg,
+                );
+                match idx {
+                    0..=48 => {
+                        assert_eq!(a.state, IconAvailabilityState::Disabled, "TP frame {idx}");
+                        assert!(tp_base.is_none(), "TP frame {idx} must not poison baseline");
+                    }
+                    49..=151 | 172..=252 => {
+                        assert_eq!(a.state, IconAvailabilityState::Bright, "TP frame {idx}");
+                        assert!(
+                            tp_base.is_some(),
+                            "TP frame {idx} must learn clean baseline"
+                        );
+                    }
+                    152..=171 => {
+                        assert_eq!(a.state, IconAvailabilityState::Disabled, "TP frame {idx}");
+                        assert!((0.46..=0.54).contains(&a.state_gain.expect("TP g_hat")));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        assert_eq!(tp_frames, 253);
+    }
+
+    #[test]
+    fn deveil_covers_all_four_specialist_actions_hover_flash_low_chroma_and_gain_clamp() {
+        let cfg = IconAvailabilityConfig::default();
+        let affine_veil = |base: IconLuminanceChroma, g: f32, alpha: f32| -> IconLuminanceChroma {
+            let s = (1.0 - alpha) * g;
+            let b = alpha * WHITE_VEIL_REF_V;
+            IconLuminanceChroma {
+                mean_v: (s * base.mean_v + b).clamp(0.0, 1.0),
+                p90_v: (s * base.p90_v + b).clamp(0.0, 1.0),
+                p10_v: (s * base.p10_v + b).clamp(0.0, 1.0),
+                mean_chroma: (s * base.mean_chroma).clamp(0.0, 1.0),
+                p90_chroma: (s * base.p90_chroma).clamp(0.0, 1.0),
+                sample_count: base.sample_count,
+            }
+        };
+
+        for action in SPECIALIST_AVAILABILITY_ACTIONS {
+            let reference = shipped_icon_reference(action, IconSampleRegionKind::HotbarInner)
+                .expect("shipped ref");
+
+            // 1. Pre-craft dark cold start with poisoned 0.55 gain -> Disabled, never poisons baseline
+            let dark_cold = classify_icon_cold_start(
+                reference.disabled_50pct,
+                reference,
+                255,
+                Some(0.55),
+                None,
+                &cfg,
+            );
+            assert_eq!(
+                dark_cold.state,
+                IconAvailabilityState::Disabled,
+                "{action:?} pre-craft dark cold start"
+            );
+            let mut self_base = None;
+            assert!(!update_self_baseline_guarded(
+                &mut self_base,
+                reference.disabled_50pct,
+                dark_cold,
+                Some(reference),
+                Some(0.55),
+                &cfg,
+            ));
+            assert!(self_base.is_none());
+
+            // 2. Clean bright -> Bright & establishes self_baseline
+            let clean_bright = classify_icon_cold_start(
+                reference.bright,
+                reference,
+                255,
+                Some(1.0),
+                Some(IconAvailabilityState::Disabled),
+                &cfg,
+            );
+            assert_eq!(clean_bright.state, IconAvailabilityState::Bright);
+            assert!(update_self_baseline_guarded(
+                &mut self_base,
+                reference.bright,
+                clean_bright,
+                Some(reference),
+                Some(1.0),
+                &cfg,
+            ));
+            let locked_base = self_base.expect("clean bright baseline");
+
+            // 3. Bright + hover (alpha=0.26) & click white flash (alpha=0.36) -> Bright & zero drift
+            for alpha in [0.26f32, 0.36f32] {
+                let hovered = affine_veil(locked_base, 1.0, alpha);
+                let res = classify_icon_against_baseline(
+                    hovered,
+                    locked_base,
+                    Some(IconAvailabilityState::Bright),
+                    &cfg,
+                );
+                assert_eq!(
+                    res.state,
+                    IconAvailabilityState::Bright,
+                    "{action:?} bright hover alpha={alpha}"
+                );
+                assert!(
+                    (res.veil_alpha.expect("alpha_hat") - alpha).abs() < 0.04,
+                    "{action:?} alpha_hat mismatch: expected {alpha}, got {:?}",
+                    res.veil_alpha
+                );
+                assert!(
+                    (res.state_gain.expect("g_hat") - 1.0).abs() < 0.06,
+                    "{action:?} g_hat mismatch: {:?}",
+                    res.state_gain
+                );
+                assert!(!update_self_baseline_guarded(
+                    &mut self_base,
+                    hovered,
+                    res,
+                    Some(reference),
+                    Some(1.0),
+                    &cfg,
+                ));
+                assert_eq!(self_base, Some(locked_base));
+            }
+
+            // 4. Disabled + hover (g=0.50, alpha=0.26) -> Disabled!
+            let dim_hover = affine_veil(locked_base, 0.50, 0.26);
+            let res_dh = classify_icon_against_baseline(
+                dim_hover,
+                locked_base,
+                Some(IconAvailabilityState::Bright),
+                &cfg,
+            );
+            assert_eq!(
+                res_dh.state,
+                IconAvailabilityState::Disabled,
+                "{action:?} disabled+hover must be Disabled (g={:?}, a={:?})",
+                res_dh.state_gain,
+                res_dh.veil_alpha
+            );
+            assert!((res_dh.state_gain.expect("g_hat") - 0.50).abs() < 0.05);
+            assert!((res_dh.veil_alpha.expect("alpha_hat") - 0.26).abs() < 0.04);
+
+            // 5. Pure disabled (g=0.50, alpha=0.0) -> Disabled!
+            let res_dim = classify_icon_against_baseline(
+                reference.disabled_50pct,
+                locked_base,
+                Some(IconAvailabilityState::Disabled),
+                &cfg,
+            );
+            assert_eq!(res_dim.state, IconAvailabilityState::Disabled);
+            assert!((res_dim.state_gain.expect("g_hat") - 0.50).abs() < 0.04);
+        }
+
+        // 6. Gain clamp check: < 0.72 falls back to 1.0; [0.78, 1.25] preserved; > 1.25 clamped
+        assert!((sanitize_bright_reference_gain(Some(0.55)) - 1.0).abs() < 1e-6);
+        assert!((sanitize_bright_reference_gain(Some(0.75)) - 0.78).abs() < 1e-6);
+        assert!((sanitize_bright_reference_gain(Some(0.98)) - 0.98).abs() < 1e-6);
+        assert!((sanitize_bright_reference_gain(Some(1.50)) - 1.25).abs() < 1e-6);
+
+        // 7. Low-chroma fallback path (mean_chroma < min_chroma_for_check) with hover de-veiling
+        let low_chroma_base = IconLuminanceChroma {
+            mean_v: 0.54,
+            p90_v: 0.88,
+            p10_v: 0.14,
+            mean_chroma: 0.03,
+            p90_chroma: 0.06,
+            sample_count: 1000,
+        };
+        let low_dim_hover = affine_veil(low_chroma_base, 0.50, 0.26);
+        let low_res = classify_icon_against_baseline(low_dim_hover, low_chroma_base, None, &cfg);
+        assert_eq!(low_res.state, IconAvailabilityState::Disabled);
+        assert!(low_res.chroma_ratio.is_none());
+        assert!((low_res.state_gain.expect("low g_hat") - 0.50).abs() < 0.04);
+        assert!((low_res.veil_alpha.expect("low alpha_hat") - 0.26).abs() < 0.04);
+    }
+
+    #[test]
+    fn deveil_rejects_popup_and_tooltip_half_occlusion_as_unknown() {
+        let cfg = IconAvailabilityConfig::default();
+        let co_ref = shipped_icon_reference(
+            ExpertAction::CarefulObservation,
+            IconSampleRegionKind::HotbarInner,
+        )
+        .expect("CarefulObservation ref");
+
+        // Case 1: Half of a bright icon covered by a dark FFXIV tooltip panel:
+        // mean_chroma halves (s_c ≈ 0.50), yet uncovered bright pixels keep p90_v ≈ 0.95 while
+        // tooltip drops p10_v ≈ 0.10 -> s_dv ≈ 1.02 -> |s_c - s_dv| / max > 0.38 -> Unknown!
+        let dark_tooltip_half = IconLuminanceChroma {
+            mean_v: 0.39,
+            p90_v: 0.95,
+            p10_v: 0.10,
+            mean_chroma: co_ref.bright.mean_chroma * 0.50,
+            p90_chroma: co_ref.bright.p90_chroma * 0.85,
+            sample_count: 1050,
+        };
+        let res_dark_occ = classify_icon_against_baseline(
+            dark_tooltip_half,
+            co_ref.bright,
+            Some(IconAvailabilityState::Bright),
+            &cfg,
+        );
+        assert_eq!(
+            res_dark_occ.state,
+            IconAvailabilityState::Unknown,
+            "dark tooltip half-occlusion must be rejected as Unknown, got {res_dark_occ:?}"
+        );
+        assert!(res_dark_occ.state_gain.is_none());
+        assert!(res_dark_occ.veil_alpha.is_none());
+
+        // Case 2: Half of a bright icon covered by a bright white dialog box:
+        // s_c ≈ 0.48 while s_dv ≈ 0.98 -> rejected as Unknown!
+        let white_dialog_half = IconLuminanceChroma {
+            mean_v: 0.79,
+            p90_v: 0.96,
+            p10_v: 0.14,
+            mean_chroma: co_ref.bright.mean_chroma * 0.48,
+            p90_chroma: co_ref.bright.p90_chroma * 0.75,
+            sample_count: 1050,
+        };
+        let res_white_occ =
+            classify_icon_against_baseline(white_dialog_half, co_ref.bright, None, &cfg);
+        assert_eq!(res_white_occ.state, IconAvailabilityState::Unknown);
+        assert!(res_white_occ.state_gain.is_none());
+
+        // Case 3: Disabled icon partially covered by a vivid saturated alert banner:
+        // s_c jumps to ~1.05 while s_dv stays ~0.50 -> rejected as Unknown!
+        let banner_on_disabled = IconLuminanceChroma {
+            mean_v: 0.45,
+            p90_v: 0.52,
+            p10_v: 0.10,
+            mean_chroma: co_ref.bright.mean_chroma * 1.05,
+            p90_chroma: co_ref.bright.p90_chroma * 1.10,
+            sample_count: 1050,
+        };
+        let res_banner = classify_icon_against_baseline(
+            banner_on_disabled,
+            co_ref.bright,
+            Some(IconAvailabilityState::Disabled),
+            &cfg,
+        );
+        assert_eq!(res_banner.state, IconAvailabilityState::Unknown);
+        assert!(res_banner.state_gain.is_none());
     }
 }

@@ -3345,16 +3345,28 @@ impl LiveCopilotPipeline {
                 reading.careful_observation.state,
             );
             if let Some(co_state) = co_confirmed {
-                match co_state {
+                let co_changed = match co_state {
                     IconAvailabilityState::Disabled => {
-                        changed |= self.tracker.set_careful_observation_charges(0);
+                        self.tracker.set_careful_observation_charges(0)
                     }
-                    IconAvailabilityState::Bright => {
-                        changed |= self
-                            .tracker
-                            .set_careful_observation_charges(CAREFUL_OBSERVATION_BRIGHT_CHARGES);
-                    }
-                    IconAvailabilityState::Unknown => {}
+                    IconAvailabilityState::Bright => self
+                        .tracker
+                        .set_careful_observation_charges(CAREFUL_OBSERVATION_BRIGHT_CHARGES),
+                    IconAvailabilityState::Unknown => false,
+                };
+                if co_changed {
+                    tracing::debug!(
+                        action = "CarefulObservation",
+                        state = ?co_state,
+                        g_hat = ?reading.careful_observation.state_gain,
+                        alpha_hat = ?reading.careful_observation.veil_alpha,
+                        v_ratio = ?reading.careful_observation.v_ratio,
+                        chroma_ratio = ?reading.careful_observation.chroma_ratio,
+                        visible_slots = reading.careful_observation.visible_slots,
+                        learned_slots = reading.careful_observation.learned_baseline_slots,
+                        "hotbar specialist availability changed"
+                    );
+                    changed = true;
                 }
             }
 
@@ -3364,16 +3376,32 @@ impl LiveCopilotPipeline {
                 reading.heart_and_soul.state,
             );
             if let Some(hs_state) = hs_confirmed {
-                match hs_state {
+                let hs_changed = match hs_state {
                     IconAvailabilityState::Disabled => {
-                        changed |= self.tracker.set_heart_and_soul_available(false);
+                        self.tracker.set_heart_and_soul_available(false)
                     }
                     IconAvailabilityState::Bright => {
                         if !self.tracker.state().buffs.heart_and_soul_active {
-                            changed |= self.tracker.set_heart_and_soul_available(true);
+                            self.tracker.set_heart_and_soul_available(true)
+                        } else {
+                            false
                         }
                     }
-                    IconAvailabilityState::Unknown => {}
+                    IconAvailabilityState::Unknown => false,
+                };
+                if hs_changed {
+                    tracing::debug!(
+                        action = "HeartAndSoul",
+                        state = ?hs_state,
+                        g_hat = ?reading.heart_and_soul.state_gain,
+                        alpha_hat = ?reading.heart_and_soul.veil_alpha,
+                        v_ratio = ?reading.heart_and_soul.v_ratio,
+                        chroma_ratio = ?reading.heart_and_soul.chroma_ratio,
+                        visible_slots = reading.heart_and_soul.visible_slots,
+                        learned_slots = reading.heart_and_soul.learned_baseline_slots,
+                        "hotbar specialist availability changed"
+                    );
+                    changed = true;
                 }
             }
 
@@ -3387,14 +3415,28 @@ impl LiveCopilotPipeline {
                 &mut self.specialist_debouncer.qi_pending,
                 reading.quick_innovation.state,
             ) {
-                match qi_state {
+                let qi_changed = match qi_state {
                     IconAvailabilityState::Disabled => {
-                        changed |= self.tracker.set_quick_innovation_available(false);
+                        self.tracker.set_quick_innovation_available(false)
                     }
                     IconAvailabilityState::Bright => {
-                        changed |= self.tracker.set_quick_innovation_available(true);
+                        self.tracker.set_quick_innovation_available(true)
                     }
-                    IconAvailabilityState::Unknown => {}
+                    IconAvailabilityState::Unknown => false,
+                };
+                if qi_changed {
+                    tracing::debug!(
+                        action = "QuickInnovation",
+                        state = ?qi_state,
+                        g_hat = ?reading.quick_innovation.state_gain,
+                        alpha_hat = ?reading.quick_innovation.veil_alpha,
+                        v_ratio = ?reading.quick_innovation.v_ratio,
+                        chroma_ratio = ?reading.quick_innovation.chroma_ratio,
+                        visible_slots = reading.quick_innovation.visible_slots,
+                        learned_slots = reading.quick_innovation.learned_baseline_slots,
+                        "hotbar specialist availability changed"
+                    );
+                    changed = true;
                 }
             }
 
@@ -3429,16 +3471,32 @@ impl LiveCopilotPipeline {
                 reading.trained_perfection.state,
             );
             if let Some(tp_state) = tp_confirmed {
-                match tp_state {
+                let tp_changed = match tp_state {
                     IconAvailabilityState::Disabled => {
-                        changed |= self.tracker.set_trained_perfection_available(false);
+                        self.tracker.set_trained_perfection_available(false)
                     }
                     IconAvailabilityState::Bright => {
                         if !self.tracker.state().buffs.trained_perfection_active {
-                            changed |= self.tracker.set_trained_perfection_available(true);
+                            self.tracker.set_trained_perfection_available(true)
+                        } else {
+                            false
                         }
                     }
-                    IconAvailabilityState::Unknown => {}
+                    IconAvailabilityState::Unknown => false,
+                };
+                if tp_changed {
+                    tracing::debug!(
+                        action = "TrainedPerfection",
+                        state = ?tp_state,
+                        g_hat = ?reading.trained_perfection.state_gain,
+                        alpha_hat = ?reading.trained_perfection.veil_alpha,
+                        v_ratio = ?reading.trained_perfection.v_ratio,
+                        chroma_ratio = ?reading.trained_perfection.chroma_ratio,
+                        visible_slots = reading.trained_perfection.visible_slots,
+                        learned_slots = reading.trained_perfection.learned_baseline_slots,
+                        "hotbar specialist availability changed"
+                    );
+                    changed = true;
                 }
             }
         } else {
@@ -4591,15 +4649,33 @@ fn run_worker_loop(
                 buffer_to_game_scale,
             );
             gcd_detector = Some(HotbarGcdDetector::from_dispatch_table(&table));
-            specialist_detector =
-                Some(HotbarSpecialistAvailabilityDetector::from_profile_snapshot(
-                    cfg.job,
-                    snap,
-                    frame_size,
-                    cfg.calibration,
-                    buffer_to_game_scale,
-                    IconAvailabilityConfig::default(),
-                ));
+            let det = HotbarSpecialistAvailabilityDetector::from_profile_snapshot(
+                cfg.job,
+                snap,
+                frame_size,
+                cfg.calibration,
+                buffer_to_game_scale,
+                IconAvailabilityConfig::default(),
+            );
+            let slot_summary: Vec<String> = det
+                .slots()
+                .map(|s| {
+                    format!(
+                        "{:?}@H{}-{:02}(alpha={})",
+                        s.action,
+                        s.bar + 1,
+                        s.slot + 1,
+                        s.alpha
+                    )
+                })
+                .collect();
+            tracing::info!(
+                job = ?cfg.job,
+                slot_count = det.slot_count(),
+                slots = %slot_summary.join(", "),
+                "initialized hotbar specialist availability detector"
+            );
+            specialist_detector = Some(det);
             gcd_detector_key = Some(gcd_key);
         }
 

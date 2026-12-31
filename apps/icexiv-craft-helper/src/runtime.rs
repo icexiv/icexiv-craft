@@ -43,13 +43,13 @@ use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
-    CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
+    CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
     DutySteadyHandObservationSource, ExpBarReader, ExpBarReading, HotbarGcdDetector,
     HotbarGcdReading, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
     IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
     RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
     SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
-    SynthesisWindowRois, TextMatchResult,
+    SynthesisWindowRois, TextMatchResult, TextPolarity, WindowArbiter, WindowHypothesis,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -755,6 +755,11 @@ impl LiveCopilotPipeline {
             matched_recipe_name: self.locked_recipe_name_hint.as_deref(),
             duty_action: self.locked_duty_action_hint,
         }
+    }
+
+    /// Whether the current active crafting session has locked/initialized a recognized recipe.
+    pub fn is_recipe_initialized(&self) -> bool {
+        self.recipe_initialized
     }
 
     /// 返回当前帧是否需要按需执行 `Synthesis` N47 配方标题封闭词表消歧：
@@ -4797,32 +4802,87 @@ fn run_worker_loop(
             None
         };
 
+        let text_polarity = TextPolarity::from_cfg_optional(&snap.cfg);
         let recipe_title_match = if read_out.observation.window_open
             && let Some(syn_rect) = read_out.synthesis_window_rect
             && let Some(candidate_names) =
                 pipeline.pending_recipe_title_candidates(&read_out.observation, &cfg, layout_kind)
         {
-            vision::match_recipe_title_in_frame(
+            vision::match_recipe_title_in_frame_with_polarity(
                 &captured.image,
                 syn_rect,
                 read_out.effective_rois.recipe_title,
                 &candidate_names,
+                text_polarity,
             )
         } else {
             None
         };
 
-        let synthesis_window_open = read_out.observation.window_open;
-        // Zero steady-state overhead gate: ONLY run CraftLogReader when synthesis window is
-        // closed AND the session is not already Idle (0.00 ms during active craft & idle).
-        let craft_log_open =
-            if !synthesis_window_open && pipeline.session_phase() != SessionPhase::Idle {
-                craft_log_reader.set_calibration(cfg.calibration);
-                craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-                craft_log_reader.detect_open(&captured.image).is_some()
+        // Layer-L3 Unified Window Competition Arbiter ({Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote}):
+        // Breaks the old one-way `if !synthesis_window_open` short-circuit!
+        // - Zero steady-state overhead when Synthesis has strong positive identity (>= 0.72) AND
+        //   either the recipe is locked or it does not overlap a projected notebook prior;
+        // - When Synthesis identity is weak OR recipe is not yet recognized and overlaps a projected
+        //   notebook prior, run CraftLogReader in the SAME frame and let WindowArbiter adjudicate
+        //   so WKSRecipeNotebook / RecipeNote can veto a Synthesis false positive immediately.
+        let arbiter = WindowArbiter::default();
+        craft_log_reader.set_calibration(cfg.calibration);
+        craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+        craft_log_reader.set_text_polarity(text_polarity);
+
+        let craft_log_open = if read_out.observation.window_open {
+            if let Some(syn_rect) = read_out.synthesis_window_rect {
+                let mut nb_priors: Vec<PixelRect> = Vec::with_capacity(2);
+                for kind in [
+                    CraftLogWindowKind::WKSRecipeNotebook,
+                    CraftLogWindowKind::RecipeNote,
+                ] {
+                    if let Some((rect, _, _)) =
+                        craft_log_reader.project_window_rect(kind, frame_size.0, frame_size.1)
+                    {
+                        nb_priors.push(rect);
+                    }
+                }
+                let recipe_recognized =
+                    cfg.pinned_spec.is_some() || pipeline.is_recipe_initialized();
+                if arbiter.should_challenge_synthesis(
+                    syn_rect,
+                    read_out.identity_score,
+                    recipe_recognized,
+                    &nb_priors,
+                ) {
+                    if let Some(nb_det) = craft_log_reader.detect_open(&captured.image) {
+                        let syn_hyp = WindowHypothesis::from_synthesis_read(&read_out);
+                        let nb_hyp = WindowHypothesis::from_craft_log_detection(&nb_det);
+                        let decision = arbiter.arbitrate(syn_hyp, &[nb_hyp]);
+                        if !decision.synthesis_active() {
+                            tracing::debug!(
+                                winner = ?decision.active,
+                                syn_id = read_out.identity_score,
+                                nb_score = nb_det.score,
+                                "WindowArbiter vetoed weak/overlapping Synthesis hypothesis in favor of confirmed craft log"
+                            );
+                            read_out.observation.window_open = false;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 false
-            };
+            }
+        } else if pipeline.session_phase() != SessionPhase::Idle {
+            craft_log_reader.detect_open(&captured.image).is_some()
+        } else {
+            false
+        };
+        let synthesis_window_open = read_out.observation.window_open;
 
         match pipeline.ingest_sample_with_full_observations_and_craft_log(
             captured.backend_name.as_ref(),

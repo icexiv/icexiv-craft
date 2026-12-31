@@ -25,9 +25,10 @@ use icexiv_data::dat::{AddonAnchor, AddonData, FfxivCfg};
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
+use crate::primitives::{TextPolarity, detect_structural_line_1d};
 use crate::text_match::{
     BitmapTextFont, FontGenCache, TextForegroundCrop, TextTemplate, best_shift_zncc,
-    extract_dark_panel_text_crop, resample_bilinear,
+    extract_panel_text_crop, resample_bilinear,
 };
 
 /// `RecipeNote` logical base dimensions (`ui/uld/recipenotebook.uld` `N1`).
@@ -52,15 +53,8 @@ pub const CRAFT_LOG_MIN_TITLE_BAR_HEIGHT_PX: f32 = 12.0;
 /// Local micro-probe offsets (in 100% logical pixels, scaled by effective UI scale).
 const LOCAL_PROBES: &[(f32, f32)] = &[(0.0, 0.0), (0.0, -4.0), (0.0, 4.0), (-4.0, 0.0), (4.0, 0.0)];
 
-/// Local dark-panel uniformity ROI `(x, y, w, h)` in logical coordinates.
-const PANEL_BG_ROI_LOGICAL: (f32, f32, f32, f32) = (6.0, 4.0, 210.0, 32.0);
 /// Local top horizontal divider span `[x0, x1]` in logical coordinates.
 const DIVIDER_X_RANGE_LOGICAL: (f32, f32) = (12.0, 220.0);
-
-/// Maximum panel median luminance (accepts Default Dark & Classic Blue; rejects Light theme).
-const MAX_DARK_PANEL_MEDIAN_LUM: f32 = 105.0;
-/// Maximum panel luminance IQR (controls uniformity while allowing subtle vertical gradients).
-const MAX_DARK_PANEL_IQR: f32 = 38.0;
 
 /// Landmark A closed-set ZNCC acceptance thresholds.
 pub const CRAFT_LOG_TITLE_MIN_ZNCC: f32 = 0.58;
@@ -209,6 +203,12 @@ pub struct CraftLogDetection {
     pub landmark: CraftLogLandmark,
     pub score: f32,
     pub source: CraftLogRectSource,
+    /// Negative-vocabulary separation margin (`target_zncc - best_negative_zncc`), for `WindowArbiter`.
+    #[serde(default)]
+    pub negative_margin: f32,
+    /// Structural divider/landmark support score (`0.0..=1.0`), for `WindowArbiter`.
+    #[serde(default)]
+    pub structure_score: f32,
 }
 
 struct CraftLogTemplates {
@@ -272,13 +272,14 @@ fn shared_templates() -> Option<Arc<CraftLogTemplates>> {
     SHARED_CRAFT_LOG_TEMPLATES.get_or_build(CraftLogTemplates::build)
 }
 
-/// Reusable, local-ROI-only detector for `RecipeNote` and `WKSRecipeNotebook`.
+/// Reusable, local-ROI-only detector for `RecipeNote` and `WKSRecipeNotebook` (all 8 themes).
 #[derive(Debug, Clone)]
 pub struct CraftLogReader {
     addon: AddonData,
     cfg: FfxivCfg,
     calibration: GeometryCalibration,
     buffer_to_game_scale: f32,
+    text_polarity: TextPolarity,
 }
 
 impl Default for CraftLogReader {
@@ -288,6 +289,7 @@ impl Default for CraftLogReader {
             cfg: FfxivCfg::default(),
             calibration: GeometryCalibration::default(),
             buffer_to_game_scale: 1.0,
+            text_polarity: TextPolarity::AutoBlind,
         }
     }
 }
@@ -299,12 +301,27 @@ impl CraftLogReader {
         calibration: GeometryCalibration,
         buffer_to_game_scale: f32,
     ) -> Self {
+        let text_polarity = TextPolarity::from_cfg_optional(&cfg);
         Self {
             addon,
             cfg,
             calibration,
             buffer_to_game_scale: sanitize_scale(buffer_to_game_scale),
+            text_polarity,
         }
+    }
+
+    pub fn with_text_polarity(mut self, polarity: TextPolarity) -> Self {
+        self.text_polarity = polarity;
+        self
+    }
+
+    pub fn set_text_polarity(&mut self, polarity: TextPolarity) {
+        self.text_polarity = polarity;
+    }
+
+    pub const fn text_polarity(&self) -> TextPolarity {
+        self.text_polarity
     }
 
     pub fn from_profile_snapshot(
@@ -330,9 +347,11 @@ impl CraftLogReader {
         self.cfg = snapshot.cfg.clone();
         self.calibration = calibration;
         self.buffer_to_game_scale = sanitize_scale(buffer_to_game_scale);
+        self.text_polarity = TextPolarity::from_cfg_optional(&self.cfg);
     }
 
     pub fn update_addon_and_cfg(&mut self, addon: AddonData, cfg: FfxivCfg) {
+        self.text_polarity = TextPolarity::from_cfg_optional(&cfg);
         self.addon = addon;
         self.cfg = cfg;
     }
@@ -463,7 +482,9 @@ impl CraftLogReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some(score) = verify_landmark_a(frame, kind, ox, oy, eff_scale, templates) {
+            if let Some((score, neg_margin, struct_sc)) =
+                verify_landmark_a(frame, kind, ox, oy, eff_scale, templates, self.text_polarity)
+            {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(frame_w, frame_h);
                 return Some(CraftLogDetection {
@@ -472,6 +493,8 @@ impl CraftLogReader {
                     landmark: CraftLogLandmark::TitleBar,
                     score,
                     source,
+                    negative_margin: neg_margin,
+                    structure_score: struct_sc,
                 });
             }
         }
@@ -480,7 +503,9 @@ impl CraftLogReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some(score) = verify_landmark_b(frame, kind, ox, oy, eff_scale, templates) {
+            if let Some(score) =
+                verify_landmark_b(frame, kind, ox, oy, eff_scale, templates, self.text_polarity)
+            {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(frame_w, frame_h);
                 return Some(CraftLogDetection {
@@ -489,6 +514,8 @@ impl CraftLogReader {
                     landmark: CraftLogLandmark::StartButtonCorroborated,
                     score,
                     source,
+                    negative_margin: (score - 0.35).clamp(0.0, 1.0),
+                    structure_score: 0.75,
                 });
             }
         }
@@ -540,18 +567,13 @@ fn verify_landmark_a(
     origin_y: f32,
     eff_scale: f32,
     templates: &CraftLogTemplates,
-) -> Option<f32> {
-    // 1. Local dark / classic-blue panel uniformity check on (6, 4, 210×32).
-    if !verify_dark_panel_uniformity(frame, origin_x, origin_y, eff_scale) {
-        return None;
-    }
+    polarity: TextPolarity,
+) -> Option<(f32, f32, f32)> {
+    // 1. Polarity-invariant L1 D4 top horizontal structural divider check (all 8 themes).
+    let struct_score = verify_top_horizontal_divider(frame, kind, origin_x, origin_y, eff_scale)?;
 
-    // 2. Local top horizontal divider line check.
-    if !verify_top_horizontal_divider(frame, kind, origin_x, origin_y, eff_scale) {
-        return None;
-    }
-
-    // 3. Top-left title bar closed-set ZNCC with aspect ratio & negative-title margin gate.
+    // 2. Top-left title bar closed-set ZNCC with aspect ratio & negative-title margin gate
+    //    using L1 2D local-median foreground extraction (`P6` / `P1b`).
     let roi = crop_logical_rect(
         frame,
         origin_x,
@@ -559,7 +581,7 @@ fn verify_landmark_a(
         eff_scale,
         kind.title_roi_logical(),
     )?;
-    let crop = extract_dark_panel_text_crop(&roi)?;
+    let crop = extract_panel_text_crop(&roi, polarity)?;
     if crop.height < 6 {
         return None;
     }
@@ -582,11 +604,12 @@ fn verify_landmark_a(
             best_neg = s;
         }
     }
-    if target_zncc - best_neg < CRAFT_LOG_TITLE_MIN_MARGIN {
+    let margin = target_zncc - best_neg;
+    if margin < CRAFT_LOG_TITLE_MIN_MARGIN {
         return None;
     }
 
-    Some(target_zncc)
+    Some((target_zncc, margin.clamp(0.0, 1.0), struct_score))
 }
 
 fn verify_landmark_b(
@@ -596,8 +619,9 @@ fn verify_landmark_b(
     origin_y: f32,
     eff_scale: f32,
     templates: &CraftLogTemplates,
+    polarity: TextPolarity,
 ) -> Option<f32> {
-    // 1. Primary button: `"开始制作作业"` (warm-gold enabled OR muted-grey disabled).
+    // 1. Primary button: `"开始制作作业"` (polarity-invariant button text extraction across all 8 themes).
     let btn_roi = crop_logical_rect(
         frame,
         origin_x,
@@ -614,11 +638,10 @@ fn verify_landmark_b(
     //    (a) Right-column `"可制作数量"` label (`zncc >= 0.54`), OR
     //    (b) (`RecipeNote` only) `"开始简易制作作业"` button (`zncc >= 0.56`).
     let (cx, cy, cw, ch) = kind.craftable_label_roi_logical();
-    // Slight 2px logical padding absorbs sub-pixel ascender/descender placement safely.
     let padded_craftable = (cx - 2.0, cy - 2.0, cw + 4.0, ch + 4.0);
     let craftable_corrob =
         crop_logical_rect(frame, origin_x, origin_y, eff_scale, padded_craftable)
-            .and_then(|label_roi| extract_dark_panel_text_crop(&label_roi))
+            .and_then(|label_roi| extract_panel_text_crop(&label_roi, polarity))
             .filter(|crop| crop.height >= 6 && (2.8..=6.6).contains(&crop.aspect_ratio()))
             .map(|crop| score_crop_against_template(&crop, &templates.craftable_label))
             .filter(|&s| s >= CRAFT_LOG_CRAFTABLE_LABEL_MIN_ZNCC);
@@ -634,131 +657,44 @@ fn verify_landmark_b(
     Some(btn_zncc.min(corrob_zncc))
 }
 
-fn verify_dark_panel_uniformity(
-    frame: &RgbaImage,
-    origin_x: f32,
-    origin_y: f32,
-    eff_scale: f32,
-) -> bool {
-    let roi = match crop_logical_rect(frame, origin_x, origin_y, eff_scale, PANEL_BG_ROI_LOGICAL) {
-        Some(r) => r,
-        None => return false,
-    };
-    let (w, h) = roi.dimensions();
-    if w < 24 || h < 8 {
-        return false;
-    }
-
-    let mut lums = Vec::with_capacity((w * h) as usize);
-    for px in roi.pixels() {
-        lums.push(pixel_lum(px[0], px[1], px[2]));
-    }
-    if lums.len() < 32 {
-        return false;
-    }
-    lums.sort_by(|a, b| a.total_cmp(b));
-    let n = lums.len();
-    let q25 = lums[n / 4];
-    let median = lums[n / 2];
-    let q75 = lums[(n * 3) / 4];
-    let iqr = q75 - q25;
-
-    median <= MAX_DARK_PANEL_MEDIAN_LUM && iqr <= MAX_DARK_PANEL_IQR
-}
-
 fn verify_top_horizontal_divider(
     frame: &RgbaImage,
     kind: CraftLogWindowKind,
     origin_x: f32,
     origin_y: f32,
     eff_scale: f32,
-) -> bool {
+) -> Option<f32> {
     let (fw, fh) = frame.dimensions();
     let x0 = (origin_x + DIVIDER_X_RANGE_LOGICAL.0 * eff_scale)
         .round()
-        .clamp(0.0, fw as f32) as u32;
+        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
     let x1 = (origin_x + DIVIDER_X_RANGE_LOGICAL.1 * eff_scale)
         .round()
-        .clamp(0.0, fw as f32) as u32;
-    let span = x1.saturating_sub(x0);
-    if span < 24 {
-        return false;
+        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
+    if x1 <= x0 + 24 {
+        return None;
     }
 
+    let half_k = (2.5 * eff_scale).round().clamp(2.0, 5.0) as usize;
+    let mut best_score: Option<f32> = None;
     for &y_logical in kind.divider_y_candidates_logical() {
-        if check_single_horizontal_divider(frame, origin_y, eff_scale, y_logical, x0, x1, fh) {
-            return true;
+        let band_y0 = (origin_y + (y_logical - 2.5) * eff_scale)
+            .floor()
+            .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
+        let band_y1 = (origin_y + (y_logical + 4.5) * eff_scale)
+            .ceil()
+            .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
+        if let Some(line) =
+            detect_structural_line_1d(frame, x0, x1, band_y0, band_y1, half_k, 12.0, 0.55)
+        {
+            let sc = ((line.peak_energy / 40.0).clamp(0.3, 1.0) * 0.45
+                + line.coverage * 0.30
+                + line.coherence * 0.25)
+                .clamp(0.0, 1.0);
+            best_score = Some(best_score.map_or(sc, |prev| prev.max(sc)));
         }
     }
-    false
-}
-
-fn check_single_horizontal_divider(
-    frame: &RgbaImage,
-    origin_y: f32,
-    eff_scale: f32,
-    y_logical: f32,
-    x0: u32,
-    x1: u32,
-    fh: u32,
-) -> bool {
-    let span = (x1 - x0) as usize;
-    if span < 24 || fh < 4 {
-        return false;
-    }
-
-    // Reference clean panel row immediately adjacent to the divider:
-    // - For title-bar bottom dividers (`y <= 40`), compare against the clean title bar interior above.
-    // - For `RecipeNote` `N106` (`y = 76`, right below class tabs), compare against the clean panel below.
-    let ref_offset = if y_logical <= 40.0 { -4.5 } else { 5.5 };
-    let ref_y_f = (origin_y + (y_logical + ref_offset) * eff_scale).round();
-    if ref_y_f < 0.0 || ref_y_f >= fh as f32 {
-        return false;
-    }
-    let ref_y = ref_y_f as u32;
-
-    let band_y0 = (origin_y + (y_logical - 1.5) * eff_scale)
-        .floor()
-        .clamp(0.0, (fh - 1) as f32) as u32;
-    let band_y1 = (origin_y + (y_logical + 3.5) * eff_scale)
-        .ceil()
-        .clamp(0.0, (fh - 1) as f32) as u32;
-    if band_y0 > band_y1 {
-        return false;
-    }
-
-    let mut row_lums = Vec::with_capacity(span);
-    for y in band_y0..=band_y1 {
-        if y == ref_y {
-            continue;
-        }
-        row_lums.clear();
-        let mut contrast_cols = 0usize;
-        for x in x0..x1 {
-            let px = frame.get_pixel(x, y);
-            let rpx = frame.get_pixel(x, ref_y);
-            let lum = pixel_lum(px[0], px[1], px[2]);
-            let rlum = pixel_lum(rpx[0], rpx[1], rpx[2]);
-            row_lums.push(lum);
-            let lum_diff = (lum - rlum).abs();
-            let ch_diff = (f32::from(px[0]) - f32::from(rpx[0]))
-                .abs()
-                .max((f32::from(px[1]) - f32::from(rpx[1])).abs())
-                .max((f32::from(px[2]) - f32::from(rpx[2])).abs());
-            if lum_diff >= 12.0 || ch_diff >= 14.0 {
-                contrast_cols += 1;
-            }
-        }
-        if contrast_cols * 100 < span * 55 {
-            continue;
-        }
-        row_lums.sort_by(|a, b| a.total_cmp(b));
-        let iqr = row_lums[(span * 3) / 4] - row_lums[span / 4];
-        if iqr <= 38.0 {
-            return true;
-        }
-    }
-    false
+    best_score
 }
 
 fn match_button_text(
@@ -777,7 +713,7 @@ fn match_button_text(
         }
     }
 
-    if let Some(crop) = extract_dark_panel_text_crop(roi) {
+    if let Some(crop) = extract_panel_text_crop(roi, TextPolarity::AutoBlind) {
         let ar = crop.aspect_ratio();
         if crop.height >= 6 && ar >= min_ar && ar <= max_ar {
             let score = score_crop_against_template(&crop, template);
@@ -838,8 +774,8 @@ fn extract_button_bright_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop
             let g = f32::from(px[1]);
             let b = f32::from(px[2]);
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let lum_diff = (lum - bg_lum).max(0.0);
-            let ch_diff = (r - bg_r).max(g - bg_g).max(b - bg_b).max(0.0);
+            let lum_diff = (lum - bg_lum).abs();
+            let ch_diff = (r - bg_r).abs().max((g - bg_g).abs()).max((b - bg_b).abs());
             let val = lum_diff.max(ch_diff);
             sig[y * w_usize + x] = val;
             if val > peak_sig {
@@ -1015,11 +951,6 @@ fn crop_logical_rect(
         return None;
     }
     Some(imageops::crop_imm(frame, x, y, clamped_w, clamped_h).to_image())
-}
-
-#[inline]
-fn pixel_lum(r: u8, g: u8, b: u8) -> f32 {
-    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
 #[cfg(test)]

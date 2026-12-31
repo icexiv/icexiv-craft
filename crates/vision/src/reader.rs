@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_sim::CraftCondition;
@@ -12,30 +12,74 @@ use crate::calibration::{
 };
 use crate::condition::{
     ConditionClassification, ConditionTextHint, OrbClassification,
-    classify_condition_joint_with_flag,
+    classify_condition_joint_with_flag_and_polarity,
 };
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, FractionReadResult, UintReadResult, binarize_roi,
     extract_components, read_fraction_with_family, read_fraction_with_family_and_coverage,
     read_uint_with_family, read_uint_with_family_and_coverage,
 };
+use crate::primitives::{
+    TextPolarity, detect_empty_panel_median_diff, detect_structural_line_1d,
+    trace_structural_line_x_span,
+};
+use crate::text_match::{
+    BitmapTextFont, FontGenCache, TextTemplate, best_shift_zncc, extract_panel_text_crop,
+    resample_bilinear,
+};
 use crate::{SynthesisObservation, ValuePair};
 
-/// `Synthesis` 窗口底部居中金色双箭头展开钮（`▲▲`）的实机标定归一化质心
-const CHEVRON_NORM_CX: f32 = 0.4983;
-const CHEVRON_NORM_CY: f32 = 0.9009;
-
-/// `Synthesis` 窗口内 `工次` 正下方横贯全窗的浅灰浮雕水平分割线（实机 0.0px 不变特征，
-/// 无论 `ADDON.DAT` 九宫格锚点 `b1=0..8`、真实制作 vs 制作模拟器、收藏品 vs 普通配方、底部面板展开/折叠均恒定）
+/// `Synthesis` 窗口内 `工次` 正下方横贯全窗的水平分割线归一化纵坐标与水平跨度（全 8 主题 ULD 几何不变）
 const DIVIDER_NORM_Y: f32 = 87.9 / 568.5;
 const DIVIDER_NORM_CX: f32 = 356.5 / 714.0;
 const DIVIDER_NORM_W: f32 = 686.0 / 714.0;
 
-/// 收藏品橙色外框上下横边与品质进度条底缘的归一化纵坐标（用于 100% 区分收藏品 vs 普通 HQ 布局）
-const COLLECTABLE_BORDER_TOP_NORM_Y: f32 = (87.9 + 61.0) / 568.5;
-const COLLECTABLE_BORDER_BOT_NORM_Y: f32 = (87.9 + 179.0) / 568.5;
-const QUALITY_BAR_RIM_COLLECTABLE_NORM_Y: f32 = (87.9 + 108.0) / 568.5;
-const QUALITY_BAR_RIM_NORMAL_HQ_NORM_Y: f32 = (87.9 + 120.0) / 568.5;
+/// 共享的 `Synthesis` 正身份门控与布局识别中文模板（原生 `ChnAXIS`，自动随字体代际热重建）
+struct SynthesisIdentityTemplates {
+    lbl_durability: TextTemplate,
+    lbl_condition: TextTemplate,
+    lbl_progress: TextTemplate,
+    lbl_quality: TextTemplate,
+    lbl_step: TextTemplate,
+    neg_titles: Vec<TextTemplate>,
+}
+
+impl SynthesisIdentityTemplates {
+    fn build(font: &dyn BitmapTextFont) -> Option<Self> {
+        const H: usize = 16;
+        let lbl_durability = TextTemplate::rasterize(font, "耐久", H)?;
+        let lbl_condition = TextTemplate::rasterize(font, "状态", H)?;
+        let lbl_progress = TextTemplate::rasterize(font, "进展", H)?;
+        let lbl_quality = TextTemplate::rasterize(font, "品质", H)?;
+        let lbl_step = TextTemplate::rasterize(font, "工次", H)?;
+        let mut neg_titles = Vec::new();
+        for &neg in &["制作笔记", "宇宙制作笔记", "探索任务", "角色", "采集笔记"] {
+            if let Some(t) = TextTemplate::rasterize(font, neg, H) {
+                neg_titles.push(t);
+            }
+        }
+        Some(Self {
+            lbl_durability,
+            lbl_condition,
+            lbl_progress,
+            lbl_quality,
+            lbl_step,
+            neg_titles,
+        })
+    }
+}
+
+static SHARED_SYNTH_IDENTITY: FontGenCache<SynthesisIdentityTemplates> = FontGenCache::new();
+
+fn shared_synth_identity() -> Option<Arc<SynthesisIdentityTemplates>> {
+    SHARED_SYNTH_IDENTITY.get_or_build(SynthesisIdentityTemplates::build)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdentityEvidence {
+    identity_score: f32,
+    negative_margin: f32,
+}
 
 /// 单帧视觉读取的详细诊断结果（除 `SynthesisObservation` 外包含状态球/文字联合分类详情、自动重定位偏移与耗时）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +103,15 @@ pub struct FrameReadOutput {
     /// 工次（`step_count`）OCR 产出的 Top 备选步数（1..=999，不含主值），供上游会话追踪器做步数连续性消歧
     #[serde(default)]
     pub step_alternatives: Vec<u16>,
+    /// `Synthesis` 正身份门控得分（`0.0..=1.0`，由独有中文标签 ZNCC 均值导出，供 `WindowArbiter` 仲裁）
+    #[serde(default)]
+    pub identity_score: f32,
+    /// `Synthesis` 正身份相对负词表窗口标题的安全边际（`0.0..=1.0`，供 `WindowArbiter` 仲裁）
+    #[serde(default)]
+    pub negative_margin: f32,
+    /// 水平分割线结构支持分（`0.0..=1.0`，供 `WindowArbiter` 仲裁）
+    #[serde(default)]
+    pub structure_score: f32,
 }
 
 /// `Synthesis` 窗口核心数值字段（进展 / 品质 / 工次 / 耐久）的最低 OCR 余弦置信度门槛
@@ -157,6 +210,8 @@ pub struct SynthesisFrameReader {
     pub known_max_cp: Option<u32>,
     /// 可选当前活动配方的有效 `ConditionsFlag`（用于候选状态掩码过滤；`None` 时开放全部 11 种状态）
     pub conditions_flag: Option<u16>,
+    /// 可选 1-bit L1 面板文字极性提示（`AutoBlind` 时全盲兼容全部 8 主题；显式或从 `FFXIV.cfg` 透传时启用 `P6` 描边裁切）
+    pub text_polarity: TextPolarity,
     /// 先验框读不到制作窗时，是否启用整帧轻量化自动重定位（默认开启）
     pub auto_relocate: bool,
     /// 空闲态整屏重定位最小冷却间隔（默认 1.5s；首帧 / 重置后 / `window_open: true -> false` 跃迁均立即放行）
@@ -172,6 +227,7 @@ impl Default for SynthesisFrameReader {
             parameter_rois: ParameterWidgetRois::default(),
             known_max_cp: None,
             conditions_flag: None,
+            text_polarity: TextPolarity::AutoBlind,
             auto_relocate: true,
             relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
             live_offset: Mutex::new(LiveOffsetState::default()),
@@ -187,6 +243,7 @@ impl Clone for SynthesisFrameReader {
             parameter_rois: self.parameter_rois,
             known_max_cp: self.known_max_cp,
             conditions_flag: self.conditions_flag,
+            text_polarity: self.text_polarity,
             auto_relocate: self.auto_relocate,
             relocate_cooldown: self.relocate_cooldown,
             live_offset: Mutex::new(cached),
@@ -202,6 +259,12 @@ impl SynthesisFrameReader {
 
     pub fn with_conditions_flag(mut self, flag: Option<u16>) -> Self {
         self.conditions_flag = flag;
+        self
+    }
+
+    /// 显式指定可选 L1 1-bit 面板文字极性提示（`AutoBlind` / `LightOnDark` / `DarkOnLight`）
+    pub fn with_text_polarity(mut self, polarity: TextPolarity) -> Self {
+        self.text_polarity = polarity;
         self
     }
 
@@ -370,8 +433,20 @@ impl SynthesisFrameReader {
             })
         });
 
+        let eff_polarity = if self.text_polarity == TextPolarity::AutoBlind {
+            TextPolarity::from_cfg_optional(&snapshot.cfg)
+        } else {
+            self.text_polarity
+        };
+
         match syn_cal {
-            Some(sc) => self.read_frame_calibrated(frame, &sc, param_cal.as_ref(), text_hint),
+            Some(sc) => self.read_frame_calibrated_with_polarity(
+                frame,
+                &sc,
+                param_cal.as_ref(),
+                text_hint,
+                eff_polarity,
+            ),
             None => FrameReadOutput {
                 observation: SynthesisObservation::default(),
                 orb_classification: None,
@@ -382,6 +457,9 @@ impl SynthesisFrameReader {
                 effective_rois: self.synthesis_rois,
                 buff_panel_empty: None,
                 step_alternatives: Vec::new(),
+                identity_score: 0.0,
+                negative_margin: 0.0,
+                structure_score: 0.0,
             },
         }
     }
@@ -393,6 +471,23 @@ impl SynthesisFrameReader {
         syn_cal: &WindowCalibration,
         param_cal: Option<&WindowCalibration>,
         text_hint: Option<&ConditionTextHint>,
+    ) -> FrameReadOutput {
+        self.read_frame_calibrated_with_polarity(
+            frame,
+            syn_cal,
+            param_cal,
+            text_hint,
+            self.text_polarity,
+        )
+    }
+
+    fn read_frame_calibrated_with_polarity(
+        &self,
+        frame: &RgbaImage,
+        syn_cal: &WindowCalibration,
+        param_cal: Option<&WindowCalibration>,
+        text_hint: Option<&ConditionTextHint>,
+        polarity: TextPolarity,
     ) -> FrameReadOutput {
         let start = Instant::now();
         let (fw, fh) = frame.dimensions();
@@ -422,19 +517,27 @@ impl SynthesisFrameReader {
         });
 
         let scale_ratio = (syn_cal.eff_scale / 1.5).max(0.5);
-        // 至少保持 ±40px 纵向局部精对准窗口：兼容 macOS 窗口模式未裁切 28~36px 标题栏时的残余纵向偏移
+        // Tight local search (±8 logical px) hits steady-state 1px divider without jumping onto
+        // neighboring borders or Collectable progress bars (and is ~4× faster than ±40px).
+        let tight_search_y = (8.0 * syn_cal.eff_scale).clamp(6.0, 20.0);
+        // Wide local search (±40px) covers macOS titlebar drift (~28~36px) when tight search misses.
         let local_search_y = (40.0 * scale_ratio).max(40.0);
         let drag_search_y = (96.0 * scale_ratio).max(76.0);
 
-        // 1. 热路径：若已锁定实时偏移 `(live_dx, live_dy)`，先用 `工次` 下方水平分割线做 1px 精对准再读取
+        // 1. 热路径：若已锁定实时偏移 `(live_dx, live_dy)`，先用 L1 `D4` 水平分割线做 1px 精对准再读取
         let cached_offset = self.live_offset();
         if let Some((dx, dy)) = cached_offset {
             let shifted_cal = shift_calibration(syn_cal, dx, dy);
-            let divider_aligned = refine_origin_via_divider(frame, &shifted_cal, local_search_y)
+            let divider_aligned = refine_origin_via_divider(frame, &shifted_cal, tight_search_y)
+                .or_else(|| refine_origin_via_divider(frame, &shifted_cal, local_search_y))
                 .or_else(|| refine_origin_via_divider(frame, &shifted_cal, drag_search_y));
-            let divider_found = divider_aligned.is_some();
-            let aligned_cal = divider_aligned.unwrap_or(shifted_cal);
-            if let Some(fields) = self.read_core_fields_at(frame, &aligned_cal, divider_found) {
+            let (aligned_cal, divider_score) = match divider_aligned {
+                Some((cal, sc)) => (cal, sc),
+                None => (shifted_cal, 0.0),
+            };
+            if let Some(fields) =
+                self.read_core_fields_at(frame, &aligned_cal, divider_score, polarity)
+            {
                 let live_dx = aligned_cal.origin_x - syn_cal.origin_x;
                 let live_dy = aligned_cal.origin_y - syn_cal.origin_y;
                 let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
@@ -451,63 +554,65 @@ impl SynthesisFrameReader {
                     cp_read,
                     text_hint,
                     offset,
+                    polarity,
                     start,
                 );
             }
         }
 
-        // 2. 尝试原始 `ADDON.DAT` 先验位置（先以水平分割线 1px 精对准收束 ±36px 内的锚点/拖动/练习窗偏差）
-        let prior_aligned = refine_origin_via_divider(frame, syn_cal, local_search_y);
-        if let Some(aligned_cal) = prior_aligned {
-            if let Some(fields) = self.read_core_fields_at(frame, &aligned_cal, true) {
-                let live_dx = aligned_cal.origin_x - syn_cal.origin_x;
-                let live_dy = aligned_cal.origin_y - syn_cal.origin_y;
-                let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
-                    if cached_offset.is_some() {
-                        self.set_live_offset_open(None);
-                    } else {
-                        self.record_window_open();
-                    }
-                    (0.0, 0.0)
+        // 2. 尝试原始 `ADDON.DAT` 先验位置：优先 ±8 逻辑像素紧搜，失败再扩至 ±40px，最后兜底原始先验
+        let try_prior_candidate = |cal: &WindowCalibration, div_score: f32| -> Option<FrameReadOutput> {
+            let fields = self.read_core_fields_at(frame, cal, div_score, polarity)?;
+            let live_dx = cal.origin_x - syn_cal.origin_x;
+            let live_dy = cal.origin_y - syn_cal.origin_y;
+            let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
+                if cached_offset.is_some() {
+                    self.set_live_offset_open(None);
                 } else {
-                    self.set_live_offset_open(Some((live_dx, live_dy)));
-                    (live_dx, live_dy)
-                };
-                return self.finalize_open_output(
-                    frame,
-                    &aligned_cal,
-                    fields,
-                    cp_read,
-                    text_hint,
-                    offset,
-                    start,
-                );
-            }
-        } else if let Some(fields) = self.read_core_fields_at(frame, syn_cal, false) {
-            if cached_offset.is_some() {
-                self.set_live_offset_open(None);
+                    self.record_window_open();
+                }
+                (0.0, 0.0)
             } else {
-                self.record_window_open();
-            }
-            return self.finalize_open_output(
+                self.set_live_offset_open(Some((live_dx, live_dy)));
+                (live_dx, live_dy)
+            };
+            Some(self.finalize_open_output(
                 frame,
-                syn_cal,
+                cal,
                 fields,
                 cp_read,
                 text_hint,
-                (0.0, 0.0),
+                offset,
+                polarity,
                 start,
-            );
+            ))
+        };
+
+        if let Some((aligned_cal, divider_score)) =
+            refine_origin_via_divider(frame, syn_cal, tight_search_y)
+            && let Some(out) = try_prior_candidate(&aligned_cal, divider_score)
+        {
+            return out;
+        }
+        if let Some((aligned_cal, divider_score)) =
+            refine_origin_via_divider(frame, syn_cal, local_search_y)
+            && let Some(out) = try_prior_candidate(&aligned_cal, divider_score)
+        {
+            return out;
+        }
+        if let Some(out) = try_prior_candidate(syn_cal, 0.0) {
+            return out;
         }
 
-        // 3. 热路径与先验框均未命中 -> 带 1.5s 空闲冷却 + 静态帧粗亮度签名跳过的整帧轻量化自动重定位
-        //    （首次调用、显式重置后及 `window_open: true -> false` 跃迁瞬间始终零节流立即执行）
+        // 3. 热路径与先验框均未命中 -> 带 1.5s 空闲冷却 + 静态帧粗亮度签名跳过的整帧边沿梯度重定位
         if self.auto_relocate {
             let cur_sig = CoarseFrameSignature::from_rgba(frame);
             let now = Instant::now();
             if self.should_attempt_relocate(now, cur_sig) {
                 self.record_relocate_scan_started();
-                if let Some((found_cal, fields)) = self.relocate_synthesis_window(frame, syn_cal) {
+                if let Some((found_cal, fields)) =
+                    self.relocate_synthesis_window(frame, syn_cal, polarity)
+                {
                     let live_dx = found_cal.origin_x - syn_cal.origin_x;
                     let live_dy = found_cal.origin_y - syn_cal.origin_y;
                     let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
@@ -518,14 +623,21 @@ impl SynthesisFrameReader {
                         (live_dx, live_dy)
                     };
                     return self.finalize_open_output(
-                        frame, &found_cal, fields, cp_read, text_hint, offset, start,
+                        frame,
+                        &found_cal,
+                        fields,
+                        cp_read,
+                        text_hint,
+                        offset,
+                        polarity,
+                        start,
                     );
                 }
                 self.record_relocate_miss(now, cur_sig);
             }
         }
 
-        // 确认制作窗口当前未开启（拖动/遮挡期间短暂保留上次偏移，避免单帧失锁导致丢失追踪）
+        // 确认制作窗口当前未开启
         self.record_live_offset_miss();
         FrameReadOutput {
             observation: SynthesisObservation {
@@ -541,6 +653,9 @@ impl SynthesisFrameReader {
             effective_rois: self.synthesis_rois,
             buff_panel_empty: None,
             step_alternatives: Vec::new(),
+            identity_score: 0.0,
+            negative_margin: 0.0,
+            structure_score: 0.0,
         }
     }
 
@@ -548,18 +663,35 @@ impl SynthesisFrameReader {
         &self,
         frame: &RgbaImage,
         syn_cal: &WindowCalibration,
-        divider_found: bool,
+        divider_score: f32,
+        polarity: TextPolarity,
     ) -> Option<CoreSynthesisFields> {
         let (fw, fh) = frame.dimensions();
-        let effective_rois = resolve_effective_rois(frame, syn_cal, self.synthesis_rois);
-        let panel_likely_open = detect_synthesis_panel_signature(frame, syn_cal, &effective_rois);
+        let divider_found = divider_score > 0.0;
+        let panel_mode = DigitReadMode::Panel(polarity);
+        let (effective_rois, precomputed_pq) =
+            resolve_effective_rois_with_scores(frame, syn_cal, self.synthesis_rois, polarity);
+
+        // Positive Identity Gate (when native ChnAXIS CJK font is available):
+        // Never allow Synthesis window_open purely from "panel + divider + 2 numbers"!
+        // Must confirm >= 2 unique Synthesis CJK labels ("工次"/"耐久"/"进展"/"品质"/"状态")
+        // AND reject negative notebook/mission titles ("宇宙制作笔记"/"制作笔记"/"探索任务"/"角色").
+        let identity_opt = shared_synth_identity();
+        let identity_evidence = if let Some(ref tmpls) = identity_opt {
+            verify_synthesis_identity(frame, syn_cal, &effective_rois, tmpls, polarity, precomputed_pq)?
+        } else {
+            IdentityEvidence {
+                identity_score: if divider_found { 0.72 } else { 0.55 },
+                negative_margin: 0.50,
+            }
+        };
 
         let dur_blocks_rect =
             syn_cal.to_clamped_pixel_rect(effective_rois.durability_blocks, fw, fh);
         let dur_read = crop_and_read_fraction_with_coverage(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.durability, fw, fh),
-            DigitReadMode::DarkPanel,
+            panel_mode,
             DigitFontFamily::Geometric,
         )
         .filter(|(res, cov)| {
@@ -574,7 +706,7 @@ impl SynthesisFrameReader {
         let prog_read = crop_and_read_fraction_with_coverage(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.progress, fw, fh),
-            DigitReadMode::DarkPanel,
+            panel_mode,
             DigitFontFamily::Condensed,
         )
         .filter(|(r, cov)| {
@@ -586,12 +718,17 @@ impl SynthesisFrameReader {
         })
         .map(|(r, _)| (r.pair, r.confidence));
 
-        // 快速剪枝：
-        // - 未命中水平分割线时，严格要求同时读出耐久与进展（与整帧重定位保持一致）；
-        // - 即使命中水平分割线与暗灰面板，绝不允许 `dur_read == None && prog_read == None` 放行。
+        // Fast pruning:
+        // - Without divider confirmation, strictly require both durability and progress;
+        // - With divider + positive identity (or offline dark-panel signature fallback), require at least one.
         let has_dur_and_prog = dur_read.is_some() && prog_read.is_some();
+        let panel_confirmed = if identity_opt.is_some() {
+            identity_evidence.identity_score >= 0.52
+        } else {
+            detect_synthesis_panel_signature(frame, syn_cal, &effective_rois)
+        };
         if !has_dur_and_prog
-            && !(divider_found && panel_likely_open && (dur_read.is_some() || prog_read.is_some()))
+            && !(divider_found && panel_confirmed && (dur_read.is_some() || prog_read.is_some()))
         {
             return None;
         }
@@ -599,7 +736,7 @@ impl SynthesisFrameReader {
         let raw_step = crop_and_read_uint_with_coverage(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.step_count, fw, fh),
-            DigitReadMode::DarkPanel,
+            panel_mode,
             DigitFontFamily::Geometric,
         )
         .filter(|(r, cov)| {
@@ -631,7 +768,7 @@ impl SynthesisFrameReader {
         let qual_read = crop_and_read_fraction_with_coverage(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.quality, fw, fh),
-            DigitReadMode::DarkPanel,
+            panel_mode,
             DigitFontFamily::Condensed,
         )
         .filter(|(r, cov)| {
@@ -651,9 +788,7 @@ impl SynthesisFrameReader {
 
         let window_open = if has_dur_and_prog {
             true
-        } else if divider_found && panel_likely_open {
-            // 耐久受 8 格物理耐久方块交叉验证，缺进展时 `耐久 + 任意1字段` (>=2) 即可靠；
-            // 缺耐久时要求 `进展 + 品质 + 工次` 齐备 (>=3)，严禁无耐久且无进展放行。
+        } else if divider_found && panel_confirmed {
             (dur_read.is_some() && core_fields_ok >= 2)
                 || (prog_read.is_some() && core_fields_ok >= 3)
         } else {
@@ -670,6 +805,9 @@ impl SynthesisFrameReader {
             prog_read,
             qual_read,
             effective_rois,
+            identity_score: identity_evidence.identity_score,
+            negative_margin: identity_evidence.negative_margin,
+            structure_score: divider_score.clamp(0.0, 1.0),
         })
     }
 
@@ -682,20 +820,22 @@ impl SynthesisFrameReader {
         cp_read: Option<(ValuePair, f32)>,
         text_hint: Option<&ConditionTextHint>,
         relocation_offset: (f32, f32),
+        polarity: TextPolarity,
         start: Instant,
     ) -> FrameReadOutput {
         let (fw, fh) = frame.dimensions();
 
-        // 状态球 HSV + 状态文字（字数/宽长比 + 封闭词表模板）联合分类
+        // 状态球不透明内芯 + L1 状态文字（字数/宽长比 + 封闭词表模板）联合分类
         let orb_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_orb, fw, fh);
         let text_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_text, fw, fh);
         let text_crop = crop_rect(frame, text_rect);
         let cond_cls = crop_rect(frame, orb_rect).map(|orb_crop| {
-            classify_condition_joint_with_flag(
+            classify_condition_joint_with_flag_and_polarity(
                 &orb_crop,
                 text_crop.as_ref(),
                 text_hint,
                 self.conditions_flag,
+                polarity,
             )
         });
         let orb_cls = cond_cls.as_ref().map(|c| c.orb);
@@ -704,8 +844,9 @@ impl SynthesisFrameReader {
             None => (None, 0.0),
         };
 
-        // 直读制作窗口下半区多槽 Buff 面板（空面板返回 Some(empty)，无法读取返回 None）
-        let observed_buffs = SynthesisBuffReader.read_calibrated(frame, syn_cal);
+        // 直读制作窗口下半区多槽 Buff 面板（全 8 主题 L1 `B1` + `M6` 官方图标 + 双极性中文模板）
+        let observed_buffs =
+            SynthesisBuffReader.read_calibrated_with_polarity(frame, syn_cal, polarity);
         let buff_panel_empty = observed_buffs
             .as_ref()
             .filter(|b| b.is_high_confidence())
@@ -757,18 +898,21 @@ impl SynthesisFrameReader {
             effective_rois: fields.effective_rois,
             buff_panel_empty,
             step_alternatives: fields.step_alternatives,
+            identity_score: fields.identity_score,
+            negative_margin: fields.negative_margin,
+            structure_score: fields.structure_score,
         }
     }
 
-    /// 轻量化整帧制作窗口自动重定位（< 15ms）：
-    /// 1. 4× 降采样构建深灰面板 / 极暗 Buff 区 / 金色双箭头三张积分图（~1ms）；
-    /// 2. 在已知 `eff_scale` 窗口尺寸 `(W, H)` 下以 8px 步长滑窗初筛候选点并做 NMS（~0.5ms）；
-    /// 3. 对每个候选在全分辨率下用底部居中金色双箭头质心精准对齐 `(origin_x, origin_y)`，
-    ///    并用 `digit_ocr` 严格交叉验证耐久 + 进展读数（拒绝任何非制作窗误匹配）。
+    /// 主题无关整帧制作窗口自动重定位（< 15ms）：
+    /// 1. 6× 降采样构建水平/垂直多通道边缘梯度积分图（全 8 主题外框与分割线均有清晰梯度，完全摆脱暗灰/金色双箭头假设）；
+    /// 2. 在已知 `eff_scale` 窗口尺寸 `(W, H)` 下滑窗筛选 Top-6 候选点并做 NMS；
+    /// 3. 对每个候选在全分辨率下用 L1 `D4` 水平分割线做 1px 精对准 + 正身份门控 + `dur_read` & `prog_read` 严格交叉验证。
     fn relocate_synthesis_window(
         &self,
         frame: &RgbaImage,
         prior: &WindowCalibration,
+        polarity: TextPolarity,
     ) -> Option<(WindowCalibration, CoreSynthesisFields)> {
         let (fw, fh) = frame.dimensions();
         let win_w = prior.base_width * prior.eff_scale;
@@ -777,7 +921,10 @@ impl SynthesisFrameReader {
             return None;
         }
 
-        const DS: usize = 6;
+        // 1. Build 4x downsampled horizontal-edge (thin-line + step) & vertical-edge integral images
+        //    across RGB max-channel difference, capped at 64/cell so noisy 3D foliage/hotbars
+        //    cannot drown out clean thin UI window frames & dividers on any of the 8 themes.
+        const DS: usize = 4;
         let dw = (fw as usize) / DS;
         let dh = (fh as usize) / DS;
         let win_dw = (win_w / DS as f32).round() as usize;
@@ -786,50 +933,64 @@ impl SynthesisFrameReader {
             return None;
         }
 
-        // 1. 构建 4× 降采样三通道积分图（O(dw * dh)）
         let stride = dw + 1;
-        let mut sat_dark = vec![0u32; (dw + 1) * (dh + 1)];
-        let mut sat_vdark = vec![0u32; (dw + 1) * (dh + 1)];
-        let mut sat_gold = vec![0u32; (dw + 1) * (dh + 1)];
+        let mut sat_h = vec![0u32; (dw + 1) * (dh + 1)];
+        let mut sat_v = vec![0u32; (dw + 1) * (dh + 1)];
         let raw = frame.as_raw();
         let row_bytes = (fw as usize) * 4;
+        let fw_u = fw as usize;
+        let fh_u = fh as usize;
+
+        let max_rgb_diff = |o1: usize, o2: usize| -> u8 {
+            raw[o1]
+                .abs_diff(raw[o2])
+                .max(raw[o1 + 1].abs_diff(raw[o2 + 1]))
+                .max(raw[o1 + 2].abs_diff(raw[o2 + 2]))
+        };
 
         for y in 0..dh {
-            let fy = y * DS;
-            let row_off = fy * row_bytes;
-            let mut acc_d = 0u32;
-            let mut acc_vd = 0u32;
-            let mut acc_g = 0u32;
-            let cur_row = (y + 1) * stride;
-            let prev_row = y * stride;
+            let fy0 = (y * DS).min(fh_u - 1);
+            let fy2 = (y * DS + 2).min(fh_u - 1);
+            let row_cur = (y + 1) * stride;
+            let row_prev = y * stride;
+            let mut acc_h = 0u32;
+            let mut acc_v = 0u32;
             for x in 0..dw {
-                let p_off = row_off + (x * DS) * 4;
-                let r = raw[p_off];
-                let g = raw[p_off + 1];
-                let b = raw[p_off + 2];
-                let max_c = r.max(g).max(b);
-                let min_c = r.min(g).min(b);
-                let chroma = max_c - min_c;
+                let fx0 = (x * DS).min(fw_u - 1);
+                let fx2 = (x * DS + 2).min(fw_u - 1);
 
-                if chroma <= 28 && (16..=95).contains(&max_c) {
-                    acc_d += 1;
-                    if chroma <= 24 && max_c <= 64 {
-                        acc_vd += 1;
-                    }
-                }
-                if is_gold_chevron_pixel(r, g, b) {
-                    acc_g += 1;
+                // Sample 2 sub-rows (stride 2 inside 4px cell) with one-sided diff so 1-2px
+                // thin horizontal divider ridges (`dark-bright-dark`) are NEVER missed!
+                let mut gh = 0u8;
+                for fy in [fy0, fy2] {
+                    let o_c = fy * row_bytes + fx0 * 4;
+                    let o_up = fy.saturating_sub(2) * row_bytes + fx0 * 4;
+                    let o_dn = (fy + 2).min(fh_u - 1) * row_bytes + fx0 * 4;
+                    gh = gh.max(max_rgb_diff(o_c, o_up)).max(max_rgb_diff(o_c, o_dn));
                 }
 
-                let idx = cur_row + x + 1;
-                let up = prev_row + x + 1;
-                sat_dark[idx] = sat_dark[up] + acc_d;
-                sat_vdark[idx] = sat_vdark[up] + acc_vd;
-                sat_gold[idx] = sat_gold[up] + acc_g;
+                let mut gv = 0u8;
+                for fx in [fx0, fx2] {
+                    let o_c = fy0 * row_bytes + fx * 4;
+                    let o_l = fy0 * row_bytes + fx.saturating_sub(2) * 4;
+                    let o_r = fy0 * row_bytes + (fx + 2).min(fw_u - 1) * 4;
+                    gv = gv.max(max_rgb_diff(o_c, o_l)).max(max_rgb_diff(o_c, o_r));
+                }
+
+                if gh >= 18 {
+                    acc_h += u32::from(gh.min(64));
+                }
+                if gv >= 18 {
+                    acc_v += u32::from(gv.min(64));
+                }
+
+                let idx = row_cur + x + 1;
+                let up = row_prev + x + 1;
+                sat_h[idx] = sat_h[up] + acc_h;
+                sat_v[idx] = sat_v[up] + acc_v;
             }
         }
 
-        // 预计算相对子框（4× 坐标）
         let rect_ds =
             |nx0: f32, nx1: f32, ny0: f32, ny1: f32| -> (usize, usize, usize, usize, f32) {
                 let x0 = (nx0 * win_dw as f32).round() as usize;
@@ -844,14 +1005,16 @@ impl SynthesisFrameReader {
                 (x0, x1, y0, y1, area)
             };
 
-        let r_upper = rect_ds(0.04, 0.96, 0.04, 0.48);
-        let r_lower = rect_ds(0.06, 0.94, 0.56, 0.80);
-        let r_abort = rect_ds(0.72, 0.98, 0.86, 0.98);
-        let r_chev = rect_ds(0.42, 0.58, 0.84, 0.98);
-        let r_flank_l = rect_ds(0.30, 0.40, 0.84, 0.98);
-        let r_flank_r = rect_ds(0.60, 0.70, 0.84, 0.98);
+        let r_top = rect_ds(0.05, 0.95, 0.00, 0.03);
+        let r_div = rect_ds(0.08, 0.92, 0.14, 0.17);
+        let r_bevel = rect_ds(0.06, 0.94, 0.49, 0.53);
+        let r_bot = rect_ds(0.05, 0.95, 0.96, 1.00);
+        let r_left = rect_ds(0.00, 0.03, 0.06, 0.94);
+        let r_right = rect_ds(0.97, 1.00, 0.06, 0.94);
+        let r_quiet_buf = rect_ds(0.10, 0.90, 0.62, 0.84);
+        let r_quiet_mid = rect_ds(0.10, 0.90, 0.05, 0.12);
 
-        let box_ratio =
+        let box_mean =
             |sat: &[u32], ox: usize, oy: usize, r: (usize, usize, usize, usize, f32)| -> f32 {
                 let x0 = ox + r.0;
                 let x1 = ox + r.1;
@@ -863,154 +1026,53 @@ impl SynthesisFrameReader {
                 sum as f32 / r.4
             };
 
-        // 2. 以 2×DS 步长整帧初筛（允许 100% 缩放下更细的金色双箭头通过初筛）
         let max_ox = dw - win_dw;
         let max_oy = dh - win_dh;
         let mut peaks: Vec<(f32, f32, f32)> = Vec::new();
-        let min_chev_ratio = if prior.eff_scale <= 1.15 {
-            0.015
-        } else {
-            0.025
-        };
-
         for oy in (0..=max_oy).step_by(2) {
             for ox in (0..=max_ox).step_by(2) {
-                let chev = box_ratio(&sat_gold, ox, oy, r_chev);
-                if chev < min_chev_ratio {
+                let h_div = box_mean(&sat_h, ox, oy, r_div);
+                if h_div < 8.0 {
                     continue;
                 }
-                let lower = box_ratio(&sat_vdark, ox, oy, r_lower);
-                if lower < 0.42 {
-                    continue;
+                let h_top = box_mean(&sat_h, ox, oy, r_top);
+                let h_bev = box_mean(&sat_h, ox, oy, r_bevel);
+                let h_bot = box_mean(&sat_h, ox, oy, r_bot);
+                let v_lr =
+                    0.5 * (box_mean(&sat_v, ox, oy, r_left) + box_mean(&sat_v, ox, oy, r_right));
+                let int_h = 0.65 * box_mean(&sat_h, ox, oy, r_quiet_buf)
+                    + 0.35 * box_mean(&sat_h, ox, oy, r_quiet_mid);
+                let int_v = box_mean(&sat_v, ox, oy, r_quiet_buf);
+                // Strongly reward clean rectangular frame + horizontal divider/bevel over quiet
+                // panel interior (suppresses noisy 3D grass/trees/hotbars on full 4K frames).
+                let border_edge = 1.6 * h_div + 1.2 * h_top + 1.0 * h_bev + 0.9 * h_bot + 1.3 * v_lr;
+                let score = border_edge - 2.2 * int_h - 1.8 * int_v;
+                if score > 16.0 {
+                    peaks.push((score, (ox * DS) as f32, (oy * DS) as f32));
                 }
-                let upper = box_ratio(&sat_dark, ox, oy, r_upper);
-                if upper < 0.38 {
-                    continue;
-                }
-                let abort = box_ratio(&sat_dark, ox, oy, r_abort);
-                if abort < 0.35 {
-                    continue;
-                }
-                let flank = 0.5
-                    * (box_ratio(&sat_gold, ox, oy, r_flank_l)
-                        + box_ratio(&sat_gold, ox, oy, r_flank_r));
-                if flank > chev * 0.75 {
-                    continue;
-                }
-
-                let score = upper + 1.6 * lower + abort + 3.2 * chev.min(0.35) - 2.2 * flank;
-                peaks.push((score, (ox * DS) as f32, (oy * DS) as f32));
             }
         }
 
-        if !peaks.is_empty() {
-            peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if peaks.is_empty() {
+            return None;
         }
-        let nms_dist_sq = (win_w * 0.22).max(40.0).powi(2);
-        let mut selected: Vec<(f32, f32)> = Vec::with_capacity(6);
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let nms_dist_sq = (win_w * 0.20).max(36.0).powi(2);
+        let mut selected: Vec<(f32, f32)> = Vec::with_capacity(12);
         for &(_, cx, cy) in &peaks {
             let too_close = selected
                 .iter()
                 .any(|&(sx, sy)| (cx - sx).powi(2) + (cy - sy).powi(2) < nms_dist_sq);
             if !too_close {
                 selected.push((cx, cy));
-                if selected.len() >= 6 {
+                if selected.len() >= 12 {
                     break;
                 }
             }
         }
 
-        // 3. 逐候选做全分辨率金色双箭头粗对准 + 水平分割线 1px 精对准 + `digit_ocr` 耐久/进展严格交叉验证
-        const PROBE_OFFSETS: &[(f32, f32)] = &[
-            (0.0, 0.0),
-            (0.0, -6.0),
-            (0.0, 6.0),
-            (-6.0, 0.0),
-            (6.0, 0.0),
-            (0.0, -12.0),
-            (0.0, 12.0),
-        ];
         let relocate_divider_search_y = (48.0 * (prior.eff_scale / 1.5).max(0.5)).max(28.0);
-
         for (cx, cy) in selected {
-            let (base_x, base_y) =
-                refine_origin_via_chevron(frame, cx, cy, win_w, win_h).unwrap_or((cx, cy));
-            let base_cal = WindowCalibration {
-                origin_x: base_x.clamp(0.0, (fw as f32 - win_w).max(0.0)),
-                origin_y: base_y.clamp(0.0, (fh as f32 - win_h).max(0.0)),
-                eff_scale: prior.eff_scale,
-                base_width: prior.base_width,
-                base_height: prior.base_height,
-            };
-
-            // 优先通过横贯全窗的水平分割线将原点直接收束到 ≤ 1px，避免降采样或双箭头偏差导致子 ROI 切字
-            if let Some(aligned_cal) =
-                refine_origin_via_divider(frame, &base_cal, relocate_divider_search_y)
-                && let Some(fields) = self.read_core_fields_at(frame, &aligned_cal, true)
-                && detect_synthesis_panel_signature(frame, &aligned_cal, &fields.effective_rois)
-                && fields.dur_read.is_some()
-                && fields.prog_read.is_some()
-            {
-                return Some((aligned_cal, fields));
-            }
-
-            for &(dx, dy) in PROBE_OFFSETS {
-                let ox = (base_x + dx).clamp(0.0, (fw as f32 - win_w).max(0.0));
-                let oy = (base_y + dy).clamp(0.0, (fh as f32 - win_h).max(0.0));
-                let cand_cal = WindowCalibration {
-                    origin_x: ox,
-                    origin_y: oy,
-                    eff_scale: prior.eff_scale,
-                    base_width: prior.base_width,
-                    base_height: prior.base_height,
-                };
-                if let Some(fields) = self.read_core_fields_at(frame, &cand_cal, false) {
-                    // 自动重定位必须同时通过面板签名 + 耐久 + 进展 OCR 交叉验证，杜绝任何非制作窗误锁定
-                    if detect_synthesis_panel_signature(frame, &cand_cal, &fields.effective_rois)
-                        && fields.dur_read.is_some()
-                        && fields.prog_read.is_some()
-                    {
-                        return Some((cand_cal, fields));
-                    }
-                }
-            }
-        }
-
-        // 4. 兜底路径：当底部双箭头被鼠标/弹窗遮挡或在 100% 缩放下降采样漏检时，
-        //    直接基于暗灰面板双区域（上半区 + 下半极暗 Buff 区）初筛 + 水平分割线 1px 精对准重定位。
-        let mut dark_peaks: Vec<(f32, f32, f32)> = Vec::new();
-        for oy in (0..=max_oy).step_by(3) {
-            for ox in (0..=max_ox).step_by(3) {
-                let lower = box_ratio(&sat_vdark, ox, oy, r_lower);
-                if lower < 0.58 {
-                    continue;
-                }
-                let upper = box_ratio(&sat_dark, ox, oy, r_upper);
-                if upper < 0.52 {
-                    continue;
-                }
-                let abort = box_ratio(&sat_dark, ox, oy, r_abort);
-                if abort < 0.42 {
-                    continue;
-                }
-                let score = upper + 1.5 * lower + abort;
-                dark_peaks.push((score, (ox * DS) as f32, (oy * DS) as f32));
-            }
-        }
-        dark_peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut dark_selected: Vec<(f32, f32)> = Vec::with_capacity(4);
-        for &(_, cx, cy) in &dark_peaks {
-            let too_close = dark_selected
-                .iter()
-                .any(|&(sx, sy)| (cx - sx).powi(2) + (cy - sy).powi(2) < nms_dist_sq);
-            if !too_close {
-                dark_selected.push((cx, cy));
-                if dark_selected.len() >= 4 {
-                    break;
-                }
-            }
-        }
-        for (cx, cy) in dark_selected {
             let base_cal = WindowCalibration {
                 origin_x: cx.clamp(0.0, (fw as f32 - win_w).max(0.0)),
                 origin_y: cy.clamp(0.0, (fh as f32 - win_h).max(0.0)),
@@ -1018,9 +1080,10 @@ impl SynthesisFrameReader {
                 base_width: prior.base_width,
                 base_height: prior.base_height,
             };
-            if let Some(aligned_cal) =
+            if let Some((aligned_cal, div_score)) =
                 refine_origin_via_divider(frame, &base_cal, relocate_divider_search_y)
-                && let Some(fields) = self.read_core_fields_at(frame, &aligned_cal, true)
+                && let Some(fields) =
+                    self.read_core_fields_at(frame, &aligned_cal, div_score, polarity)
                 && fields.dur_read.is_some()
                 && fields.prog_read.is_some()
             {
@@ -1039,6 +1102,9 @@ struct CoreSynthesisFields {
     prog_read: Option<(ValuePair, f32)>,
     qual_read: Option<(ValuePair, f32)>,
     effective_rois: SynthesisWindowRois,
+    identity_score: f32,
+    negative_margin: f32,
+    structure_score: f32,
 }
 
 #[inline]
@@ -1046,21 +1112,13 @@ fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
     0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
-#[inline]
-fn rgb_chroma(r: u8, g: u8, b: u8) -> u8 {
-    r.max(g).max(b) - r.min(g).min(b)
-}
-
-/// 基于 `Synthesis` 窗口内部 `工次` 正下方横贯全窗的浅灰浮雕水平分割线做 1px 级纵/横向精对准：
-/// - 纵向：搜索暗槽（上）+ 中性浅灰亮脊（中）+ 暗灰面板（下）的浮雕剖面，将 `origin_y` 收束到 ≤ 1px；
-/// - 横向：沿已锁定的分割线向左右追踪直至两端暗间隙，按标定线宽核验后将 `origin_x` 收束到 ≤ 1px。
-///
-/// 对所有九宫格锚点 `b1=0..8`、真实制作与制作模拟器、收藏品与普通配方、底部面板展开/折叠均保持 0px 漂移。
+/// 基于 L1 `D4` 无极性 1D 垂直 Top-Hat + Black-Hat 对 `Synthesis` 水平分割线做 1px 级纵/横向精对准。
+/// 统一兼容全部 8 套官方主题（暗浮雕 / 浅底暗线 / 经典白线 / 透明高饱和彩线），无需任何主题分支。
 fn refine_origin_via_divider(
     frame: &RgbaImage,
     cal: &WindowCalibration,
     search_y_px: f32,
-) -> Option<WindowCalibration> {
+) -> Option<(WindowCalibration, f32)> {
     let (fw, fh) = frame.dimensions();
     let win_w = cal.base_width * cal.eff_scale;
     let win_h = cal.base_height * cal.eff_scale;
@@ -1068,150 +1126,45 @@ fn refine_origin_via_divider(
         return None;
     }
 
-    let scale_ratio = (cal.eff_scale / 1.5).max(0.5);
-    let groove_dy = (2.0 * scale_ratio).round().max(1.0) as i32;
-    let below_dy = (3.0 * scale_ratio).round().max(2.0) as i32;
+    let half_k = (2.5 * cal.eff_scale).round().clamp(2.0, 5.0) as usize;
+    let pad_y = (half_k as i32) + 1;
 
     let exp_div_y = cal.origin_y + DIVIDER_NORM_Y * win_h;
-    let y_min = (exp_div_y - search_y_px).floor().max(groove_dy as f32) as i32;
+    let y_min = (exp_div_y - search_y_px).floor().max(pad_y as f32) as u32;
     let y_max = (exp_div_y + search_y_px)
         .ceil()
-        .min((fh as i32 - 1 - below_dy) as f32) as i32;
+        .min((fh as i32 - 1 - pad_y).max(0) as f32) as u32;
     if y_max <= y_min {
         return None;
     }
 
-    // 采样窗口中段 [0.16..0.84]，即使水平先验存在 ±30px 偏移仍 100% 落在分割线有效段内
-    let sx0 = (cal.origin_x + win_w * 0.16).round().max(0.0) as u32;
+    // 采样窗口中段 [0.16..0.84]，容忍 ±30px 水平偏差仍落在分割线内
+    let sx0 = (cal.origin_x + win_w * 0.16)
+        .round()
+        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
     let sx1 = (cal.origin_x + win_w * 0.84)
         .round()
-        .min(fw.saturating_sub(1) as f32) as u32;
+        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
     if sx1 <= sx0 + 32 {
         return None;
     }
-    let sample_step = ((sx1 - sx0) / 64).max(1);
 
-    let mut best_y: Option<u32> = None;
-    let mut best_score = 0.0f32;
-    let mut best_ridge_luma = 0.0f32;
-    let mut best_bg_luma = 0.0f32;
+    let min_energy = if cal.eff_scale <= 1.15 { 14.0 } else { 18.0 };
+    let min_cov = if cal.eff_scale <= 1.15 { 0.60 } else { 0.65 };
+    let line =
+        detect_structural_line_1d(frame, sx0, sx1, y_min, y_max, half_k, min_energy, min_cov)?;
 
-    let is_low_scale = cal.eff_scale <= 1.15;
-    let min_l_mid = if is_low_scale { 68.0 } else { 80.0 };
-    let max_l_up = if is_low_scale { 68.0 } else { 62.0 };
-    let max_l_dn = if is_low_scale { 76.0 } else { 72.0 };
-    let min_diff_up = if is_low_scale { 24.0 } else { 40.0 };
-    let min_diff_dn = if is_low_scale { 16.0 } else { 26.0 };
-    let min_coverage = if is_low_scale { 0.65 } else { 0.72 };
-
-    for y in y_min..=y_max {
-        let yu = y as u32;
-        let y_up = (y - groove_dy) as u32;
-        let y_dn = (y + below_dy) as u32;
-
-        let mut total = 0u32;
-        let mut passed = 0u32;
-        let mut contrast_sum = 0.0f32;
-        let mut ridge_sum = 0.0f32;
-        let mut bg_sum = 0.0f32;
-
-        let mut x = sx0;
-        while x <= sx1 {
-            let p_mid = frame.get_pixel(x, yu);
-            let p_up = frame.get_pixel(x, y_up);
-            let p_dn = frame.get_pixel(x, y_dn);
-
-            let l_mid = rgb_luma(p_mid[0], p_mid[1], p_mid[2]);
-            let l_up = rgb_luma(p_up[0], p_up[1], p_up[2]);
-            let l_dn = rgb_luma(p_dn[0], p_dn[1], p_dn[2]);
-            let c_mid = rgb_chroma(p_mid[0], p_mid[1], p_mid[2]);
-            let c_dn = rgb_chroma(p_dn[0], p_dn[1], p_dn[2]);
-
-            let diff_up = l_mid - l_up;
-            let diff_dn = l_mid - l_dn;
-            total += 1;
-            if l_mid >= min_l_mid
-                && c_mid <= 26
-                && c_dn <= 28
-                && l_up <= max_l_up
-                && l_dn <= max_l_dn
-                && diff_up >= min_diff_up
-                && diff_dn >= min_diff_dn
-            {
-                passed += 1;
-                contrast_sum += diff_up + diff_dn;
-                ridge_sum += l_mid;
-                bg_sum += l_dn;
-            }
-            x += sample_step;
-        }
-
-        if total == 0 {
-            continue;
-        }
-        let coverage = passed as f32 / total as f32;
-        if coverage < min_coverage {
-            continue;
-        }
-        let score = (contrast_sum / passed as f32) * coverage;
-        if score > best_score {
-            best_score = score;
-            best_y = Some(yu);
-            best_ridge_luma = ridge_sum / passed as f32;
-            best_bg_luma = bg_sum / passed as f32;
-        }
-    }
-
-    let div_y = best_y?;
+    let div_y = line.y;
     let refined_origin_y = div_y as f32 - DIVIDER_NORM_Y * win_h;
 
-    // 横向精对准：沿已锁定分割线从中心向左右扩展至两端暗间隙（放宽搜索半径，防止横向先验偏移 >90px 时截断分割线端点）
+    // 横向精对准：用相同的 D4 无极性形态学能量从中心向左右追踪端点
     let mid_x = (cal.origin_x + 0.50 * win_w)
         .round()
         .clamp(0.0, fw.saturating_sub(1) as f32) as i32;
     let max_half = (win_w * 0.95).ceil() as i32;
-    let edge_thr = best_bg_luma + 0.45 * (best_ridge_luma - best_bg_luma);
-
-    let is_on_divider = |xi: i32| -> bool {
-        if xi < 0 || xi >= fw as i32 {
-            return false;
-        }
-        let px = frame.get_pixel(xi as u32, div_y);
-        rgb_luma(px[0], px[1], px[2]) >= edge_thr && rgb_chroma(px[0], px[1], px[2]) <= 28
-    };
-
-    let mut x_left = mid_x;
-    let mut miss = 0u8;
-    let mut cur = mid_x;
-    while cur > (mid_x - max_half).max(0) {
-        cur -= 1;
-        if is_on_divider(cur) {
-            x_left = cur;
-            miss = 0;
-        } else {
-            miss += 1;
-            if miss >= 2 {
-                break;
-            }
-        }
-    }
-
-    let mut x_right = mid_x;
-    miss = 0;
-    cur = mid_x;
-    let x_lim = (mid_x + max_half).min(fw as i32 - 1);
-    while cur < x_lim {
-        cur += 1;
-        if is_on_divider(cur) {
-            x_right = cur;
-            miss = 0;
-        } else {
-            miss += 1;
-            if miss >= 2 {
-                break;
-            }
-        }
-    }
+    let edge_min_e = (line.peak_energy * 0.38).max(10.0);
+    let (x_left, x_right) =
+        trace_structural_line_x_span(frame, div_y, mid_x, half_k, edge_min_e, max_half);
 
     let measured_w = (x_right - x_left + 1) as f32;
     let expected_w = DIVIDER_NORM_W * win_w;
@@ -1222,144 +1175,232 @@ fn refine_origin_via_divider(
         cal.origin_x
     };
 
-    Some(WindowCalibration {
-        origin_x: refined_origin_x,
-        origin_y: refined_origin_y,
-        ..*cal
+    let struct_score = ((line.peak_energy / 42.0).clamp(0.3, 1.0) * 0.45
+        + line.coverage * 0.30
+        + line.coherence * 0.25)
+        .clamp(0.0, 1.0);
+
+    Some((
+        WindowCalibration {
+            origin_x: refined_origin_x,
+            origin_y: refined_origin_y,
+            ..*cal
+        },
+        struct_score,
+    ))
+}
+
+/// 在给定逻辑矩形 `(lx, ly, lw, lh)` 上提取 L1 面板文字并与原生 `ChnAXIS` 模板计算 ZNCC。
+fn score_logical_label_zncc(
+    frame: &RgbaImage,
+    cal: &WindowCalibration,
+    logical: (f32, f32, f32, f32),
+    tmpl: &TextTemplate,
+    polarity: TextPolarity,
+) -> Option<f32> {
+    let (fw, fh) = frame.dimensions();
+    let (lx, ly, lw, lh) = logical;
+    let rect = PixelRect::new(
+        cal.origin_x + lx * cal.eff_scale,
+        cal.origin_y + ly * cal.eff_scale,
+        lw * cal.eff_scale,
+        lh * cal.eff_scale,
+    )
+    .clamp_to_frame(fw, fh);
+    let roi = crop_rect(frame, rect)?;
+    let crop = extract_panel_text_crop(&roi, polarity)?;
+    if crop.height < 5 {
+        return None;
+    }
+    let obs_ar = crop.aspect_ratio();
+    let ar_diff = (obs_ar - tmpl.aspect_ratio).abs();
+    if ar_diff > (tmpl.aspect_ratio * 0.55).max(1.1) {
+        return None;
+    }
+    let obs_vec = resample_bilinear(&crop.pixels, crop.width, crop.height, tmpl.width, tmpl.height);
+    Some(best_shift_zncc(&obs_vec, &tmpl.norm_pixels, tmpl.width, tmpl.height))
+}
+
+/// `Synthesis` 正身份门控：
+/// 1. 验证至少 **2 处** `Synthesis` 独有中文字段标签（`"耐久"` / `"状态"` / `"进展"` / `"品质"` / `"工次"`），
+///    彻底杜绝制作笔记（如 `WKSRecipeNotebook` 含 `8/20`、`6/44` 分数文本）或任意暗窗被误判成合成窗；
+/// 2. 负词表核查顶部左上标题区，命中 `"宇宙制作笔记"` / `"制作笔记"` / `"探索任务"` / `"角色"` / `"采集笔记"` 时直接拒收。
+fn verify_synthesis_identity(
+    frame: &RgbaImage,
+    cal: &WindowCalibration,
+    rois: &SynthesisWindowRois,
+    tmpls: &SynthesisIdentityTemplates,
+    polarity: TextPolarity,
+    precomputed_pq: Option<(f32, f32)>,
+) -> Option<IdentityEvidence> {
+    let is_normal_hq = (rois.progress.y - SynthesisWindowRois::default().progress.y).abs() > 0.010;
+    let prog_y = if is_normal_hq { 67.0 } else { 59.0 };
+    let qual_y = if is_normal_hq { 107.0 } else { 99.0 };
+
+    let mut matched = 0usize;
+    let mut sum_pos = 0.0f32;
+    let mut best_pos = 0.0f32;
+
+    if let Some((sp, sq)) = precomputed_pq {
+        if sp >= 0.50 {
+            matched += 1;
+            sum_pos += sp;
+            best_pos = best_pos.max(sp);
+        }
+        if sq >= 0.50 {
+            matched += 1;
+            sum_pos += sq;
+            best_pos = best_pos.max(sq);
+        }
+    }
+
+    // Fast path: if both "进展" and "品质" already passed with high confidence (>= 0.62),
+    // skip extra 2D-median crops for "耐久"/"状态"/"工次" to keep steady-state latency < 6 ms!
+    type LabelProbe<'a> = ((f32, f32, f32, f32), &'a TextTemplate);
+    let extra_probes: &[LabelProbe<'_>] = if precomputed_pq.is_some() {
+        &[
+            ((10.0, 65.0, 56.0, 23.0), &tmpls.lbl_durability),
+            ((10.0, 134.0, 56.0, 23.0), &tmpls.lbl_condition),
+            ((330.0, 36.0, 66.0, 20.0), &tmpls.lbl_step),
+        ]
+    } else {
+        &[
+            ((10.0, 65.0, 56.0, 23.0), &tmpls.lbl_durability),
+            ((10.0, 134.0, 56.0, 23.0), &tmpls.lbl_condition),
+            ((128.0, prog_y - 2.0, 56.0, 23.0), &tmpls.lbl_progress),
+            ((128.0, qual_y - 2.0, 56.0, 23.0), &tmpls.lbl_quality),
+            ((330.0, 36.0, 66.0, 20.0), &tmpls.lbl_step),
+        ]
+    };
+
+    if matched < 2 || (sum_pos / matched.max(1) as f32) < 0.62 {
+        for &(rect_l, tmpl) in extra_probes {
+            if let Some(sc) = score_logical_label_zncc(frame, cal, rect_l, tmpl, polarity)
+                && sc >= 0.50
+            {
+                matched += 1;
+                sum_pos += sc;
+                best_pos = best_pos.max(sc);
+                if matched >= 2 && (sum_pos / matched as f32) >= 0.68 {
+                    break;
+                }
+            }
+        }
+    }
+    if matched < 2 {
+        return None;
+    }
+    let identity_score = (sum_pos / matched as f32).clamp(0.0, 1.0);
+
+    // Check top-left header against negative confusable window titles
+    let mut best_neg = 0.0f32;
+    let (fw, fh) = frame.dimensions();
+    let hdr_rect = PixelRect::new(
+        cal.origin_x + 8.0 * cal.eff_scale,
+        cal.origin_y + 4.0 * cal.eff_scale,
+        165.0 * cal.eff_scale,
+        34.0 * cal.eff_scale,
+    )
+    .clamp_to_frame(fw, fh);
+    if let Some(hdr_roi) = crop_rect(frame, hdr_rect)
+        && let Some(hdr_crop) = extract_panel_text_crop(&hdr_roi, polarity)
+        && hdr_crop.height >= 6
+    {
+        for neg_tmpl in &tmpls.neg_titles {
+            let ar_diff = (hdr_crop.aspect_ratio() - neg_tmpl.aspect_ratio).abs();
+            if ar_diff <= (neg_tmpl.aspect_ratio * 0.45).max(1.2) {
+                let obs_vec = resample_bilinear(
+                    &hdr_crop.pixels,
+                    hdr_crop.width,
+                    hdr_crop.height,
+                    neg_tmpl.width,
+                    neg_tmpl.height,
+                );
+                let s = best_shift_zncc(
+                    &obs_vec,
+                    &neg_tmpl.norm_pixels,
+                    neg_tmpl.width,
+                    neg_tmpl.height,
+                );
+                if s > best_neg {
+                    best_neg = s;
+                }
+            }
+        }
+    }
+
+    if best_neg >= 0.60 && best_neg > identity_score - 0.05 {
+        return None;
+    }
+    let negative_margin = (identity_score - best_neg).clamp(0.0, 1.0);
+    Some(IdentityEvidence {
+        identity_score,
+        negative_margin,
     })
 }
 
-/// 自动识别当前制作窗口是「收藏品（带橙色收藏价值外框）」还是「普通 HQ（无外框、`进展`/`品质` 下移 8 逻辑像素）」布局，
-/// 返回精确匹配当前布局的子 ROI 集合。
-fn resolve_effective_rois(
+/// 主题无关版式判别（收藏品 vs 普通 HQ），并复用 `"进展"`/`"品质"` 得分供正身份门控零重复开销。
+fn resolve_effective_rois_with_scores(
     frame: &RgbaImage,
     syn_cal: &WindowCalibration,
     base_rois: SynthesisWindowRois,
-) -> SynthesisWindowRois {
-    let (fw, fh) = frame.dimensions();
+    polarity: TextPolarity,
+) -> (SynthesisWindowRois, Option<(f32, f32)>) {
     let win_w = syn_cal.base_width * syn_cal.eff_scale;
     let win_h = syn_cal.base_height * syn_cal.eff_scale;
     if win_w < 120.0 || win_h < 90.0 {
-        return base_rois;
+        return (base_rois, None);
     }
 
-    let x0 = (syn_cal.origin_x + win_w * 0.32)
-        .round()
-        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
-    let x1 = (syn_cal.origin_x + win_w * 0.92)
-        .round()
-        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
-    if x1 <= x0 + 24 {
-        return base_rois;
-    }
-    let step_x = ((x1 - x0) / 48).max(1);
+    // 信号 1（全 8 主题零分支）：比对 `"进展"` / `"品质"` 中文标签落在普通 HQ 位还是收藏品位
+    if let Some(tmpls) = shared_synth_identity() {
+        let score_pair = |py: f32, qy: f32| -> (f32, f32) {
+            let sp = score_logical_label_zncc(
+                frame,
+                syn_cal,
+                (128.0, py - 1.0, 52.0, 19.0),
+                &tmpls.lbl_progress,
+                polarity,
+            )
+            .unwrap_or(0.0)
+            .max(0.0);
+            let sq = score_logical_label_zncc(
+                frame,
+                syn_cal,
+                (128.0, qy - 1.0, 52.0, 19.0),
+                &tmpls.lbl_quality,
+                polarity,
+            )
+            .unwrap_or(0.0)
+            .max(0.0);
+            (sp, sq)
+        };
 
-    // 信号 1：收藏品橙色外框上下横边（top ≈ div_y + 61px, bot ≈ div_y + 179px）
-    let warm_border_ratio = |norm_y: f32| -> f32 {
-        let cy = (syn_cal.origin_y + norm_y * win_h).round() as i32;
-        let mut best_ratio = 0.0f32;
-        for dy in -2..=2 {
-            let yi = cy + dy;
-            if yi < 0 || yi >= fh as i32 {
-                continue;
-            }
-            let yu = yi as u32;
-            let mut total = 0u32;
-            let mut warm = 0u32;
-            let mut x = x0;
-            while x <= x1 {
-                let p = frame.get_pixel(x, yu);
-                total += 1;
-                if p[0] >= 115
-                    && p[0] > p[1].saturating_add(12)
-                    && p[1] > p[2].saturating_add(4)
-                    && p[0] > p[2].saturating_add(28)
-                {
-                    warm += 1;
-                }
-                x += step_x;
-            }
-            if total > 0 {
-                best_ratio = best_ratio.max(warm as f32 / total as f32);
-            }
+        let (nor_p, nor_q) = score_pair(67.0, 107.0);
+        let nor_label_score = nor_p + nor_q;
+        // Fast path: if Normal HQ hits >= 1.38 (both labels >= ~0.69), skip Collectable probe!
+        if nor_label_score >= 1.38 && nor_p >= 0.62 && nor_q >= 0.62 {
+            return (base_rois.with_normal_hq_offset(), Some((nor_p, nor_q)));
         }
-        best_ratio
-    };
 
-    let top_warm = warm_border_ratio(COLLECTABLE_BORDER_TOP_NORM_Y);
-    let bot_warm = warm_border_ratio(COLLECTABLE_BORDER_BOT_NORM_Y);
-    if top_warm >= 0.45 && bot_warm >= 0.45 {
-        return base_rois;
-    }
-
-    // 信号 2（跨主题/跨填充度无关）：比较品质进度条底缘亮脊落在收藏品位 (+108px) 还是普通 HQ 位 (+120px)
-    let bx0 = (syn_cal.origin_x + win_w * 0.32)
-        .round()
-        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
-    let bx1 = (syn_cal.origin_x + win_w * 0.68)
-        .round()
-        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
-    if bx1 <= bx0 + 16 {
-        return base_rois;
-    }
-    let bstep = ((bx1 - bx0) / 36).max(1);
-    let below_dy = (3.0 * (syn_cal.eff_scale / 1.5).max(0.5)).round().max(2.0) as i32;
-
-    let rim_contrast = |norm_y: f32| -> f32 {
-        let cy = (syn_cal.origin_y + norm_y * win_h).round() as i32;
-        let mut best = 0.0f32;
-        for dy in -2..=2 {
-            let yi = cy + dy;
-            if yi < 0 || yi + below_dy >= fh as i32 {
-                continue;
-            }
-            let yu = yi as u32;
-            let yd = (yi + below_dy) as u32;
-            let mut sum = 0.0f32;
-            let mut cnt = 0u32;
-            let mut x = bx0;
-            while x <= bx1 {
-                let p_rim = frame.get_pixel(x, yu);
-                let p_dn = frame.get_pixel(x, yd);
-                let c_rim = rgb_chroma(p_rim[0], p_rim[1], p_rim[2]);
-                if c_rim <= 28 {
-                    sum += rgb_luma(p_rim[0], p_rim[1], p_rim[2])
-                        - rgb_luma(p_dn[0], p_dn[1], p_dn[2]);
-                    cnt += 1;
-                }
-                x += bstep;
-            }
-            if cnt >= 8 {
-                best = best.max(sum / cnt as f32);
-            }
+        let (col_p, col_q) = score_pair(59.0, 99.0);
+        let col_label_score = col_p + col_q;
+        if nor_label_score >= 0.85 && nor_label_score > col_label_score + 0.12 {
+            return (base_rois.with_normal_hq_offset(), Some((nor_p, nor_q)));
         }
-        best
-    };
-
-    let col_rim = rim_contrast(QUALITY_BAR_RIM_COLLECTABLE_NORM_Y);
-    let nor_rim = rim_contrast(QUALITY_BAR_RIM_NORMAL_HQ_NORM_Y);
-    let (rim_min, rim_margin) = if syn_cal.eff_scale <= 1.15 {
-        (14.0, 6.0)
-    } else {
-        (20.0, 10.0)
-    };
-    if nor_rim >= rim_min && nor_rim > col_rim + rim_margin {
-        return base_rois.with_normal_hq_offset();
-    }
-    if col_rim >= rim_min && col_rim > nor_rim + rim_margin {
-        return base_rois;
+        if col_label_score >= 0.85 && col_label_score > nor_label_score + 0.12 {
+            return (base_rois, Some((col_p, col_q)));
+        }
     }
 
-    // 信号 3（100% 缩放 / 满品质蓝条兜底）：直接对比收藏品位与普通 HQ 位下 `进展`/`品质` 数字的
-    // 垂直居中度、切边惩罚与 OCR 置信度，杜绝普通 HQ 配方（如宇宙探索「统一规格的强化绳索」）
-    // 被误判为收藏品位而把 `0/4500`、`0/10500` 下半截切掉误读为 `2/6522`、`2/12522`！
+    // 信号 2（离线无字体测试兜底）：对比收藏品位与普通 HQ 位下 `进展`/`品质` 数字的垂直居中与 OCR 置信度
     let normal_rois = base_rois.with_normal_hq_offset();
-    let score_col = score_pq_roi_alignment(frame, syn_cal, &base_rois);
-    let score_nor = score_pq_roi_alignment(frame, syn_cal, &normal_rois);
+    let score_col = score_pq_roi_alignment(frame, syn_cal, &base_rois, polarity);
+    let score_nor = score_pq_roi_alignment(frame, syn_cal, &normal_rois, polarity);
     if score_nor > score_col + 0.15 {
-        normal_rois
+        (normal_rois, None)
     } else {
-        base_rois
+        (base_rois, None)
     }
 }
 
@@ -1369,8 +1410,10 @@ fn score_pq_roi_alignment(
     frame: &RgbaImage,
     syn_cal: &WindowCalibration,
     rois: &SynthesisWindowRois,
+    polarity: TextPolarity,
 ) -> f32 {
     let (fw, fh) = frame.dimensions();
+    let mode = DigitReadMode::Panel(polarity);
     let mut total = 0.0f32;
     for roi in [rois.progress, rois.quality] {
         let rect = syn_cal.to_clamped_pixel_rect(roi, fw, fh);
@@ -1381,14 +1424,13 @@ fn score_pq_roi_alignment(
         if cw < 8 || ch < 8 {
             continue;
         }
-        if let Some(res) =
-            read_fraction_with_family(&crop, DigitReadMode::DarkPanel, DigitFontFamily::Condensed)
+        if let Some(res) = read_fraction_with_family(&crop, mode, DigitFontFamily::Condensed)
             && res.pair.max > 0
             && res.pair.max <= 200_000
         {
             total += 1.0 + res.confidence.clamp(0.0, 1.0) * 0.5;
         }
-        let Some(mask) = binarize_roi(&crop, DigitReadMode::DarkPanel) else {
+        let Some(mask) = binarize_roi(&crop, mode) else {
             continue;
         };
         let comps = extract_components(&mask, cw as usize, ch as usize);
@@ -1411,7 +1453,6 @@ fn score_pq_roi_alignment(
             continue;
         }
         let ch_u = ch as usize;
-        // 严厉惩罚数字底边或顶边紧贴裁剪框（切字直接导致 0->2、4->6 误读）
         if max_y + 1 >= ch_u {
             total -= 0.90;
         } else if max_y + 2 >= ch_u {
@@ -1438,90 +1479,15 @@ fn shift_calibration(cal: &WindowCalibration, dx: f32, dy: f32) -> WindowCalibra
     }
 }
 
-#[inline]
-fn is_gold_chevron_pixel(r: u8, g: u8, b: u8) -> bool {
-    r >= 195 && g >= 160 && r >= b.saturating_add(24) && g >= b.saturating_add(12)
-}
-
-/// 在候选制作窗底部居中区域搜索金色双箭头质心，精确反推窗口左上角 `(origin_x, origin_y)`
-fn refine_origin_via_chevron(
-    frame: &RgbaImage,
-    cand_x: f32,
-    cand_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> Option<(f32, f32)> {
-    let (fw, fh) = frame.dimensions();
-    let x0 = (cand_x + win_w * 0.41)
-        .floor()
-        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
-    let x1 = (cand_x + win_w * 0.59).ceil().clamp(0.0, fw as f32) as u32;
-    let y0 = (cand_y + win_h * 0.83)
-        .floor()
-        .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
-    let y1 = (cand_y + win_h * 0.98).ceil().clamp(0.0, fh as f32) as u32;
-    if x1 <= x0 + 4 || y1 <= y0 + 4 {
-        return None;
-    }
-
-    let mut sum_x = 0.0f64;
-    let mut sum_y = 0.0f64;
-    let mut count = 0u32;
-    for y in (y0..y1).step_by(2) {
-        for x in (x0..x1).step_by(2) {
-            let px = frame.get_pixel(x, y);
-            if is_gold_chevron_pixel(px[0], px[1], px[2]) {
-                sum_x += f64::from(x);
-                sum_y += f64::from(y);
-                count += 1;
-            }
-        }
-    }
-    if count < 4 {
-        return None;
-    }
-
-    let gcx = (sum_x / f64::from(count)) as f32;
-    let gcy = (sum_y / f64::from(count)) as f32;
-    Some((gcx - CHEVRON_NORM_CX * win_w, gcy - CHEVRON_NORM_CY * win_h))
-}
-
-/// 检测制作窗口下半区 Buff 列表面板是否肉眼可见为空：
-/// - 若存在任意激活制作 Buff（哪怕 1 个图标+名字），彩色/高亮像素占比显著 > 0.4%；
-/// - 若面板呈均匀深灰（< 0.15%），返回 `Some(true)`，供状态追踪器安全清零误判的幻觉 Buff。
+/// 基于 L1 `B1`（2× 降采样 2D 局部中值色差）检测制作窗口下半区 Buff 列表面板是否肉眼可见为空。
 fn detect_buff_panel_empty(frame: &RgbaImage, syn_cal: &WindowCalibration) -> Option<bool> {
     let (fw, fh) = frame.dimensions();
     let rect =
         syn_cal.to_clamped_pixel_rect(crate::NormalizedRect::new(0.03, 0.51, 0.94, 0.28), fw, fh);
-    let x0 = rect.x.round().max(0.0) as u32;
-    let y0 = rect.y.round().max(0.0) as u32;
-    let x1 = (rect.x + rect.width).round().min(fw as f32) as u32;
-    let y1 = (rect.y + rect.height).round().min(fh as f32) as u32;
-    if x1 <= x0 + 16 || y1 <= y0 + 12 {
-        return None;
-    }
-
-    let mut total = 0u32;
-    let mut active = 0u32;
-    for y in (y0..y1).step_by(2) {
-        for x in (x0..x1).step_by(2) {
-            let px = frame.get_pixel(x, y);
-            let max_c = px[0].max(px[1]).max(px[2]);
-            let min_c = px[0].min(px[1]).min(px[2]);
-            let chroma = max_c - min_c;
-            total += 1;
-            if max_c >= 145 || (chroma >= 38 && max_c >= 88) {
-                active += 1;
-            }
-        }
-    }
-    if total == 0 {
-        return None;
-    }
-    let ratio = active as f32 / total as f32;
-    if ratio < 0.0015 {
+    let diff = detect_empty_panel_median_diff(frame, rect, 34.0)?;
+    if diff.active_ratio < 0.0025 {
         Some(true)
-    } else if ratio >= 0.004 {
+    } else if diff.active_ratio >= 0.006 {
         Some(false)
     } else {
         None
@@ -1568,8 +1534,10 @@ fn crop_and_read_fraction_with_coverage(
 /// 采样 `synthesis.uld` id=87..94 的全部 8 个固定等距耐久方块槽位（左右 1/4 双点半格精度），
 /// 返回物理耐久估计值 `0, 5, 10, ..., 80`（满格 `+10`，左亮右暗半格 `+5` 并截止，左暗即截止）。
 ///
-/// 采样水平半径按单格宽度动态缩放（`60%..200%` 全缩放下左半采样窗绝不越过 50% 中线、右半绝不擦到左半蓝块），
-/// 纵向取 `[30%, 70%]` 中段避开上下暗边框。
+/// 全 8 主题统一物理判据：
+/// - 采样紧邻方块槽正下方的左栏干净面板底色 `bg_rgb`；
+/// - 全部 8 套主题的空槽底（`c1013 N4`）均暗于或等于面板底色且色度/亮度远低于点亮块，
+///   而点亮耐久块（`c1013 N3` + 蓝/黄/红 `AddRGB`）具备极高 `max_c` 与相对空槽/底色的显著正向色差。
 pub fn count_lit_durability_blocks(frame: &RgbaImage, bar_rect: PixelRect) -> Option<u16> {
     let crop = crop_rect(frame, bar_rect)?;
     let (w, h) = crop.dimensions();
@@ -1582,29 +1550,66 @@ pub fn count_lit_durability_blocks(frame: &RgbaImage, bar_rect: PixelRect) -> Op
     let slot_w = (w as f32) * (11.0 / 105.0);
     let r_x = (slot_w * 0.14).round().clamp(1.0, 3.0) as i32;
 
-    let sample_half = |cx_logic: f32| -> Option<f32> {
+    // Sample clean panel background just below `bar_rect` (above "状态" label) to detect light/colored themes
+    let (fw, fh) = frame.dimensions();
+    let bg_rgb = {
+        let bx0 = bar_rect.x.round().clamp(0.0, fw.saturating_sub(1) as f32) as u32;
+        let bx1 = (bar_rect.x + bar_rect.width)
+            .round()
+            .clamp((bx0 + 1) as f32, fw as f32) as u32;
+        let by0 = (bar_rect.y + bar_rect.height + 2.0)
+            .round()
+            .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
+        let by1 = (by0 + 4).min(fh);
+        let mut rs = Vec::new();
+        let mut gs = Vec::new();
+        let mut bs = Vec::new();
+        for y in by0..by1 {
+            for x in (bx0..bx1).step_by(2) {
+                let p = frame.get_pixel(x, y);
+                rs.push(p[0]);
+                gs.push(p[1]);
+                bs.push(p[2]);
+            }
+        }
+        if rs.len() >= 8 {
+            let mid = rs.len() / 2;
+            Some([
+                f32::from(*rs.select_nth_unstable(mid).1),
+                f32::from(*gs.select_nth_unstable(mid).1),
+                f32::from(*bs.select_nth_unstable(mid).1),
+            ])
+        } else {
+            None
+        }
+    };
+
+    let sample_half = |cx_logic: f32| -> Option<[f32; 3]> {
         let cx = ((cx_logic / 105.0) * w as f32).round() as i32;
         if cx < 0 || cx >= w as i32 {
             return None;
         }
         let x0 = (cx - r_x).max(0) as u32;
         let x1 = (cx + r_x).min(w as i32 - 1) as u32;
-        let mut luma_sum = 0.0f32;
+        let mut r_sum = 0.0f32;
+        let mut g_sum = 0.0f32;
+        let mut b_sum = 0.0f32;
         let mut cnt = 0.0f32;
         for ny in y0..y1 {
             for nx in x0..=x1 {
                 let p = crop.get_pixel(nx, ny);
-                luma_sum += f32::from(p[0].max(p[1]).max(p[2]));
+                r_sum += f32::from(p[0]);
+                g_sum += f32::from(p[1]);
+                b_sum += f32::from(p[2]);
                 cnt += 1.0;
             }
         }
-        (cnt > 0.0).then_some(luma_sum / cnt)
+        (cnt > 0.0).then_some([r_sum / cnt, g_sum / cnt, b_sum / cnt])
     };
 
-    let mut pairs = [(0.0f32, 0.0f32); 8];
-    let mut all_vals = [0.0f32; 16];
+    let mut pairs = [([0.0f32; 3], [0.0f32; 3]); 8];
     let mut sampled_slots = 0usize;
-    for i in 0..8usize {
+    for (i, slot) in pairs.iter_mut().enumerate() {
         let base = i as f32 * 13.0;
         let Some(vl) = sample_half(4.0 + base) else {
             break;
@@ -1612,29 +1617,50 @@ pub fn count_lit_durability_blocks(frame: &RgbaImage, bar_rect: PixelRect) -> Op
         let Some(vr) = sample_half(10.0 + base) else {
             break;
         };
-        pairs[i] = (vl, vr);
-        all_vals[i * 2] = vl;
-        all_vals[i * 2 + 1] = vr;
+        *slot = (vl, vr);
         sampled_slots += 1;
     }
     if sampled_slots == 0 {
         return None;
     }
 
-    // 结合暗空槽底噪（若有暗槽）与最低绝对亮度阈值，兼容亮蓝/亮黄/亮红方块与不同游戏主题亮度
-    let vals_slice = &mut all_vals[..sampled_slots * 2];
-    vals_slice.sort_by(f32::total_cmp);
-    let q_low = vals_slice[vals_slice.len().min(2).saturating_sub(1)];
-    let thr = if q_low < 110.0 {
-        (q_low + 42.0).max(130.0)
-    } else {
-        130.0
+    let is_half_lit = |rgb: [f32; 3]| -> bool {
+        let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+        let chroma = max_c - min_c;
+        if max_c < 130.0 {
+            return false;
+        }
+        // Standard FFXIV lit blocks (Blue [118,218,255], Amber [255,218,118], Red [255,168,168])
+        // always have max_c >= 210, G >= 135, chroma >= 65; dark-theme synthetic blocks may have lower max_c (~140..200).
+        if let Some(bg) = bg_rgb {
+            let bg_max = bg[0].max(bg[1]).max(bg[2]);
+            let pos_above_bg = (rgb[0] - bg[0])
+                .max(rgb[1] - bg[1])
+                .max(rgb[2] - bg[2])
+                .max(0.0);
+            let l_inf_bg = (rgb[0] - bg[0])
+                .abs()
+                .max((rgb[1] - bg[1]).abs())
+                .max((rgb[2] - bg[2]).abs());
+            if bg_max >= 135.0 {
+                // Light / bright colored panel (T1, T4, T7): empty recessed slots are darker than panel bg
+                // and lack the vivid cyan/amber/red fill (`max_c >= 210 && chroma >= 55 && G >= 135`).
+                let is_vivid_fill = max_c >= 205.0 && chroma >= 52.0 && rgb[1] >= 130.0;
+                is_vivid_fill && (pos_above_bg >= 12.0 || l_inf_bg >= 55.0)
+            } else {
+                // Dark or classic blue panel (T0, T2, T3, T5, T6): lit block rises sharply above panel bg
+                max_c >= 130.0 && pos_above_bg >= 42.0
+            }
+        } else {
+            max_c >= 130.0 && (chroma >= 45.0 || max_c >= 195.0)
+        }
     };
 
     let mut dur = 0u16;
     for &(vl, vr) in &pairs[..sampled_slots] {
-        let l_lit = vl >= thr;
-        let r_lit = vr >= thr;
+        let l_lit = is_half_lit(vl);
+        let r_lit = is_half_lit(vr);
         if l_lit && r_lit {
             dur = dur.saturating_add(10);
         } else if l_lit {

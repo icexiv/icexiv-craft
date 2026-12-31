@@ -4,6 +4,7 @@ use craft_sim::CraftCondition;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
+use crate::primitives::{PanelBgMode, TextPolarity, extract_panel_text_foreground};
 use crate::text_match::{
     BitmapTextFont, FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
 };
@@ -301,34 +302,88 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let cy = (h as f32 - 1.0) * 0.5;
     let max_r = (w.min(h) as f32 * 0.5).max(1.0);
 
-    // 第一遍：找出球心峰值明度与亮区真实质心（兼容 ROI ±2~3px 偏移，确保外环径向距离精确）
-    let mut peak_value = 0.0f32;
+    // Estimate local panel background RGB from the 4 outer corner pixels (r > 0.85, transparent outer rim)
+    // so deviation-weighted centroid locks onto the opaque orb core on ALL 8 themes (including Poor black orb on Light bg!).
+    let mut corner_r = [0u8; 32];
+    let mut corner_g = [0u8; 32];
+    let mut corner_b = [0u8; 32];
+    let mut corner_n = 0usize;
+    for y in 0..h {
+        let dy = (y as f32 - cy) / max_r;
+        for x in 0..w {
+            let dx = (x as f32 - cx) / max_r;
+            if dx * dx + dy * dy >= 0.85 * 0.85 && corner_n < 32 {
+                let px = orb_rgba.get_pixel(x, y);
+                corner_r[corner_n] = px[0];
+                corner_g[corner_n] = px[1];
+                corner_b[corner_n] = px[2];
+                corner_n += 1;
+            }
+        }
+    }
+    let (bg_r, bg_g, bg_b) = if corner_n >= 4 {
+        let mid = corner_n / 2;
+        (
+            f32::from(*corner_r[..corner_n].select_nth_unstable(mid).1),
+            f32::from(*corner_g[..corner_n].select_nth_unstable(mid).1),
+            f32::from(*corner_b[..corner_n].select_nth_unstable(mid).1),
+        )
+    } else {
+        (36.0, 36.0, 36.0)
+    };
+    let bg_luma = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
+    let bg_is_light = bg_luma >= 120.0;
+
+    // 第一遍：按相对背景色差质心锁定球心（在浅底黑球 Poor 上同样精准锁定球心，绝不被浅底背景拉偏）
     let mut cent_w = 0.0f32;
     let mut cent_x = 0.0f32;
     let mut cent_y = 0.0f32;
     for y in 0..h {
         for x in 0..w {
-            let px = orb_rgba.get_pixel(x, y);
-            let (_, _, val) = rgb_to_hsv(px[0], px[1], px[2]);
             let dx = (x as f32 - cx) / max_r;
             let dy = (y as f32 - cy) / max_r;
             let r_box = (dx * dx + dy * dy).sqrt();
-            if r_box <= 0.70 && val > peak_value {
-                peak_value = val;
-            }
-            if r_box <= 0.95 && val >= 0.55 {
-                let wt = (val - 0.50).powi(2);
-                cent_w += wt;
-                cent_x += x as f32 * wt;
-                cent_y += y as f32 * wt;
+            if r_box <= 0.72 {
+                let px = orb_rgba.get_pixel(x, y);
+                let dev = (f32::from(px[0]) - bg_r)
+                    .abs()
+                    .max((f32::from(px[1]) - bg_g).abs())
+                    .max((f32::from(px[2]) - bg_b).abs());
+                if dev >= 24.0 {
+                    let wt = (dev - 20.0).powi(2);
+                    cent_w += wt;
+                    cent_x += x as f32 * wt;
+                    cent_y += y as f32 * wt;
+                }
             }
         }
     }
     let (orb_cx, orb_cy) = if cent_w > 1e-4 {
-        (cent_x / cent_w, cent_y / cent_w)
+        (
+            (cent_x / cent_w).clamp(cx - max_r * 0.35, cx + max_r * 0.35),
+            (cent_y / cent_w).clamp(cy - max_r * 0.35, cy + max_r * 0.35),
+        )
     } else {
         (cx, cy)
     };
+
+    // Strict opaque inner-core peak value (`r_c <= 0.42`): prevents bright light-theme background
+    // outside r > 0.42 from leaking into `peak_value` on Poor black orb!
+    let mut peak_value = 0.0f32;
+    for y in 0..h {
+        for x in 0..w {
+            let r_c = (((x as f32 - orb_cx) / max_r).powi(2)
+                + ((y as f32 - orb_cy) / max_r).powi(2))
+            .sqrt();
+            if r_c <= 0.44 {
+                let px = orb_rgba.get_pixel(x, y);
+                let (_, _, val) = rgb_to_hsv(px[0], px[1], px[2]);
+                if val > peak_value {
+                    peak_value = val;
+                }
+            }
+        }
+    }
 
     let mut total_pixels = 0u32;
     let mut bright_pixels = 0u32;
@@ -337,9 +392,8 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let mut sum_s = 0.0f32;
     let mut sum_v = 0.0f32;
 
-    // 色相环形统计：
-    // 1) 全域统计（用于彩虹球离散度与外环过少时的回退）
-    // 2) 外环光晕统计（r_c >= 0.45，抑制中心脉冲泛粉紫/泛白/过曝剪裁，还原真实球色）
+    // 色相环形统计严格收紧到不透明内芯 `r_c <= 0.45`（及 `r_c <= 0.56` 高背景色差光晕）：
+    // 彻底避开 `Synthesis2_hr1.tex` 在 `r > 0.42` 后的半透明背景透底污染（T1/T2/T4/T7）。
     let mut hue_w = 0.0f32;
     let mut hue_cos = 0.0f32;
     let mut hue_sin = 0.0f32;
@@ -349,22 +403,32 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let mut sector_counts = [0u32; 6];
     let mut sat_pixels = 0u32;
 
+    let core_radius = 0.46f32;
+    let outer_max_r = if bg_is_light { 0.52f32 } else { 0.78f32 };
+
     for y in 0..h {
         for x in 0..w {
-            let px = orb_rgba.get_pixel(x, y);
-            let (hue, sat, val) = rgb_to_hsv(px[0], px[1], px[2]);
-
-            let dx = (x as f32 - cx) / max_r;
-            let dy = (y as f32 - cy) / max_r;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r > 1.15 {
-                continue;
-            }
-            total_pixels += 1;
-
             let r_c = (((x as f32 - orb_cx) / max_r).powi(2)
                 + ((y as f32 - orb_cy) / max_r).powi(2))
             .sqrt();
+            if r_c > outer_max_r {
+                continue;
+            }
+            let px = orb_rgba.get_pixel(x, y);
+            let dev = (f32::from(px[0]) - bg_r)
+                .abs()
+                .max((f32::from(px[1]) - bg_g).abs())
+                .max((f32::from(px[2]) - bg_b).abs());
+            // Outside the strict opaque core, ignore pixels indistinguishable from the panel background
+            if r_c > core_radius && dev < 34.0 {
+                continue;
+            }
+
+            let (hue, sat, val) = rgb_to_hsv(px[0], px[1], px[2]);
+
+            if r_c <= core_radius {
+                total_pixels += 1;
+            }
 
             let mut ch = [px[0], px[1], px[2]];
             ch.sort_unstable();
@@ -373,37 +437,36 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
             // 脉冲闪动瞬间球心高亮低饱和泛粉/泛白（如红球闪动核心 RGB≈213,160,239, H≈280°），对其大幅降权
             let flash_core = peak_value >= 0.78 && val >= peak_value - 0.13 && sat < 0.42;
 
-            if val >= 0.45 {
+            if r_c <= core_radius && val >= 0.45 {
                 bright_pixels += 1;
-                let radial_w = (1.15 - r * 0.55).clamp(0.35, 1.15);
+                let radial_w = (1.0 - r_c * 0.55).clamp(0.45, 1.0);
                 let w_val = radial_w * val;
                 sum_w += w_val;
                 sum_s += sat * w_val;
                 sum_v += val * w_val;
-
-                if sat >= 0.30 {
-                    sat_pixels += 1;
-                    let clip_w = if bloom_clipped {
-                        0.12
-                    } else if flash_core && r_c < 0.50 {
-                        0.18
-                    } else {
-                        1.0
-                    };
-                    // 外圈高饱和光晕保留真实球色，色相权重更偏重高饱和非剪裁区域
-                    let halo_w = (0.50 + r_c * 0.65).clamp(0.50, 1.25);
-                    let rad = hue.to_radians();
-                    let hw = halo_w * clip_w * sat * sat * val;
-                    hue_w += hw;
-                    hue_cos += rad.cos() * hw;
-                    hue_sin += rad.sin() * hw;
-                    let sector = ((hue / 60.0).floor() as usize).min(5);
-                    sector_counts[sector] += 1;
-                }
             }
 
-            // 独立统计外环真实光晕色相（不乘 val，避免过曝核心抢占外环权重）
-            if r_c >= 0.45 && val >= 0.38 && sat >= 0.28 {
+            if val >= 0.45 && sat >= 0.30 && (r_c <= core_radius || dev >= 42.0) {
+                sat_pixels += 1;
+                let clip_w = if bloom_clipped {
+                    0.12
+                } else if flash_core && r_c < 0.32 {
+                    0.18
+                } else {
+                    1.0
+                };
+                let halo_w = if r_c <= core_radius { 1.0 } else { 0.70 };
+                let rad = hue.to_radians();
+                let hw = halo_w * clip_w * sat * sat * val;
+                hue_w += hw;
+                hue_cos += rad.cos() * hw;
+                hue_sin += rad.sin() * hw;
+                let sector = ((hue / 60.0).floor() as usize).min(5);
+                sector_counts[sector] += 1;
+            }
+
+            // 独立统计内环边缘光晕（仅在暗底或高背景色差区域，避开浅底/高饱和彩底半透明外缘污染）
+            if !bg_is_light && r_c >= 0.36 && r_c <= outer_max_r && val >= 0.38 && sat >= 0.28 && dev >= 48.0 {
                 let flare_pen = if bloom_clipped {
                     0.10
                 } else if flash_core {
@@ -412,7 +475,7 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
                     1.0
                 };
                 let rad = hue.to_radians();
-                let ohw = r_c.clamp(0.45, 1.15).powf(1.5) * sat.powf(2.5) * flare_pen;
+                let ohw = r_c.clamp(0.36, 0.85).powf(1.2) * sat.powf(2.5) * flare_pen;
                 outer_hue_w += ohw;
                 outer_hue_cos += rad.cos() * ohw;
                 outer_hue_sin += rad.sin() * ohw;
@@ -622,19 +685,28 @@ pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 11] {
 /// 分析 `condition_text` ROI 的字形结构（字符数、宽长比）并结合封闭词表中文模板匹配（ZNCC）。
 /// 当本机无可用 CJK 字体时自动平滑降级为纯字数 + 宽长比分析。
 pub fn analyze_condition_text(text_rgba: &RgbaImage) -> Option<ConditionTextAnalysis> {
-    analyze_condition_text_inner(text_rgba, true)
+    analyze_condition_text_inner(text_rgba, true, TextPolarity::AutoBlind)
+}
+
+/// 同 [`analyze_condition_text`]，允许传入可选 L1 1-bit 极性位 [`TextPolarity`]。
+pub fn analyze_condition_text_with_polarity(
+    text_rgba: &RgbaImage,
+    polarity: TextPolarity,
+) -> Option<ConditionTextAnalysis> {
+    analyze_condition_text_inner(text_rgba, true, polarity)
 }
 
 /// 无 CJK 字体模板降级路径（供单元测试显式验证无系统字体时的鲁棒性）
 pub fn analyze_condition_text_without_templates(
     text_rgba: &RgbaImage,
 ) -> Option<ConditionTextAnalysis> {
-    analyze_condition_text_inner(text_rgba, false)
+    analyze_condition_text_inner(text_rgba, false, TextPolarity::AutoBlind)
 }
 
 fn analyze_condition_text_inner(
     text_rgba: &RgbaImage,
     enable_templates: bool,
+    polarity: TextPolarity,
 ) -> Option<ConditionTextAnalysis> {
     let (w, h) = text_rgba.dimensions();
     if w < 12 || h < 8 {
@@ -643,60 +715,16 @@ fn analyze_condition_text_inner(
     let w_usize = w as usize;
     let h_usize = h as usize;
 
-    // 1. 估计面板暗底背景色（各通道 25% 分位数，兼容任意颜色文字：白/金黄/红/青/绿/紫）
-    let mut rs = Vec::with_capacity(w_usize * h_usize);
-    let mut gs = Vec::with_capacity(w_usize * h_usize);
-    let mut bs = Vec::with_capacity(w_usize * h_usize);
-    for px in text_rgba.pixels() {
-        rs.push(px[0]);
-        gs.push(px[1]);
-        bs.push(px[2]);
-    }
-    let q25 = rs.len() / 4;
-    let (_, bg_r_ref, _) = rs.select_nth_unstable(q25);
-    let (_, bg_g_ref, _) = gs.select_nth_unstable(q25);
-    let (_, bg_b_ref, _) = bs.select_nth_unstable(q25);
-    let bg_r = f32::from(*bg_r_ref);
-    let bg_g = f32::from(*bg_g_ref);
-    let bg_b = f32::from(*bg_b_ref);
-    let bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
-
-    // 2. 计算前景对比度图：
-    //    优先使用亮度差 `lum_diff`（避免 FF14 金字发光光晕的 R 通道溢出把字形糊成实心块）；
-    //    仅在极低亮度纯彩字（peak_lum_diff < 45）时回退 `lum_diff.max(ch_diff)`。
-    let mut lum_sig = vec![0.0f32; w_usize * h_usize];
-    let mut max_sig = vec![0.0f32; w_usize * h_usize];
-    let mut peak_lum_sig = 0.0f32;
-    let mut peak_max_sig = 0.0f32;
-    for y in 0..h_usize {
-        for x in 0..w_usize {
-            let px = text_rgba.get_pixel(x as u32, y as u32);
-            let r = f32::from(px[0]);
-            let g = f32::from(px[1]);
-            let b = f32::from(px[2]);
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let lum_diff = (lum - bg_lum).max(0.0);
-            let ch_diff = (r - bg_r).max(g - bg_g).max(b - bg_b).max(0.0);
-            let mv = lum_diff.max(ch_diff);
-            let idx = y * w_usize + x;
-            lum_sig[idx] = lum_diff;
-            max_sig[idx] = mv;
-            if lum_diff > peak_lum_sig {
-                peak_lum_sig = lum_diff;
-            }
-            if mv > peak_max_sig {
-                peak_max_sig = mv;
-            }
-        }
-    }
-
-    let (base_sig, peak_base) = if peak_lum_sig >= 45.0 {
-        (&lum_sig, peak_lum_sig)
-    } else if peak_max_sig >= 45.0 {
-        (&max_sig, peak_max_sig)
-    } else {
+    // 1. L1 2D 局部中值去底（统一支持全部 8 套主题与半透明透底）：
+    //    注意特殊状态文字（`UIColor[527] = (255, 174, 0)` 暖金 + `UIColor[54] = (142, 106, 12)` 棕描边）
+    //    在深底上亮度高于底色，而在浅底上 B 通道远低于底色——`extract_panel_text_foreground`
+    //    在多通道上同时捕获两种极性！
+    let fg = extract_panel_text_foreground(text_rgba, PanelBgMode::LocalMedian2D, polarity)?;
+    if fg.peak < 42.0 {
         return None;
-    };
+    }
+    let base_sig = &fg.data;
+    let peak_base = fg.peak;
 
     // 2b. 5×5 局部均值光晕抑制（剥离 FF14 金字外发光晕，同时完整保留干净锐利笔画核心）
     let mut sharp_sig = vec![0.0f32; w_usize * h_usize];
@@ -815,7 +843,9 @@ fn analyze_condition_text_inner(
         let mg = (fg_g_sum / fg_cnt).round().clamp(0.0, 255.0) as u8;
         let mb = (fg_b_sum / fg_cnt).round().clamp(0.0, 255.0) as u8;
         let (th, ts, tv) = rgb_to_hsv(mr, mg, mb);
-        (20.0..=62.0).contains(&th) && ts >= 0.45 && tv >= 0.60
+        // Remove absolute `tv >= 0.60` dark-theme threshold: special condition gold/amber
+        // stays strongly saturated (`S >= 0.52`, `H ∈ [20°..62°]`) across both dark and light themes.
+        (20.0..=62.0).contains(&th) && ts >= 0.52 && tv >= 0.35
     } else {
         false
     };
@@ -967,8 +997,25 @@ pub fn classify_condition_joint_with_flag(
     text_hint: Option<&ConditionTextHint>,
     conditions_flag: Option<u16>,
 ) -> ConditionClassification {
+    classify_condition_joint_with_flag_and_polarity(
+        orb_rgba,
+        text_rgba,
+        text_hint,
+        conditions_flag,
+        TextPolarity::AutoBlind,
+    )
+}
+
+/// 支持可选配方 `ConditionsFlag` 与 L1 极性提示 [`TextPolarity`] 的全 8 主题联合分类器。
+pub fn classify_condition_joint_with_flag_and_polarity(
+    orb_rgba: &RgbaImage,
+    text_rgba: Option<&RgbaImage>,
+    text_hint: Option<&ConditionTextHint>,
+    conditions_flag: Option<u16>,
+    polarity: TextPolarity,
+) -> ConditionClassification {
     let orb = classify_condition_orb(orb_rgba);
-    let text = text_rgba.and_then(analyze_condition_text);
+    let text = text_rgba.and_then(|t| analyze_condition_text_with_polarity(t, polarity));
     fuse_condition_signals_with_flag(orb, text, text_hint, conditions_flag)
 }
 

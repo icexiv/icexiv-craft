@@ -501,6 +501,26 @@ pub fn sample_region_within_frame(
         && raw_y1 > raw_y0 + 1.0
 }
 
+/// 图标干净内部 ROI 的扩展信号采样快照（纯只读诊断用，在 [`IconLuminanceChroma`] 基础上附加暗部底噪 `p10_v`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct IconSignalSample {
+    /// 与线上分类器完全同源的明度/色度基础特征
+    pub base: IconLuminanceChroma,
+    /// 像素明度 10 分位 `p10(max(r, g, b) / 255.0)`（暗部底噪，用于捕捉鼠标悬停白膜或半透明底色抬升）
+    pub p10_v: f32,
+}
+
+impl IconSignalSample {
+    /// 色度与明度比 `mean_chroma / mean_v`（当 `mean_v <= 1e-5` 时返回 `0.0`）
+    pub fn chroma_over_v(self) -> f32 {
+        if self.base.mean_v > 1e-5 {
+            self.base.mean_chroma / self.base.mean_v
+        } else {
+            0.0
+        }
+    }
+}
+
 /// 在干净内部 ROI 上一次扫描提取 `mean_v`、`p90_v`、`mean_chroma`、`p90_chroma`（零堆分配）。
 ///
 /// 若采样区越出画面边界或有效像素数为 0，直接返回 `None`。
@@ -509,6 +529,15 @@ pub fn sample_icon_luminance_chroma(
     rect: PixelRect,
     region: IconSampleRegion,
 ) -> Option<IconLuminanceChroma> {
+    sample_icon_signal(frame, rect, region).map(|s| s.base)
+}
+
+/// 在干净内部 ROI 上一次扫描提取基础特征与暗部底噪 `p10_v`（纯只读、零堆分配、与线上完全同源）。
+pub fn sample_icon_signal(
+    frame: &RgbaImage,
+    rect: PixelRect,
+    region: IconSampleRegion,
+) -> Option<IconSignalSample> {
     let (fw, fh) = frame.dimensions();
     if !sample_region_within_frame(rect, fw, fh, region) {
         return None;
@@ -562,17 +591,22 @@ pub fn sample_icon_luminance_chroma(
         return None;
     }
 
+    let p10_rank = ((count - 1) as f64 * 0.10) as u64;
     let p90_rank = ((count - 1) as f64 * 0.90) as u64;
+    let p10_v = histogram_quantile_u8(&v_hist, p10_rank) as f32 / 255.0;
     let p90_v = histogram_quantile_u8(&v_hist, p90_rank) as f32 / 255.0;
     let p90_chroma = histogram_quantile_u8(&c_hist, p90_rank) as f32 / 255.0;
     let denom = count as f64 * 255.0;
 
-    Some(IconLuminanceChroma {
-        mean_v: (sum_v as f64 / denom) as f32,
-        p90_v,
-        mean_chroma: (sum_c as f64 / denom) as f32,
-        p90_chroma,
-        sample_count: count.min(u64::from(u32::MAX)) as u32,
+    Some(IconSignalSample {
+        base: IconLuminanceChroma {
+            mean_v: (sum_v as f64 / denom) as f32,
+            p90_v,
+            mean_chroma: (sum_c as f64 / denom) as f32,
+            p90_chroma,
+            sample_count: count.min(u64::from(u32::MAX)) as u32,
+        },
+        p10_v,
     })
 }
 
@@ -938,6 +972,22 @@ impl HotbarSpecialistAvailabilityDetector {
             .iter()
             .map(|s| (s.slot.action, s.slot.bar, s.slot.slot, s.self_baseline))
             .collect()
+    }
+
+    /// 只读查询指定 `(bar, slot)` 当前学习到的单槽亮态自基线快照
+    pub fn slot_baseline(&self, bar: u8, slot: u8) -> Option<IconLuminanceChroma> {
+        self.slots
+            .iter()
+            .find(|s| s.slot.bar == bar && s.slot.slot == slot)
+            .and_then(|s| s.self_baseline)
+    }
+
+    /// 只读查询指定 `(bar, slot)` 最近一次稳定判定状态
+    pub fn slot_last_state(&self, bar: u8, slot: u8) -> Option<IconAvailabilityState> {
+        self.slots
+            .iter()
+            .find(|s| s.slot.bar == bar && s.slot.slot == slot)
+            .and_then(|s| s.last_state)
     }
 
     /// 清空全部单槽自基线与迟滞状态（换职业 / 换配方 / 分辨率或布局变更时调用）
@@ -1701,5 +1751,69 @@ mod tests {
             IconAvailabilityState::Unknown
         );
         assert_eq!(r_gcd.trained_perfection.learned_baseline_slots, 2);
+    }
+
+    #[test]
+    fn sample_icon_signal_computes_p10_v_dark_floor_and_matches_base_sample() {
+        // Construct a 100x100 frame with a 50x50 slot at (20, 20):
+        // Within HOTBAR_INNER ([22%..78%, 28%..72%]), paint bottom 20% of rows with dark floor
+        // V=30/255, middle 60% with V=150/255, and top 20% with bright highlight V=240/255.
+        let rect = PixelRect::new(20.0, 20.0, 50.0, 50.0);
+        let mut frame = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 255]));
+        let x0 = (rect.x + rect.width * IconSampleRegion::HOTBAR_INNER.x0).floor() as u32;
+        let x1 = (rect.x + rect.width * IconSampleRegion::HOTBAR_INNER.x1).ceil() as u32;
+        let y0 = (rect.y + rect.height * IconSampleRegion::HOTBAR_INNER.y0).floor() as u32;
+        let y1 = (rect.y + rect.height * IconSampleRegion::HOTBAR_INNER.y1).ceil() as u32;
+        let h = (y1 - y0).max(1);
+        for y in y0..y1 {
+            let rel = y - y0;
+            let rgb = if rel * 5 < h {
+                [30u8, 24, 20] // 20% dark floor -> p10_v must be 30/255
+            } else if rel * 5 >= h * 4 {
+                [240u8, 210, 150] // 20% highlights -> p90_v must be 240/255
+            } else {
+                [150u8, 120, 80]
+            };
+            for x in x0..x1 {
+                frame.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+
+        let base_only = sample_icon_luminance_chroma(&frame, rect, IconSampleRegion::HOTBAR_INNER)
+            .expect("base sample");
+        let sig = sample_icon_signal(&frame, rect, IconSampleRegion::HOTBAR_INNER)
+            .expect("signal sample");
+        assert_eq!(sig.base, base_only);
+        assert!(
+            (sig.p10_v - 30.0 / 255.0).abs() < 1e-4,
+            "expected p10_v ≈ 30/255, got {}",
+            sig.p10_v
+        );
+        assert!(
+            (sig.base.p90_v - 240.0 / 255.0).abs() < 1e-4,
+            "expected p90_v ≈ 240/255, got {}",
+            sig.base.p90_v
+        );
+        assert!(sig.chroma_over_v() > 0.25 && sig.chroma_over_v() < 0.60);
+
+        // Apply a simulated 30% additive white hover veil: dark floor p10_v must rise sharply.
+        let mut hovered = frame.clone();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = hovered.get_pixel_mut(x, y);
+                for ch in 0..3 {
+                    px[ch] =
+                        ((f32::from(px[ch]) * 0.70 + 255.0 * 0.30).round()).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let sig_hover = sample_icon_signal(&hovered, rect, IconSampleRegion::HOTBAR_INNER)
+            .expect("hover signal sample");
+        assert!(
+            sig_hover.p10_v > sig.p10_v + 0.20,
+            "white hover veil must lift p10_v significantly: before={}, after={}",
+            sig.p10_v,
+            sig_hover.p10_v
+        );
     }
 }

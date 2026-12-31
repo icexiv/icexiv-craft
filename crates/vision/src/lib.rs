@@ -73,11 +73,11 @@ pub use gcd_detector::{
 pub use icon_availability::{
     HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityAssessment,
     IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma, IconSampleRegion,
-    IconSampleRegionKind, IconShippedReference, MIN_OPAQUE_ALPHA_FOR_COLD_START,
+    IconSampleRegionKind, IconShippedReference, IconSignalSample, MIN_OPAQUE_ALPHA_FOR_COLD_START,
     SPECIALIST_AVAILABILITY_ACTIONS, SpecialistActionAvailability, SpecialistHotbarSlot,
     classify_icon_against_baseline, classify_icon_cold_start, rects_overlap,
-    sample_icon_luminance_chroma, sample_region_within_frame, shipped_icon_reference,
-    shipped_job_invariant_hotbar_bright_v,
+    sample_icon_luminance_chroma, sample_icon_signal, sample_region_within_frame,
+    shipped_icon_reference, shipped_job_invariant_hotbar_bright_v,
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
 pub use reader::{

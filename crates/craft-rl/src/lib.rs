@@ -20,8 +20,11 @@ pub mod solver;
 
 pub use afterstate_search::{
     AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
-    AfterstateSolver, ValuePair, eval_action_1ply, eval_afterstate_nnue, eval_state_1ply_best,
-    filter_legal_actions_into, hard_threshold_required_quality, is_under_req_q_early_finish,
+    AfterstateSolver, BROKEN_TERMINAL_PENALTY_SECONDS, DEFAULT_SEARCH_MAX_STEPS,
+    HARD_THRESHOLD_COMPLETION_EPS, ValuePair, eval_action_1ply, eval_afterstate_nnue,
+    eval_state_1ply_best, filter_legal_actions_into, hard_threshold_required_quality,
+    has_safe_durability_recovery, is_dominated_rl_action, is_instant_break, is_rng_lethal_gamble,
+    is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
 };
 pub use afterstate_v2::{
     AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,

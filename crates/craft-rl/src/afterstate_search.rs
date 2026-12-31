@@ -39,6 +39,24 @@ const MAX_ZERO_STEP_STREAK: u8 = 2;
 const MAX_DEEP_NODES: usize = 12_288;
 const MAX_DEEP_DEPTH: u8 = 10;
 
+/// Broken / timed-out terminal penalty in seconds (equivalent to `v1`'s
+/// `BROKEN_TERMINAL_PENALTY_STEPS = 64.0` × `2.5 s/step`), preventing `(v = 0, s = 0)`
+/// from letting `-sec_cost * seconds` reward active suicide over continuing the craft.
+pub const BROKEN_TERMINAL_PENALTY_SECONDS: f32 = 160.0;
+
+/// Tiny completion tie-breaker for unmet `reqQ > 0` completed crafts (aligned 1-to-1 with
+/// `solver.rs`'s `HARD_THRESHOLD_COMPLETION_EPS = 1e-4`): never overrides any quality-meeting
+/// line, yet strictly prefers completing over breaking even when `sec_cost == 0`.
+pub const HARD_THRESHOLD_COMPLETION_EPS: f32 = 1e-4;
+
+/// Default hard advancing-step cap inside search trees (aligned with `val_ood_v1` `MAX_EVAL_STEPS`).
+pub const DEFAULT_SEARCH_MAX_STEPS: u16 = 85;
+
+const TIMEOUT_TERMINAL_VALUE: ValuePair = ValuePair {
+    v_craft: 0.0,
+    seconds: BROKEN_TERMINAL_PENALTY_SECONDS,
+};
+
 /// Selectable search engine sharing the exact same `v2-afterstate` NNUE value network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -110,6 +128,10 @@ pub struct AfterstateSearchConfig {
     pub step_cost_u: f32,
     /// Optional remaining advancing-step horizon limit.
     pub horizon_rem: Option<u16>,
+    /// Hard advancing-step cap inside search trees (default `85`); non-terminal states with
+    /// `state.step >= max_steps` are truncated to `(v = 0.0, seconds = 160.0)` to prevent
+    /// infinite `Observe ↔ TricksOfTheTrade` loops.
+    pub max_steps: u16,
 }
 
 impl Default for AfterstateSearchConfig {
@@ -124,6 +146,7 @@ impl Default for AfterstateSearchConfig {
             deep_max_iters: None,
             step_cost_u: 0.5,
             horizon_rem: None,
+            max_steps: DEFAULT_SEARCH_MAX_STEPS,
         }
     }
 }
@@ -224,11 +247,133 @@ pub fn is_under_req_q_early_finish(
     state.quality.saturating_add(q_gain) < req_q
 }
 
-/// Compute filtered legal actions for a state, enforcing:
-/// 1. `reqQ > 0` unmet hard-threshold premature-completion pruning (with graceful fallback);
-/// 2. No redundant `FinalAppraisal` when `final_appraisal > 0`;
-/// 3. Optional `ProgressFinishOracle::safe_action_mask` when `apply_finish_safety` is true and
-///    NOT in unmet hard `reqQ > 0` mode.
+/// Returns `true` iff `action` deterministically breaks the craft on this turn
+/// (`durability_cost >= durability` without completing progress, or with `final_appraisal > 0`).
+#[inline]
+pub fn is_instant_break(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    let d_cost = ExpertSim::durability_cost(state, action);
+    if d_cost == 0 || d_cost < state.durability {
+        return false;
+    }
+    let p_gain = ExpertSim::progress_gain(state, spec, action);
+    state.buffs.final_appraisal > 0 || state.progress.saturating_add(p_gain) < spec.max_progress
+}
+
+/// Returns `true` iff `action` has `< 100%` success rate AND failing consumes `>= state.durability`
+/// (lethal RNG gamble: a single miss immediately breaks the craft).
+#[inline]
+pub fn is_rng_lethal_gamble(state: &ExpertState, action: ExpertAction) -> bool {
+    if ExpertSim::success_rate(state, action) >= 100 {
+        return false;
+    }
+    let d_cost = ExpertSim::durability_cost(state, action);
+    d_cost > 0 && d_cost >= state.durability
+}
+
+/// Returns `true` iff `state` currently has a safe durability recovery action available
+/// (aligned 1-to-1 with `solver.rs::has_safe_durability_recovery`).
+#[inline]
+pub fn has_safe_durability_recovery(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.durability >= spec.max_durability {
+        return false;
+    }
+    if ExpertSim::is_legal(state, spec, ExpertAction::ImmaculateMend)
+        || ExpertSim::is_legal(state, spec, ExpertAction::MasterMend)
+    {
+        return true;
+    }
+    if state.durability <= 15 && ExpertSim::is_legal(state, spec, ExpertAction::TrainedPerfection) {
+        return true;
+    }
+    state.durability > 10
+        && state.buffs.manipulation <= 1
+        && ExpertSim::is_legal(state, spec, ExpertAction::Manipulation)
+}
+
+/// Returns `true` iff `action` is an unsafe low-durability (`<= 15`) `< 100%` RNG gamble when safe
+/// durability recovery is available (aligned 1-to-1 with `solver.rs::is_unsafe_low_dur_gamble`).
+/// On unmet strict `reqQ > 0` recipes, only lethal gambles (`is_rng_lethal_gamble`) are blocked.
+#[inline]
+pub fn is_unsafe_low_dur_gamble(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+    unmet_hard_req: bool,
+) -> bool {
+    if is_rng_lethal_gamble(state, action) {
+        return true;
+    }
+    if unmet_hard_req {
+        return false;
+    }
+    if ExpertSim::success_rate(state, action) >= 100 {
+        return false;
+    }
+    let d_cost = ExpertSim::durability_cost(state, action);
+    d_cost > 0 && state.durability <= 15 && has_safe_durability_recovery(state, spec)
+}
+
+/// Returns `true` iff `action` is physically strictly dominated / redundant:
+/// - full-durability `ImmaculateMend` / `MasterMend`;
+/// - redundant `FinalAppraisal` while already active;
+/// - redundant `TrainedEye` when `max_quality == 0` or already at `max_quality`;
+/// - condition-aware lossless redundant `WasteNot` / `WasteNot2`;
+/// - full-stack redundant `Veneration` (`>= 4 + primed`), `Innovation` (`>= 4 + primed`),
+///   or `GreatStrides` (`>= 3 + primed`).
+#[inline]
+pub fn is_dominated_rl_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    let primed_bonus: u8 = if state.condition == CraftCondition::Primed {
+        2
+    } else {
+        0
+    };
+    let special_buff_window = matches!(
+        state.condition,
+        CraftCondition::Primed | CraftCondition::Pliant
+    );
+    match action {
+        ExpertAction::ImmaculateMend | ExpertAction::MasterMend => {
+            state.durability >= spec.max_durability
+        }
+        ExpertAction::FinalAppraisal => state.buffs.final_appraisal > 0,
+        ExpertAction::TrainedEye => spec.max_quality == 0 || state.quality >= spec.max_quality,
+        ExpertAction::WasteNot => state.buffs.waste_not >= 4 + primed_bonus,
+        ExpertAction::WasteNot2 => {
+            if state.condition == CraftCondition::Pliant {
+                state.buffs.waste_not >= 7
+            } else {
+                state.buffs.waste_not >= 6 + primed_bonus
+            }
+        }
+        ExpertAction::Veneration => {
+            state.buffs.veneration >= 4 + primed_bonus
+                || (state.buffs.veneration >= 2 && !special_buff_window)
+        }
+        ExpertAction::Innovation => {
+            state.buffs.innovation >= 4 + primed_bonus
+                || (state.buffs.innovation >= 2 && !special_buff_window)
+        }
+        ExpertAction::GreatStrides => state.buffs.great_strides >= 2,
+        _ => false,
+    }
+}
+
+/// Compute filtered legal actions for a state (used at both root and interior nodes), enforcing:
+/// 1. Unconditional `is_instant_break` & `is_rng_lethal_gamble` hazard filtering (even on `reqQ > 0`);
+/// 2. `reqQ > 0` unmet hard-threshold premature-completion pruning;
+/// 3. `is_unsafe_low_dur_gamble` on non-`reqQ` crafts when safe recovery exists;
+/// 4. `is_dominated_rl_action` (full-dur mend, full-stack buff refresh, redundant `FinalAppraisal`/`TrainedEye`);
+/// 5. Optional `ProgressFinishOracle::safe_action_mask` when `apply_finish_safety` is true and
+///    NOT in unmet hard `reqQ > 0` mode;
+/// 6. Multi-tier graceful fallback (never looping on `[FinalAppraisal]` alone).
 pub fn filter_legal_actions_into(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
@@ -269,44 +414,71 @@ pub fn filter_legal_actions_into(
         }
     }
 
-    let mut len = 0usize;
-    for &a in &raw[..raw_len] {
-        if a == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0 {
-            continue;
-        }
-        if is_under_req_q_early_finish(state, spec, a, hard_req_q) {
-            continue;
-        }
-        if use_safe_mask && !safe_mask[a.bit_index() as usize] {
-            continue;
-        }
-        out[len] = a;
-        len += 1;
-    }
+    let mut oracle_buf = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut oracle_len = 0usize;
+    let mut safe_buf = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut safe_len = 0usize;
+    let mut fallback_buf = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut fallback_len = 0usize;
 
-    // Graceful fallback if finish safety + reqQ filter removed everything
-    if len == 0 {
-        for &a in &raw[..raw_len] {
-            if !is_under_req_q_early_finish(state, spec, a, hard_req_q) {
-                out[len] = a;
-                len += 1;
+    for &a in &raw[..raw_len] {
+        let early_req_q = is_under_req_q_early_finish(state, spec, a, hard_req_q);
+        if !early_req_q && a != ExpertAction::FinalAppraisal {
+            fallback_buf[fallback_len] = a;
+            fallback_len += 1;
+        }
+        let hazard = is_instant_break(state, spec, a)
+            || early_req_q
+            || is_unsafe_low_dur_gamble(state, spec, a, unmet_hard_req)
+            || is_dominated_rl_action(state, spec, a);
+        if !hazard {
+            safe_buf[safe_len] = a;
+            safe_len += 1;
+            if use_safe_mask && safe_mask[a.bit_index() as usize] {
+                oracle_buf[oracle_len] = a;
+                oracle_len += 1;
             }
         }
     }
-    if len == 0 {
-        out[..raw_len].copy_from_slice(&raw[..raw_len]);
-        return raw_len;
+
+    // Never return `[FinalAppraisal]` alone when all step-advancing actions are already hazards
+    let oracle_only_fa = oracle_len == 1 && oracle_buf[0] == ExpertAction::FinalAppraisal;
+    let safe_only_fa = safe_len == 1 && safe_buf[0] == ExpertAction::FinalAppraisal;
+
+    if use_safe_mask && oracle_len > 0 && !oracle_only_fa {
+        out[..oracle_len].copy_from_slice(&oracle_buf[..oracle_len]);
+        return oracle_len;
     }
-    len
+    if safe_len > 0 && !safe_only_fa {
+        out[..safe_len].copy_from_slice(&safe_buf[..safe_len]);
+        return safe_len;
+    }
+    if fallback_len > 0 {
+        out[..fallback_len].copy_from_slice(&fallback_buf[..fallback_len]);
+        return fallback_len;
+    }
+    out[..raw_len].copy_from_slice(&raw[..raw_len]);
+    raw_len
 }
 
 #[inline]
-fn terminal_value_pair(
+pub(crate) fn terminal_value_pair(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
     ctx: &AfterstateStaticContext,
 ) -> ValuePair {
-    let v = unified_terminal_reward(state, spec, ctx.quality_tiers, ctx.utility_weights);
+    if !state.is_completed(spec) {
+        return ValuePair {
+            v_craft: 0.0,
+            seconds: BROKEN_TERMINAL_PENALTY_SECONDS,
+        };
+    }
+    let mut v = unified_terminal_reward(state, spec, ctx.quality_tiers, ctx.utility_weights);
+    if v <= 0.0
+        && hard_threshold_required_quality(spec, ctx.quality_tiers, ctx.utility_weights).is_some()
+    {
+        v = HARD_THRESHOLD_COMPLETION_EPS;
+    }
     ValuePair {
         v_craft: v,
         seconds: 0.0,
@@ -358,26 +530,55 @@ pub fn eval_action_1ply(
     zero_step_streak: u8,
     leaf_evals: &mut u64,
 ) -> ValuePair {
+    eval_action_1ply_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        action,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        DEFAULT_SEARCH_MAX_STEPS,
+        leaf_evals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_action_1ply_inner(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    action: ExpertAction,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
     let dt = f32::from(action.animation_seconds());
     if is_zero_step_free_action(action) {
         if zero_step_streak >= MAX_ZERO_STEP_STREAK {
-            return ValuePair {
-                v_craft: 0.0,
-                seconds: 75.0,
-            };
+            return TIMEOUT_TERMINAL_VALUE;
         }
         let Some(next_state) = apply_zero_step_free_action(state, spec, action) else {
-            return ValuePair {
-                v_craft: 0.0,
-                seconds: 75.0,
-            };
+            return TIMEOUT_TERMINAL_VALUE;
         };
         if next_state.is_terminal(spec) {
             let mut tv = terminal_value_pair(&next_state, spec, ctx);
             tv.seconds += dt;
             return tv;
         }
-        let (_, best_vp) = eval_state_1ply_best(
+        if next_state.step.saturating_add(1) >= max_steps {
+            return ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+        }
+        let (_, best_vp) = eval_state_1ply_best_inner(
             model,
             static_acc,
             &next_state,
@@ -386,6 +587,7 @@ pub fn eval_action_1ply(
             sec_cost,
             horizon_rem,
             zero_step_streak + 1,
+            max_steps,
             leaf_evals,
         );
         return ValuePair {
@@ -402,10 +604,7 @@ pub fn eval_action_1ply(
     }; 2];
     let n = expand_action_afterstates_into(state, spec, action, &mut branches);
     if n == 0 {
-        return ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        };
+        return TIMEOUT_TERMINAL_VALUE;
     }
 
     let mut ev = 0.0f32;
@@ -422,11 +621,13 @@ pub fn eval_action_1ply(
             AfterstateBranch::NonTerminal {
                 prob, afterstate, ..
             } => {
-                let av = if next_h == Some(0) {
-                    ValuePair {
-                        v_craft: 0.0,
-                        seconds: 0.0,
-                    }
+                let eff_next_step = if action.advances_step() {
+                    afterstate.state.step
+                } else {
+                    afterstate.state.step.saturating_add(1)
+                };
+                let av = if next_h == Some(0) || eff_next_step >= max_steps {
+                    TIMEOUT_TERMINAL_VALUE
                 } else {
                     eval_afterstate_nnue(
                         model, static_acc, afterstate, spec, ctx, next_h, leaf_evals,
@@ -457,29 +658,44 @@ pub fn eval_state_1ply_best(
     zero_step_streak: u8,
     leaf_evals: &mut u64,
 ) -> (Option<ExpertAction>, ValuePair) {
+    eval_state_1ply_best_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        DEFAULT_SEARCH_MAX_STEPS,
+        leaf_evals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_state_1ply_best_inner(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> (Option<ExpertAction>, ValuePair) {
     if state.is_terminal(spec) {
         return (None, terminal_value_pair(state, spec, ctx));
     }
-    if horizon_rem == Some(0) {
-        return (
-            None,
-            ValuePair {
-                v_craft: 0.0,
-                seconds: 0.0,
-            },
-        );
+    if horizon_rem == Some(0) || state.step >= max_steps {
+        return (None, TIMEOUT_TERMINAL_VALUE);
     }
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
     let n = filter_legal_actions_into(state, spec, ctx, horizon_rem, false, &mut actions);
     if n == 0 {
-        return (
-            None,
-            ValuePair {
-                v_craft: 0.0,
-                seconds: 75.0,
-            },
-        );
+        return (None, TIMEOUT_TERMINAL_VALUE);
     }
 
     let mut best_act = actions[0];
@@ -493,7 +709,7 @@ pub fn eval_state_1ply_best(
         if zero_step_streak >= MAX_ZERO_STEP_STREAK && is_zero_step_free_action(a) {
             continue;
         }
-        let vp = eval_action_1ply(
+        let vp = eval_action_1ply_inner(
             model,
             static_acc,
             state,
@@ -503,6 +719,7 @@ pub fn eval_state_1ply_best(
             sec_cost,
             horizon_rem,
             zero_step_streak,
+            max_steps,
             leaf_evals,
         );
         let sc = vp.score(sec_cost);
@@ -594,7 +811,8 @@ impl AfterstateSolver {
         }
         if root_n == 1 {
             let a = root_actions[0];
-            let vp = eval_action_1ply(
+            let max_steps = self.config.max_steps.max(1);
+            let vp = eval_action_1ply_inner(
                 model,
                 static_acc,
                 state,
@@ -604,6 +822,7 @@ impl AfterstateSolver {
                 sec_cost,
                 horizon_rem,
                 0,
+                max_steps,
                 &mut leaf_evals,
             );
             return AfterstateSolveOutput {
@@ -774,12 +993,13 @@ fn solve_expectimax(
 ) -> Vec<AfterstateActionEval> {
     let k_orbs = count_active_orb_outcomes(spec);
     let width = cfg.width.clamp(4, EXPERT_ACTION_COUNT);
+    let max_steps = cfg.max_steps.max(1);
 
     // Step 1: 1-ply ordering of all root legal actions (~10-20 us)
     let mut ordered: Vec<AfterstateActionEval> = root_actions
         .iter()
         .map(|&a| {
-            let vp = eval_action_1ply(
+            let vp = eval_action_1ply_inner(
                 model,
                 static_acc,
                 state,
@@ -789,6 +1009,7 @@ fn solve_expectimax(
                 sec_cost,
                 cfg.horizon_rem,
                 0,
+                max_steps,
                 leaf_evals,
             );
             AfterstateActionEval {
@@ -835,6 +1056,7 @@ fn solve_expectimax(
             sec_cost,
             cfg.horizon_rem,
             0,
+            max_steps,
             deadline,
             &mut next_deadline_check,
             leaf_evals,
@@ -870,6 +1092,7 @@ fn solve_expectimax(
                 sec_cost,
                 cfg.horizon_rem,
                 0,
+                max_steps,
                 deadline,
                 &mut next_deadline_check,
                 leaf_evals,
@@ -909,6 +1132,7 @@ fn expectimax_action(
     sec_cost: f32,
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
+    max_steps: u16,
     deadline: Instant,
     next_deadline_check: &mut u64,
     leaf_evals: &mut u64,
@@ -924,16 +1148,19 @@ fn expectimax_action(
     // Zero-step free non-orb-rolling actions: do NOT enter Afterstate, do NOT decrement ply_rem!
     if is_zero_step_free_action(action) {
         if zero_step_streak >= MAX_ZERO_STEP_STREAK {
-            return Some(ValuePair {
-                v_craft: 0.0,
-                seconds: 75.0,
-            });
+            return Some(TIMEOUT_TERMINAL_VALUE);
         }
         let next_state = apply_zero_step_free_action(state, spec, action)?;
         if next_state.is_terminal(spec) {
             let mut tv = terminal_value_pair(&next_state, spec, ctx);
             tv.seconds += dt;
             return Some(tv);
+        }
+        if next_state.step.saturating_add(1) >= max_steps {
+            return Some(ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            });
         }
         let child_vp = expectimax_state(
             model,
@@ -946,6 +1173,7 @@ fn expectimax_action(
             sec_cost,
             horizon_rem,
             zero_step_streak + 1,
+            max_steps,
             deadline,
             next_deadline_check,
             leaf_evals,
@@ -964,10 +1192,7 @@ fn expectimax_action(
     }; 2];
     let n = expand_action_afterstates_into(state, spec, action, &mut branches);
     if n == 0 {
-        return Some(ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        });
+        return Some(TIMEOUT_TERMINAL_VALUE);
     }
 
     let mut ev = 0.0f32;
@@ -984,7 +1209,13 @@ fn expectimax_action(
             AfterstateBranch::NonTerminal {
                 prob, afterstate, ..
             } => {
-                if next_h == Some(0) {
+                let eff_next_step = if action.advances_step() {
+                    afterstate.state.step
+                } else {
+                    afterstate.state.step.saturating_add(1)
+                };
+                if next_h == Some(0) || eff_next_step >= max_steps {
+                    es += prob * BROKEN_TERMINAL_PENALTY_SECONDS;
                     continue;
                 }
                 if ply_rem <= 1 {
@@ -1015,6 +1246,7 @@ fn expectimax_action(
                             sec_cost,
                             next_h,
                             0,
+                            max_steps,
                             deadline,
                             next_deadline_check,
                             leaf_evals,
@@ -1047,6 +1279,7 @@ fn expectimax_state(
     sec_cost: f32,
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
+    max_steps: u16,
     deadline: Instant,
     next_deadline_check: &mut u64,
     leaf_evals: &mut u64,
@@ -1060,14 +1293,11 @@ fn expectimax_state(
     if state.is_terminal(spec) {
         return Some(terminal_value_pair(state, spec, ctx));
     }
-    if horizon_rem == Some(0) {
-        return Some(ValuePair {
-            v_craft: 0.0,
-            seconds: 0.0,
-        });
+    if horizon_rem == Some(0) || state.step >= max_steps {
+        return Some(TIMEOUT_TERMINAL_VALUE);
     }
     if ply_rem <= 1 {
-        let (_, vp) = eval_state_1ply_best(
+        let (_, vp) = eval_state_1ply_best_inner(
             model,
             static_acc,
             state,
@@ -1076,6 +1306,7 @@ fn expectimax_state(
             sec_cost,
             horizon_rem,
             zero_step_streak,
+            max_steps,
             leaf_evals,
         );
         return Some(vp);
@@ -1084,10 +1315,7 @@ fn expectimax_state(
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
     let n = filter_legal_actions_into(state, spec, ctx, horizon_rem, false, &mut actions);
     if n == 0 {
-        return Some(ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        });
+        return Some(TIMEOUT_TERMINAL_VALUE);
     }
 
     // Order actions by fast 1-ply Afterstate NNUE evaluation and recurse on top `width`
@@ -1097,7 +1325,7 @@ fn expectimax_state(
         if zero_step_streak >= MAX_ZERO_STEP_STREAK && is_zero_step_free_action(a) {
             continue;
         }
-        let vp = eval_action_1ply(
+        let vp = eval_action_1ply_inner(
             model,
             static_acc,
             state,
@@ -1107,16 +1335,14 @@ fn expectimax_state(
             sec_cost,
             horizon_rem,
             zero_step_streak,
+            max_steps,
             leaf_evals,
         );
         scored[m] = (a, vp.score(sec_cost));
         m += 1;
     }
     if m == 0 {
-        return Some(ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        });
+        return Some(TIMEOUT_TERMINAL_VALUE);
     }
     scored[..m].sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -1139,6 +1365,7 @@ fn expectimax_state(
             sec_cost,
             horizon_rem,
             zero_step_streak,
+            max_steps,
             deadline,
             next_deadline_check,
             leaf_evals,
@@ -1187,9 +1414,12 @@ struct DeepActionEdge {
     dt: f32,
     visits: u32,
     val: ValuePair,
-    /// Exact probability-weighted terminal contribution (when action terminates immediately).
+    /// Exact probability-weighted terminal contribution (when action terminates immediately or times out).
     terminal_prob: f32,
     terminal_v_sum: f32,
+    /// Exact probability-weighted terminal time penalty sum (`prob * tv.seconds`), ensuring broken
+    /// and timed-out terminals propagate `BROKEN_TERMINAL_PENALTY_SECONDS` cleanly into B-Deep backups.
+    terminal_s_sum: f32,
     /// Slice of non-terminal revealed orb children (`prob` already includes `p_succ/p_fail * p_orb`).
     orb_start: u32,
     orb_len: u16,
@@ -1224,12 +1454,13 @@ fn solve_afterstate_deep(
     leaf_evals: &mut u64,
 ) -> Vec<AfterstateActionEval> {
     arena.clear();
+    let max_steps = cfg.max_steps.max(1);
 
     // 1. Build root decision node with exact 1-ply Afterstate initialization for EVERY legal action
     let root_idx = push_decision_node(arena, *state, cfg.horizon_rem, 0, ValuePair::default());
     let edge_start = arena.actions.len() as u32;
     for &a in root_actions {
-        let vp = eval_action_1ply(
+        let vp = eval_action_1ply_inner(
             model,
             static_acc,
             state,
@@ -1239,6 +1470,7 @@ fn solve_afterstate_deep(
             sec_cost,
             cfg.horizon_rem,
             0,
+            max_steps,
             leaf_evals,
         );
         arena.actions.push(DeepActionEdge {
@@ -1248,6 +1480,7 @@ fn solve_afterstate_deep(
             val: vp,
             terminal_prob: 0.0,
             terminal_v_sum: 0.0,
+            terminal_s_sum: 0.0,
             orb_start: 0,
             orb_len: 0,
             is_zero_step: is_zero_step_free_action(a),
@@ -1266,7 +1499,7 @@ fn solve_afterstate_deep(
     for e_off in 0..usize::from(edge_len) {
         let e_idx = edge_start as usize + e_off;
         build_action_orb_children(
-            arena, root_idx, e_idx, model, static_acc, spec, ctx, leaf_evals,
+            arena, root_idx, e_idx, model, static_acc, spec, ctx, max_steps, leaf_evals,
         );
         let vp = arena.actions[e_idx].val;
         let sc = vp.score(sec_cost);
@@ -1292,7 +1525,7 @@ fn solve_afterstate_deep(
         }
         deep_drill(
             arena, root_idx, 0, model, static_acc, spec, ctx, interior_w, c_ucb, sec_cost,
-            leaf_evals,
+            max_steps, leaf_evals,
         );
         iter += 1;
     }
@@ -1345,6 +1578,7 @@ fn build_action_orb_children(
     static_acc: &StaticHiddenAcc,
     spec: &ExpertRecipeSpec,
     ctx: &AfterstateStaticContext,
+    max_steps: u16,
     leaf_evals: &mut u64,
 ) {
     if arena.actions[edge_idx].children_built {
@@ -1364,6 +1598,11 @@ fn build_action_orb_children(
                 let tv = terminal_value_pair(&next_st, spec, ctx);
                 arena.actions[edge_idx].terminal_prob = 1.0;
                 arena.actions[edge_idx].terminal_v_sum = tv.v_craft;
+                arena.actions[edge_idx].terminal_s_sum = tv.seconds;
+            } else if next_st.step.saturating_add(1) >= max_steps {
+                arena.actions[edge_idx].terminal_prob = 1.0;
+                arena.actions[edge_idx].terminal_v_sum = 0.0;
+                arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
             } else {
                 let init_val = arena.actions[edge_idx].val;
                 arena.orbs.push(DeepOrbChild {
@@ -1379,10 +1618,15 @@ fn build_action_orb_children(
                     child_node: u32::MAX,
                 });
             }
+        } else {
+            arena.actions[edge_idx].terminal_prob = 1.0;
+            arena.actions[edge_idx].terminal_v_sum = 0.0;
+            arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
         }
         arena.actions[edge_idx].orb_start = orb_start;
         arena.actions[edge_idx].orb_len = (arena.orbs.len() as u32 - orb_start) as u16;
         arena.actions[edge_idx].children_built = true;
+        recompute_action_edge_val(arena, edge_idx);
         return;
     }
 
@@ -1395,6 +1639,12 @@ fn build_action_orb_children(
     let n = expand_action_afterstates_into(&state, spec, action, &mut branches);
     let mut term_p = 0.0f32;
     let mut term_v = 0.0f32;
+    let mut term_s = 0.0f32;
+
+    if n == 0 {
+        term_p = 1.0;
+        term_s = BROKEN_TERMINAL_PENALTY_SECONDS;
+    }
 
     for b in &branches[..n] {
         match b {
@@ -1404,12 +1654,19 @@ fn build_action_orb_children(
                 let tv = terminal_value_pair(ts, spec, ctx);
                 term_p += *prob;
                 term_v += prob * tv.v_craft;
+                term_s += prob * tv.seconds;
             }
             AfterstateBranch::NonTerminal {
                 prob, afterstate, ..
             } => {
-                if next_h == Some(0) {
+                let eff_next_step = if action.advances_step() {
+                    afterstate.state.step
+                } else {
+                    afterstate.state.step.saturating_add(1)
+                };
+                if next_h == Some(0) || eff_next_step >= max_steps {
                     term_p += *prob;
+                    term_s += prob * BROKEN_TERMINAL_PENALTY_SECONDS;
                     continue;
                 }
                 // Prior estimate for each unvisited orb child = NNUE value of this Afterstate
@@ -1439,6 +1696,7 @@ fn build_action_orb_children(
 
     arena.actions[edge_idx].terminal_prob = term_p;
     arena.actions[edge_idx].terminal_v_sum = term_v;
+    arena.actions[edge_idx].terminal_s_sum = term_s;
     arena.actions[edge_idx].orb_start = orb_start;
     arena.actions[edge_idx].orb_len = (arena.orbs.len() as u32 - orb_start) as u16;
     arena.actions[edge_idx].children_built = true;
@@ -1449,7 +1707,7 @@ fn build_action_orb_children(
 fn recompute_action_edge_val(arena: &mut DeepArena, edge_idx: usize) {
     let e = &arena.actions[edge_idx];
     let mut ev = e.terminal_v_sum;
-    let mut es = 0.0f32;
+    let mut es = e.terminal_s_sum;
     let start = e.orb_start as usize;
     let end = start + usize::from(e.orb_len);
     for o in &arena.orbs[start..end] {
@@ -1474,6 +1732,7 @@ fn expand_interior_decision_node(
     ctx: &AfterstateStaticContext,
     interior_w: usize,
     sec_cost: f32,
+    max_steps: u16,
     leaf_evals: &mut u64,
 ) -> ValuePair {
     let state = arena.decisions[node_idx].state;
@@ -1486,26 +1745,18 @@ fn expand_interior_decision_node(
         arena.decisions[node_idx].expanded = true;
         return tv;
     }
-    if horizon_rem == Some(0) {
-        let tv = ValuePair {
-            v_craft: 0.0,
-            seconds: 0.0,
-        };
-        arena.decisions[node_idx].val = tv;
+    if horizon_rem == Some(0) || state.step >= max_steps {
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
         arena.decisions[node_idx].expanded = true;
-        return tv;
+        return TIMEOUT_TERMINAL_VALUE;
     }
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
     let n = filter_legal_actions_into(&state, spec, ctx, horizon_rem, false, &mut actions);
     if n == 0 {
-        let tv = ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        };
-        arena.decisions[node_idx].val = tv;
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
         arena.decisions[node_idx].expanded = true;
-        return tv;
+        return TIMEOUT_TERMINAL_VALUE;
     }
 
     let mut scored = [(
@@ -1518,7 +1769,7 @@ fn expand_interior_decision_node(
         if zero_step_streak >= MAX_ZERO_STEP_STREAK && is_zero_step_free_action(a) {
             continue;
         }
-        let vp = eval_action_1ply(
+        let vp = eval_action_1ply_inner(
             model,
             static_acc,
             &state,
@@ -1528,19 +1779,16 @@ fn expand_interior_decision_node(
             sec_cost,
             horizon_rem,
             zero_step_streak,
+            max_steps,
             leaf_evals,
         );
         scored[m] = (a, vp, vp.score(sec_cost));
         m += 1;
     }
     if m == 0 {
-        let tv = ValuePair {
-            v_craft: 0.0,
-            seconds: 75.0,
-        };
-        arena.decisions[node_idx].val = tv;
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
         arena.decisions[node_idx].expanded = true;
-        return tv;
+        return TIMEOUT_TERMINAL_VALUE;
     }
     scored[..m].sort_by(|a, b| b.2.total_cmp(&a.2));
     let keep = m.min(interior_w);
@@ -1554,6 +1802,7 @@ fn expand_interior_decision_node(
             val: vp,
             terminal_prob: 0.0,
             terminal_v_sum: 0.0,
+            terminal_s_sum: 0.0,
             orb_start: 0,
             orb_len: 0,
             is_zero_step: is_zero_step_free_action(a),
@@ -1581,11 +1830,13 @@ fn deep_drill(
     interior_w: usize,
     c_ucb: f32,
     sec_cost: f32,
+    max_steps: u16,
     leaf_evals: &mut u64,
 ) -> ValuePair {
     if !arena.decisions[node_idx].expanded {
         return expand_interior_decision_node(
-            arena, node_idx, model, static_acc, spec, ctx, interior_w, sec_cost, leaf_evals,
+            arena, node_idx, model, static_acc, spec, ctx, interior_w, sec_cost, max_steps,
+            leaf_evals,
         );
     }
 
@@ -1612,7 +1863,7 @@ fn deep_drill(
     // 2. Ensure orb children exist for selected action edge
     if !arena.actions[best_e].children_built {
         build_action_orb_children(
-            arena, node_idx, best_e, model, static_acc, spec, ctx, leaf_evals,
+            arena, node_idx, best_e, model, static_acc, spec, ctx, max_steps, leaf_evals,
         );
     }
     let orb_start = arena.actions[best_e].orb_start as usize;
@@ -1650,14 +1901,15 @@ fn deep_drill(
             let child_id = push_decision_node(arena, o_st, o_h, o_z, o_val);
             arena.orbs[chosen_orb].child_node = child_id as u32;
             expand_interior_decision_node(
-                arena, child_id, model, static_acc, spec, ctx, interior_w, sec_cost, leaf_evals,
+                arena, child_id, model, static_acc, spec, ctx, interior_w, sec_cost, max_steps,
+                leaf_evals,
             )
         } else {
             let o_st = arena.orbs[chosen_orb].state;
             let o_h = arena.orbs[chosen_orb].horizon_rem;
             let o_z = arena.orbs[chosen_orb].zero_step_streak;
-            let (_, vp) = eval_state_1ply_best(
-                model, static_acc, &o_st, spec, ctx, sec_cost, o_h, o_z, leaf_evals,
+            let (_, vp) = eval_state_1ply_best_inner(
+                model, static_acc, &o_st, spec, ctx, sec_cost, o_h, o_z, max_steps, leaf_evals,
             );
             vp
         }
@@ -1665,7 +1917,7 @@ fn deep_drill(
         let child_id = arena.orbs[chosen_orb].child_node as usize;
         deep_drill(
             arena, child_id, next_depth, model, static_acc, spec, ctx, interior_w, c_ucb, sec_cost,
-            leaf_evals,
+            max_steps, leaf_evals,
         )
     };
 

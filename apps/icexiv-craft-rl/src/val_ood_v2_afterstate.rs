@@ -134,6 +134,7 @@ fn eval_single_case(
         let rem_h = task
             .horizon_limit
             .map(|h| h.saturating_sub(adv_steps as u16));
+        let rem_eval_steps = MAX_EVAL_STEPS.saturating_sub(steps) as u16;
         solver.config = AfterstateSearchConfig {
             mode: cfg.search_mode,
             budget_ms: cfg.budget_ms.max(1),
@@ -144,6 +145,10 @@ fn eval_single_case(
             deep_max_iters: None,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
             horizon_rem: rem_h,
+            max_steps: state
+                .step
+                .saturating_add(rem_eval_steps)
+                .min(MAX_EVAL_STEPS as u16),
         };
 
         let out = solver.solve(model, &state, &spec, &ctx, &static_acc);

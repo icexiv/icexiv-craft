@@ -5,11 +5,13 @@ use std::collections::HashMap;
 use craft_rl::{
     AFTERSTATE_FEATURE_DIM, AXV2_MAGIC, AfterstateActivation, AfterstateBranch, AfterstateNnue,
     AfterstateNnueGrads, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
-    AfterstateStaticContext, AfterstateV2, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES, NNUE_PARAM_COUNT,
+    AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
+    HARD_THRESHOLD_COMPLETION_EPS, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES, NNUE_PARAM_COUNT,
     NextOrbMode, OFF_DYN_SENTINELS, PESSIMISTIC_VALUE_BIAS, SparseFeature, StaticHiddenAcc,
     UNLOCK_LEVEL_MANIP_INDEX, apply_zero_step_free_action, encode_afterstate_dense,
     encode_afterstate_dynamic, eval_action_1ply, expand_action_afterstates_into,
-    filter_legal_actions_into, hard_threshold_required_quality, is_under_req_q_early_finish,
+    filter_legal_actions_into, hard_threshold_required_quality, is_dominated_rl_action,
+    is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
     is_zero_step_free_action,
 };
 use craft_sim::{
@@ -731,4 +733,281 @@ fn hybrid_search_routes_low_entropy_to_expectimax_and_high_entropy_to_deep() {
     let exp_out = solver.solve(&model, &exp_st, &exp_spec, &exp_ctx, &exp_acc);
     assert_eq!(exp_out.mode_used, AfterstateSearchMode::AfterstateDeep);
     assert!(ExpertSim::is_legal(&exp_st, &exp_spec, exp_out.action));
+}
+
+#[test]
+fn test_p0_broken_terminal_penalty_and_deep_terminal_s_sum() {
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+    let mut model = AfterstateNnue::new_random(AfterstateActivation::Relu, 42);
+    // Pessimistic value head simulating low-win-rate state that previously triggered suicide arbitrage
+    model.b4 = [-10.0, 0.5];
+    let static_acc = model.prepare_static(&ctx);
+
+    // 1. Instant-break action must yield v_craft = 0.0 and seconds >= 160.0 + dt
+    let mut brk_st = ExpertState::initial(&spec);
+    brk_st.step = 5;
+    brk_st.durability = 10;
+    brk_st.progress = 0;
+    brk_st.quality = 0;
+    brk_st.cp = 500;
+    assert!(is_instant_break(
+        &brk_st,
+        &spec,
+        ExpertAction::BasicSynthesis
+    ));
+    let mut leaves = 0u64;
+    let brk_vp = eval_action_1ply(
+        &model,
+        &static_acc,
+        &brk_st,
+        &spec,
+        &ctx,
+        ExpertAction::BasicSynthesis,
+        0.002,
+        None,
+        0,
+        &mut leaves,
+    );
+    assert_eq!(brk_vp.v_craft, 0.0);
+    assert!(
+        brk_vp.seconds >= BROKEN_TERMINAL_PENALTY_SECONDS,
+        "broken terminal must carry >=160s penalty, got {}",
+        brk_vp.seconds
+    );
+
+    // 2. Unmet reqQ > 0 completed craft gets HARD_THRESHOLD_COMPLETION_EPS (1e-4) and 0 terminal penalty
+    let mut fin_st = brk_st;
+    fin_st.progress = spec.max_progress - 50;
+    fin_st.quality = 0;
+    let fin_vp = eval_action_1ply(
+        &model,
+        &static_acc,
+        &fin_st,
+        &spec,
+        &ctx,
+        ExpertAction::BasicSynthesis,
+        0.002,
+        None,
+        0,
+        &mut leaves,
+    );
+    assert!(
+        (fin_vp.v_craft - HARD_THRESHOLD_COMPLETION_EPS).abs() < 1e-7,
+        "unmet reqQ completion should get HARD_THRESHOLD_COMPLETION_EPS, got {}",
+        fin_vp.v_craft
+    );
+    assert!(
+        fin_vp.seconds <= 10.0,
+        "completed craft should not have broken penalty, got {}",
+        fin_vp.seconds
+    );
+    assert!(fin_vp.score(0.002) > brk_vp.score(0.002));
+
+    // 3. B-Deep must propagate terminal_s_sum on forced instant-break fallback AND avoid suicide when safe actions exist
+    let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+        mode: AfterstateSearchMode::AfterstateDeep,
+        budget_ms: 10,
+        deep_max_iters: Some(32),
+        step_cost_u: 0.9,
+        ..AfterstateSearchConfig::default()
+    });
+    let safe_out = solver.solve(&model, &brk_st, &spec, &ctx, &static_acc);
+    assert!(
+        !is_instant_break(&brk_st, &spec, safe_out.action),
+        "B-Deep must never choose instant-break when safe actions exist, chose {:?}",
+        safe_out.action
+    );
+
+    // Forced-break state (durability=5, cp=0, progress=0): all legal actions break -> B-Deep must report seconds >= 160
+    let mut forced_brk = brk_st;
+    forced_brk.durability = 5;
+    forced_brk.cp = 0;
+    forced_brk.buffs.careful_observation_charges = 0;
+    forced_brk.buffs.heart_and_soul_available = false;
+    forced_brk.buffs.quick_innovation_available = false;
+    forced_brk.buffs.trained_perfection_available = false;
+    forced_brk.steady_hand_charges = 0;
+    forced_brk.material_miracle_charges = 0;
+    let forced_out = solver.solve(&model, &forced_brk, &spec, &ctx, &static_acc);
+    assert!(
+        forced_out.seconds >= BROKEN_TERMINAL_PENALTY_SECONDS,
+        "B-Deep DeepActionEdge must accumulate terminal_s_sum >= 160s on broken terminal, got {}",
+        forced_out.seconds
+    );
+}
+
+#[test]
+fn test_p0_hazard_and_dominated_action_guardrails() {
+    // Part A: Strict reqQ > 0 recipe — instant break and lethal RNG gamble blocked even on interior nodes
+    let req_spec = make_expert_11state_spec();
+    let req_ctx = AfterstateStaticContext::from_spec(&req_spec, 0.38, false);
+    let mut st = ExpertState::initial(&req_spec);
+    st.step = 10;
+    st.durability = 10;
+    st.progress = 0;
+    st.quality = 0;
+    st.cp = 500;
+
+    let mut filtered = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let n = filter_legal_actions_into(&st, &req_spec, &req_ctx, None, false, &mut filtered);
+    let slice = &filtered[..n];
+    assert!(n > 0);
+    assert!(!slice.contains(&ExpertAction::BasicSynthesis));
+    assert!(!slice.contains(&ExpertAction::Groundwork));
+    assert!(!slice.contains(&ExpertAction::PreparatoryTouch));
+    assert!(!slice.contains(&ExpertAction::RapidSynthesis));
+    assert!(!slice.contains(&ExpertAction::HastyTouch));
+    assert!(slice.contains(&ExpertAction::ImmaculateMend));
+    assert!(slice.contains(&ExpertAction::MasterMend));
+
+    // On unmet reqQ > 0 at durability=15 (non-lethal 10-dur gamble), HastyTouch/RapidSynth are allowed
+    st.durability = 15;
+    assert!(!is_rng_lethal_gamble(&st, ExpertAction::RapidSynthesis));
+    assert!(!is_unsafe_low_dur_gamble(
+        &st,
+        &req_spec,
+        ExpertAction::RapidSynthesis,
+        true
+    ));
+    let n15 = filter_legal_actions_into(&st, &req_spec, &req_ctx, None, false, &mut filtered);
+    assert!(filtered[..n15].contains(&ExpertAction::RapidSynthesis));
+
+    // Part B: Non-reqQ recipe at durability=15 with recovery available -> unsafe low-dur gamble blocked
+    let std_spec = make_standard_markov_spec();
+    let std_ctx = AfterstateStaticContext::from_spec(&std_spec, 0.45, false);
+    let mut std_st = ExpertState::initial(&std_spec);
+    std_st.step = 6;
+    std_st.durability = 15;
+    std_st.cp = 400;
+    assert!(is_unsafe_low_dur_gamble(
+        &std_st,
+        &std_spec,
+        ExpertAction::RapidSynthesis,
+        false
+    ));
+    let ns = filter_legal_actions_into(&std_st, &std_spec, &std_ctx, None, false, &mut filtered);
+    assert!(!filtered[..ns].contains(&ExpertAction::RapidSynthesis));
+    assert!(!filtered[..ns].contains(&ExpertAction::HastyTouch));
+    assert!(filtered[..ns].contains(&ExpertAction::MasterMend));
+
+    // Part C: Dominated RL actions (full-dur mend, full-stack buffs, redundant FA/TrainedEye)
+    let mut dom_st = ExpertState::initial(&std_spec);
+    dom_st.step = 1;
+    dom_st.durability = std_spec.max_durability;
+    dom_st.quality = std_spec.max_quality;
+    dom_st.buffs.veneration = 4;
+    dom_st.buffs.innovation = 4;
+    dom_st.buffs.great_strides = 3;
+    dom_st.buffs.waste_not = 4;
+    dom_st.buffs.final_appraisal = 2;
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::MasterMend
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::ImmaculateMend
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::Veneration
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::Innovation
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::GreatStrides
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::WasteNot
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::FinalAppraisal
+    ));
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::TrainedEye
+    ));
+
+    // Primed allows refreshing Veneration(4) -> 6, so must NOT be flagged as dominated on Primed
+    dom_st.condition = CraftCondition::Primed;
+    assert!(!is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::Veneration
+    ));
+    dom_st.buffs.veneration = 6;
+    assert!(is_dominated_rl_action(
+        &dom_st,
+        &std_spec,
+        ExpertAction::Veneration
+    ));
+
+    // Part D: Never return `[FinalAppraisal]` alone when every step-advancing action is a hazard
+    let mut fa_only = ExpertState::initial(&std_spec);
+    fa_only.step = 10;
+    fa_only.durability = 5;
+    fa_only.cp = 1;
+    fa_only.progress = 0;
+    fa_only.buffs.final_appraisal = 0;
+    fa_only.buffs.careful_observation_charges = 0;
+    let nf = filter_legal_actions_into(&fa_only, &std_spec, &std_ctx, None, false, &mut filtered);
+    assert!(nf > 0);
+    assert!(
+        !(nf == 1 && filtered[0] == ExpertAction::FinalAppraisal),
+        "filter_legal_actions_into must never return [FinalAppraisal] alone"
+    );
+}
+
+#[test]
+fn test_p0_max_steps_hard_truncation_blocks_observe_loop() {
+    let spec = make_standard_markov_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.25, false);
+    // Artificially optimistic NNUE (v ≈ 0.98) that would otherwise keep fishing with Observe
+    let mut model = AfterstateNnue::new_random(AfterstateActivation::Relu, 99);
+    model.b4 = [4.0, 0.2];
+    let static_acc = model.prepare_static(&ctx);
+
+    let mut st = ExpertState::initial(&spec);
+    st.step = 84;
+    st.durability = 40;
+    st.cp = 300;
+    st.progress = spec.max_progress.saturating_sub(100);
+    st.quality = 0; // Low HQ (1%) — without max_steps=85 truncation, optimistic NNUE prefers Observe/CarefulObservation!
+
+    for mode in [
+        AfterstateSearchMode::Expectimax,
+        AfterstateSearchMode::AfterstateDeep,
+    ] {
+        let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+            mode,
+            budget_ms: 15,
+            width: 10,
+            deep_max_iters: Some(64),
+            step_cost_u: 0.25,
+            max_steps: 85,
+            ..AfterstateSearchConfig::default()
+        });
+        let out = solver.solve(&model, &st, &spec, &ctx, &static_acc);
+        let p_gain = ExpertSim::progress_gain(&st, &spec, out.action);
+        assert!(
+            st.progress.saturating_add(p_gain) >= spec.max_progress,
+            "mode {:?} at step=84 (max_steps=85) must finish craft instead of choosing {:?}",
+            mode,
+            out.action
+        );
+    }
 }

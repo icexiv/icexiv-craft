@@ -278,13 +278,15 @@ impl NotebookRenderer {
         };
 
         // === 1. Window Frame + Gradation + Title ===
+        // Same AtkComponentWindow layering as Synthesis Comp 1005:
+        // always draw N10 (WindowA_BgNormal, alpha=224 in T3..T7) first, then composite N9 (BgSelected) on top when focused!
         let win_comp = uld.component(win_comp_id).expect("Window component");
-        let bg_nd = if params.focused {
-            win_comp.node(9).unwrap()
-        } else {
-            win_comp.node(10).unwrap()
-        };
-        self.draw_ninegrid(&mut canvas, uld, bg_nd.as_ninegrid().unwrap(), theme, 0.0, 0.0, lw, lh, s, 255, 0.0);
+        let bg_norm = win_comp.node(10).unwrap();
+        self.draw_ninegrid(&mut canvas, uld, bg_norm.as_ninegrid().unwrap(), theme, 0.0, 0.0, lw, lh, s, 255, 0.0);
+        if params.focused {
+            let bg_sel = win_comp.node(9).unwrap();
+            self.draw_ninegrid(&mut canvas, uld, bg_sel.as_ninegrid().unwrap(), theme, 0.0, 0.0, lw, lh, s, 255, 0.0);
+        }
         let grad_im = win_comp.node(8).unwrap().as_image().unwrap();
         self.draw_image_part(
             &mut canvas,

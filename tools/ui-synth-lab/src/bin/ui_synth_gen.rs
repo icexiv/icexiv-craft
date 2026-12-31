@@ -716,6 +716,28 @@ fn main() -> Result<()> {
         "RecipeNoteBook.uld had non-zero leftover bytes!"
     );
 
+    // Verify translucent themes T3..T7 achieve authentic ~88-92% upper-window effective opacity
+    let mut opacities = Vec::new();
+    for theme in [
+        UiTheme::ClearBlue,
+        UiTheme::ClearWhite,
+        UiTheme::ClearGreen,
+        UiTheme::ClearBlack,
+        UiTheme::ClearPink,
+    ] {
+        let op = engine
+            .synthesis
+            .measure_upper_body_effective_opacity(theme, true);
+        anyhow::ensure!(
+            (0.80..=0.95).contains(&op),
+            "{} upper window effective opacity {:.4} outside 0.80..=0.95",
+            theme.code(),
+            op
+        );
+        opacities.push(format!("T{}={:.3}", theme.id(), op));
+    }
+    println!("[opacity] T3..T7 upper-window effective opacity: {}", opacities.join(" "));
+
     if let Some(gt_path) = &cli.compare_gt {
         run_compare_gt(&engine, gt_path, &cli.out_dir)?;
     }

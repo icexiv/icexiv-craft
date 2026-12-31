@@ -522,14 +522,13 @@ impl SynthesisRenderer {
         // === 1. Window Frame: Comp 1005 (Normal/Collectable) vs Comp 1019 (Trial Synthesis) ===
         if !trial {
             let c1005 = self.uld.component(1005).expect("Comp 1005");
-            let bg_nd = if params.focused {
-                c1005.node(9).expect("c1005 N9")
-            } else {
-                c1005.node(10).expect("c1005 N10")
-            };
+            // Verified via Synthesis.uld TL=12 (N10 active frames 1..29) & TL=11 (N9 active frames 10..19):
+            // N10 (WindowA_BgNormal) is ALWAYS drawn first as the base plate (alpha=224 in T3..T7),
+            // and N9 (WindowA_BgSelected, alpha=29 focus highlight in T3..T7) is composited ON TOP when focused!
+            let bg_norm = c1005.node(10).expect("c1005 N10");
             self.draw_ninegrid(
                 &mut canvas,
-                bg_nd.as_ninegrid().expect("N9/10 ninegrid"),
+                bg_norm.as_ninegrid().expect("N10 ninegrid"),
                 theme,
                 0.0,
                 0.0,
@@ -540,6 +539,22 @@ impl SynthesisRenderer {
                 [0, 0, 0],
                 255,
             );
+            if params.focused {
+                let bg_sel = c1005.node(9).expect("c1005 N9");
+                self.draw_ninegrid(
+                    &mut canvas,
+                    bg_sel.as_ninegrid().expect("N9 ninegrid"),
+                    theme,
+                    0.0,
+                    0.0,
+                    lw,
+                    lh,
+                    s,
+                    [100, 100, 100],
+                    [0, 0, 0],
+                    255,
+                );
+            }
             let g_im = c1005.node(8).expect("c1005 N8").as_image().expect("N8 img");
             self.draw_image_part(
                 &mut canvas,
@@ -1097,17 +1112,12 @@ impl SynthesisRenderer {
         }
 
         // N7 Double Chevron CheckBox (Comp 1018 -> N2: ItemDetail.tex[124,0,32x54])
-        // For NormalHQ/Trial: exact TL=54 y = 190 + dy_exp (= 326 expanded, ZNCC 0.9999 vs GT).
-        // For Collectable expanded: nudge +4 logical px to y=330 so top peak clears the bevel bright rim
-        // while bottom tips retain 12px clearance above the bottom window rim (fixes REA visual flaw #2).
+        // Exact TL=54 position across all modes: y = 190.0 + dy_exp (= 326.0 expanded, ZNCC 0.9999 vs GT),
+        // vertically aligned with N39/N40 buttons (y=336) and cleanly clear of the bottom rim.
         let c1018 = self.uld.component(1018).expect("Comp 1018");
         let ch_im = c1018.node(2).unwrap().as_image().unwrap();
         let rot = if params.buff_expanded { -90.0 } else { 90.0 };
-        let chevron_y = if collectable && params.buff_expanded {
-            194.0 + dy_exp
-        } else {
-            190.0 + dy_exp
-        };
+        let chevron_y = 190.0 + dy_exp;
         self.draw_image_part(
             &mut canvas,
             ch_im.parts_list_id,
@@ -1154,11 +1164,7 @@ impl SynthesisRenderer {
         let qual_y = if collectable { 99.0 } else { 107.0 };
         let hq_y = if collectable { 152.0 } else { 148.0 };
         let dy_exp = if params.buff_expanded { 136.0 } else { 0.0 };
-        let chevron_y = if collectable && params.buff_expanded {
-            194.0 + dy_exp
-        } else {
-            190.0 + dy_exp
-        };
+        let chevron_y = 190.0 + dy_exp;
 
         let meta = &CRAFT_CONDITIONS[(params.condition_idx as usize).min(CRAFT_CONDITIONS.len() - 1)];
         let widget = self.uld.primary_widget().expect("Synthesis widget");
@@ -1245,6 +1251,126 @@ impl SynthesisRenderer {
             condition_phase: params.condition_phase,
             buffs,
             rois_px,
+        }
+    }
+
+    /// Measure the empirical effective opacity (`0.0..=1.0`) of the upper Synthesis window body
+    /// against solid black vs solid white backgrounds (`1.0 - mean(|white - black|) / 255.0`),
+    /// sampling an unobstructed upper-window plate region (`logical x=280..360, y=14..42`).
+    pub fn measure_upper_body_effective_opacity(&self, theme: UiTheme, focused: bool) -> f32 {
+        let ui_scale = 1.0f32;
+        let (pw, ph) = Self::pixel_size(true, ui_scale);
+        let black_bg = RgbImage::from_pixel(pw, ph, image::Rgb([0, 0, 0]));
+        let white_bg = RgbImage::from_pixel(pw, ph, image::Rgb([255, 255, 255]));
+        let params = SynthesisParams {
+            theme,
+            ui_scale,
+            mode: SynthesisMode::NormalHq,
+            focused,
+            buff_expanded: true,
+            recipe_name: String::new(),
+            ..Default::default()
+        };
+        let on_black = self.render_window(&black_bg, &params);
+        let on_white = self.render_window(&white_bg, &params);
+        measure_region_effective_opacity(&on_black, &on_white, 280, 14, 360, 42)
+    }
+}
+
+/// Compute effective foreground opacity `1.0 - mean(|on_white - on_black|) / 255.0` over a region.
+pub fn measure_region_effective_opacity(
+    on_black: &RgbImage,
+    on_white: &RgbImage,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> f32 {
+    let x1 = x1.min(on_black.width()).min(on_white.width());
+    let y1 = y1.min(on_black.height()).min(on_white.height());
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut sum_diff = 0.0f64;
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let b = on_black.get_pixel(x, y);
+            let w = on_white.get_pixel(x, y);
+            for c in 0..3 {
+                sum_diff += (f64::from(w[c]) - f64::from(b[c])).abs();
+                count += 1;
+            }
+        }
+    }
+    (1.0 - (sum_diff / (count as f64 * 255.0))).clamp(0.0, 1.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comp1005_translucent_window_layering_achieves_target_opacity_range() {
+        // Exact CN 7.55 T3..T7 WindowA alphas verified from img03..07:
+        // N10 BgNormal_HV (alpha=224) + N9 BgSelected_HV (alpha=29) + N8 Gradation (alpha=64)
+        for focused in [false, true] {
+            let render_over = |bg_rgb: [u8; 3]| {
+                let mut canvas = CanvasF32::from_solid_rgb(16, 16, bg_rgb);
+                let mut n10 = RgbaSurface::new_zero(16, 16);
+                let mut n9 = RgbaSurface::new_zero(16, 16);
+                let mut n8 = RgbaSurface::new_zero(16, 16);
+                for y in 0..16 {
+                    for x in 0..16 {
+                        n10.put_pixel(x, y, [24, 28, 49, 224]);
+                        n9.put_pixel(x, y, [41, 117, 222, 29]);
+                        n8.put_pixel(x, y, [43, 90, 207, 64]);
+                    }
+                }
+                let s10 = apply_primitive_ui_ps(&n10, &PrimitiveUiParams::default());
+                canvas.blend_surface(&s10, 0, 0, BlendMode::Normal);
+                if focused {
+                    let s9 = apply_primitive_ui_ps(&n9, &PrimitiveUiParams::default());
+                    canvas.blend_surface(&s9, 0, 0, BlendMode::Normal);
+                }
+                let s8 = apply_primitive_ui_ps(&n8, &PrimitiveUiParams::default());
+                canvas.blend_surface(&s8, 0, 0, BlendMode::Normal);
+                canvas.to_rgb_image()
+            };
+            let on_black = render_over([0, 0, 0]);
+            let on_white = render_over([255, 255, 255]);
+            let eff_opacity = measure_region_effective_opacity(&on_black, &on_white, 0, 0, 16, 16);
+            assert!(
+                (0.80..=0.95).contains(&eff_opacity),
+                "focused={focused}: T3..T7 effective opacity must be in 0.80..=0.95, got {eff_opacity:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_sqpack_t3_to_t7_upper_window_effective_opacity_in_range_when_env_set() {
+        let Some(dir) = std::env::var_os("ICEXIV_FFXIV_SQPACK_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let engine = crate::SynthEngine::open(&dir).expect("open real SqPack");
+        for theme in [
+            UiTheme::ClearBlue,
+            UiTheme::ClearWhite,
+            UiTheme::ClearGreen,
+            UiTheme::ClearBlack,
+            UiTheme::ClearPink,
+        ] {
+            let eff_opacity = engine
+                .synthesis
+                .measure_upper_body_effective_opacity(theme, true);
+            assert!(
+                (0.80..=0.95).contains(&eff_opacity),
+                "{} upper window effective opacity={eff_opacity:.4} outside 0.80..=0.95",
+                theme.code()
+            );
         }
     }
 }

@@ -1,7 +1,7 @@
 use craft_session::{
     COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT, COSMIC_MISSION_BOARD_ARM_TTL_MS,
     CosmicCraftOutcome, CosmicFallbackReason, CosmicMissionArchetype, CosmicMissionInput,
-    CosmicMissionMachine, CosmicMissionRecord, CosmicMissionRecipeEntry, CosmicMissionState,
+    CosmicMissionMachine, CosmicMissionRecipeEntry, CosmicMissionRecord, CosmicMissionState,
     CosmicNotebookObservation, CosmicRecipeRole, CosmicStarTier, RecipeDatabase,
     classify_mission_archetype, min_quality_for_target_score,
 };
@@ -77,7 +77,10 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
 
     // Branch A: Armed from WKSMission -> Craft #1 100% -> 1000 pts -> immediate Completed (Gold)
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
     assert!(matches!(
         sm.state(),
         CosmicMissionState::ArmedFromMissionBoard { .. }
@@ -96,7 +99,10 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
     let d1 = sm.craft_directive(rid, max_q, 5_100);
     assert!(d1.active);
     assert!(d1.allow_duty_action);
-    assert_eq!(d1.duty_reserve_penalty, 0.0, "U1060 Craft #1 goes for 1-craft Gold");
+    assert_eq!(
+        d1.duty_reserve_penalty, 0.0,
+        "U1060 Craft #1 goes for 1-craft Gold"
+    );
     assert_eq!(d1.target_quality_override, None);
 
     sm.handle_input(
@@ -192,9 +198,9 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
     assert!(d2.active);
     assert!(!d2.allow_duty_action);
     let raw_min_q = min_quality_for_target_score(max_q, &r_entry, 100, 240).expect("min q");
-    let expected_margin =
-        (u64::from(max_q) * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT)).div_ceil(100)
-            as u32;
+    let expected_margin = (u64::from(max_q)
+        * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT))
+    .div_ceil(100) as u32;
     let expected_tq = (raw_min_q + expected_margin).min(max_q);
     assert_eq!(d2.target_quality_override, Some(expected_tq));
     assert!(expected_tq < max_q);
@@ -244,7 +250,10 @@ fn u1067_zero_retry_chain_conserves_on_intermediate_and_releases_on_final() {
     let fin_q = find_mission_recipe_max_q(&db, fin.recipe_id);
 
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: inter.recipe_id,
@@ -338,7 +347,10 @@ fn u1396_mastery_3stage_recovery_refill_and_stage3_timer_policy() {
     let max_q = find_mission_recipe_max_q(&db, rid);
 
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -477,7 +489,10 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
     assert_eq!(d_fb.target_quality_override, None);
 
     // 2. Armed window expires after 18s -> opening craft without notebook falls back cleanly
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 20_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 20_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -491,7 +506,10 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
     assert!(sm.state().is_fallback());
 
     // 3. Auto-recovers cleanly to Active when the next mission begins cleanly via MissionBoardClosed!
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 60_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 60_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -549,7 +567,10 @@ fn abandon_and_reaccept_zero_duty_mission_splits_cleanly() {
     let max_q = find_mission_recipe_max_q(&db, rid);
 
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -597,11 +618,18 @@ fn abandon_and_reaccept_zero_duty_mission_splits_cleanly() {
         },
         &db,
     );
-    let second = sm.state().active().expect("restarted cleanly as new Active");
+    let second = sm
+        .state()
+        .active()
+        .expect("restarted cleanly as new Active");
     assert_ne!(second.instance_id, first_instance);
     assert_eq!(second.estimated_score, 0);
     assert_eq!(second.crates_left, 2);
-    assert_eq!(sm.history().len(), 1, "previous aborted mission archived in history");
+    assert_eq!(
+        sm.history().len(),
+        1,
+        "previous aborted mission archived in history"
+    );
 }
 
 #[test]
@@ -625,7 +653,10 @@ fn normal_hq_partial_quality_reconciles_via_notebook_n36_held_hq() {
     let fin_q = find_mission_recipe_max_q(&db, fin.recipe_id);
 
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: inter.recipe_id,
@@ -718,7 +749,10 @@ fn three_recipe_parallel_mission_tracks_all_three_recipes() {
     assert_eq!(m30.archetype(), CosmicMissionArchetype::FixedZeroSpareMulti);
 
     let mut sm = CosmicMissionMachine::new();
-    sm.handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 }, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
 
     for (idx, r) in m30.recipes.iter().enumerate() {
         let max_q = find_mission_recipe_max_q(&db, r.recipe_id);

@@ -1177,7 +1177,7 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                     .cosmic_mission
                     .directive
                     .as_ref()
-                    .map_or(true, |d| d.allow_duty_action);
+                    .is_none_or(|d| d.allow_duty_action);
                 let mode_desc = if allow_now {
                     "任务模式自动调度"
                 } else {
@@ -2777,15 +2777,13 @@ fn render_sim_sandbox_bar(
         };
         egui::ComboBox::from_id_salt("sim_cosmic_mission_preset_combo")
             .width(104.0)
-            .selected_text(
-                egui::RichText::new(cosmic_selected_lbl)
-                    .size(11.0)
-                    .color(if active_scene.is_cosmic_mission_preset() {
-                        p.accent_text
-                    } else {
-                        p.text_secondary
-                    }),
-            )
+            .selected_text(egui::RichText::new(cosmic_selected_lbl).size(11.0).color(
+                if active_scene.is_cosmic_mission_preset() {
+                    p.accent_text
+                } else {
+                    p.text_secondary
+                },
+            ))
             .show_ui(ui, |ui| {
                 for preset in SimScene::COSMIC_MISSION_PRESETS {
                     if ui
@@ -3022,14 +3020,14 @@ fn render_sidebar_cosmic_parent_row(
         let badge_w = (badge_galley.size().x + 10.0).ceil();
         let badge_h = 15.0_f32;
         let badge_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.max.x - pad_x - badge_w, (line1_cy - badge_h * 0.5).round()),
+            egui::pos2(
+                rect.max.x - pad_x - badge_w,
+                (line1_cy - badge_h * 0.5).round(),
+            ),
             egui::vec2(badge_w, badge_h),
         );
-        ui.painter().rect_filled(
-            badge_rect,
-            egui::CornerRadius::same(4),
-            badge_bg,
-        );
+        ui.painter()
+            .rect_filled(badge_rect, egui::CornerRadius::same(4), badge_bg);
         ui.painter().galley(
             egui::pos2(
                 badge_rect.center().x - badge_galley.size().x * 0.5,
@@ -3055,8 +3053,11 @@ fn render_sidebar_cosmic_parent_row(
                 egui::pos2(chev_cx - 1.6, line1_cy + 3.2),
             ]
         };
-        ui.painter()
-            .add(egui::Shape::convex_polygon(chev_pts, p.text_muted, egui::Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(
+            chev_pts,
+            p.text_muted,
+            egui::Stroke::NONE,
+        ));
         cursor_x += 11.0;
 
         if is_live {
@@ -3241,7 +3242,11 @@ fn render_sidebar_cosmic_child_row(
         );
 
         let idx_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(idx_txt.to_string(), egui::FontId::monospace(9.8), p.text_muted)
+            f.layout_no_wrap(
+                idx_txt.to_string(),
+                egui::FontId::monospace(9.8),
+                p.text_muted,
+            )
         });
         let idx_x = rect.min.x + 5.0;
         let name_x = idx_x + idx_galley.size().x + 4.0;
@@ -3256,13 +3261,21 @@ fn render_sidebar_cosmic_child_row(
             ui,
             name,
             egui::FontId::proportional(10.8),
-            if highlighted { p.text } else { p.text_secondary },
+            if highlighted {
+                p.text
+            } else {
+                p.text_secondary
+            },
             name_max_w,
         );
         ui.painter().galley(
             egui::pos2(name_x, (cy - name_galley.size().y * 0.5).round()),
             name_galley,
-            if highlighted { p.text } else { p.text_secondary },
+            if highlighted {
+                p.text
+            } else {
+                p.text_secondary
+            },
         );
     }
     resp.on_hover_text(tooltip);

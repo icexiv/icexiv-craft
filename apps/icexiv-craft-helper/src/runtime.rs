@@ -21,11 +21,10 @@ use craft_session::{
     CosmicDutyCraftState, CosmicMissionInput, CosmicMissionMachine, CosmicMissionUiSnapshot,
     CosmicNotebookObservation, CraftSessionMachine, DutyActionDisambiguationHint,
     EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision, RecipeCollisionInfo,
-    RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer,
-    SESSION_CLOSED_CLEAR_STREAK, SESSION_REOPEN_CHANGE_CONFIRM_STREAK,
-    SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput, SessionPersistOp, SessionPhase,
-    SessionSnapshot, SessionTerminalKind, SessionTopAction, SessionTransition,
-    identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
+    RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
+    SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
+    SessionPersistOp, SessionPhase, SessionSnapshot, SessionTerminalKind, SessionTopAction,
+    SessionTransition, identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
     identify_recipe_from_pq_detailed, is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
@@ -681,7 +680,10 @@ impl LiveCopilotPipeline {
         now_ms: u64,
     ) {
         let db = RecipeDatabase::global();
-        if self.cosmic_mission_board_debouncer.observe(mission_board_open) {
+        if self
+            .cosmic_mission_board_debouncer
+            .observe(mission_board_open)
+        {
             self.cosmic_mission
                 .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
         }
@@ -706,9 +708,9 @@ impl LiveCopilotPipeline {
         let directive = if self.recipe_initialized
             && let Some(rid) = self.tracker.spec().recipe_id
         {
-            let d = self
-                .cosmic_mission
-                .craft_directive(rid, self.tracker.spec().max_quality, now_ms);
+            let d =
+                self.cosmic_mission
+                    .craft_directive(rid, self.tracker.spec().max_quality, now_ms);
             d.active.then_some(d)
         } else {
             None
@@ -747,9 +749,7 @@ impl LiveCopilotPipeline {
                             duty_uses,
                             steps: *total_steps,
                             duration_ms,
-                            observed_pool_remaining: self
-                                .cosmic_duty_state
-                                .observed_pool_remaining,
+                            observed_pool_remaining: self.cosmic_duty_state.observed_pool_remaining,
                             session_id: Some(session_id.clone()),
                             now_ms,
                         },
@@ -1545,10 +1545,8 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
                 cosmic_duty_state: self.cosmic_duty_state,
-                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
-                    cfg.experimental_cosmic_mission_mode,
-                    ts_ms,
-                ),
+                cosmic_mission_snapshot: self
+                    .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1687,10 +1685,8 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
                 cosmic_duty_state: self.cosmic_duty_state,
-                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
-                    cfg.experimental_cosmic_mission_mode,
-                    ts_ms,
-                ),
+                cosmic_mission_snapshot: self
+                    .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -1970,10 +1966,8 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 cosmic_duty_state: self.cosmic_duty_state,
-                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
-                    cfg.experimental_cosmic_mission_mode,
-                    ts_ms,
-                ),
+                cosmic_mission_snapshot: self
+                    .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2295,10 +2289,8 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 cosmic_duty_state: CosmicDutyCraftState::default(),
-                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
-                    cfg.experimental_cosmic_mission_mode,
-                    ts_ms,
-                ),
+                cosmic_mission_snapshot: self
+                    .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
                 recipe_identified: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2943,9 +2935,7 @@ impl LiveCopilotPipeline {
                         CosmicMissionInput::CraftDutyUsed {
                             kind,
                             uses_this_craft: self.cosmic_duty_state.used_this_craft,
-                            observed_pool_remaining: self
-                                .cosmic_duty_state
-                                .observed_pool_remaining,
+                            observed_pool_remaining: self.cosmic_duty_state.observed_pool_remaining,
                             now_ms: ts_ms,
                         },
                         &db,
@@ -3254,10 +3244,8 @@ impl LiveCopilotPipeline {
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
             cosmic_duty_state: self.cosmic_duty_state,
-            cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
-                cfg.experimental_cosmic_mission_mode,
-                ts_ms,
-            ),
+            cosmic_mission_snapshot: self
+                .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
             recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
@@ -5085,7 +5073,9 @@ fn run_worker_loop(
             wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
             craft_log_reader.set_calibration(cfg.calibration);
             craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-            let board_open = wks_mission_board_reader.detect_open(&captured.image).is_some();
+            let board_open = wks_mission_board_reader
+                .detect_open(&captured.image)
+                .is_some();
             let nb_reading =
                 WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
             wks_notebook_detected_open = nb_reading.is_some();
@@ -5242,7 +5232,10 @@ pub(crate) fn resolve_cosmic_notebook_observation(
         let max_p = (rl.max_progress * u32::from(r.progress_factor)) / 100;
         let max_d = ((u32::from(rl.max_durability) * u32::from(r.durability_factor)) / 100) as u16;
         let max_q = (rl.max_quality * u32::from(r.quality_factor)) / 100;
-        if max_p == nb.difficulty && max_d == nb.durability && (nb.max_quality == 0 || max_q == nb.max_quality) {
+        if max_p == nb.difficulty
+            && max_d == nb.durability
+            && (nb.max_quality == 0 || max_q == nb.max_quality)
+        {
             if r.job_id == job_idx {
                 job_matches.push((mission_id, r.id));
             }

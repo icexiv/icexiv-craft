@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cosmic::{
-    CosmicDutyActionKind, CosmicMissionArchetype, CosmicMissionRecord, CosmicMissionRecipeEntry,
+    CosmicDutyActionKind, CosmicMissionArchetype, CosmicMissionRecipeEntry, CosmicMissionRecord,
     CosmicMissionStage, CosmicRecipeRole, apply_stage_multiplier, max_single_craft_score,
     min_quality_for_target_score, score_normal_hq, score_single_craft_with_multiplier,
 };
@@ -153,7 +153,11 @@ pub struct CosmicRecipeProgress {
 }
 
 impl CosmicRecipeProgress {
-    fn from_entry(mission: &CosmicMissionRecord, entry: &CosmicMissionRecipeEntry, db: &RecipeDatabase) -> Self {
+    fn from_entry(
+        mission: &CosmicMissionRecord,
+        entry: &CosmicMissionRecipeEntry,
+        db: &RecipeDatabase,
+    ) -> Self {
         let recipe_name = db
             .item_name(entry.item_id)
             .unwrap_or("宇宙配方")
@@ -756,7 +760,10 @@ impl CosmicMissionMachine {
         &self.history
     }
 
-    pub fn ui_snapshot(&self, active_directive: Option<CosmicCraftDirective>) -> CosmicMissionUiSnapshot {
+    pub fn ui_snapshot(
+        &self,
+        active_directive: Option<CosmicCraftDirective>,
+    ) -> CosmicMissionUiSnapshot {
         CosmicMissionUiSnapshot {
             state: self.state.clone(),
             directive: active_directive,
@@ -773,11 +780,10 @@ impl CosmicMissionMachine {
     fn archive_active(&mut self, now_ms: u64, manually_ended: bool) {
         if let CosmicMissionState::Active(active) =
             std::mem::replace(&mut self.state, CosmicMissionState::Idle)
+            && !active.crafts.is_empty()
         {
-            if !active.crafts.is_empty() {
-                let completed = active.into_completed(now_ms, manually_ended);
-                self.push_history(completed);
-            }
+            let completed = active.into_completed(now_ms, manually_ended);
+            self.push_history(completed);
         }
     }
 
@@ -852,7 +858,9 @@ impl CosmicMissionMachine {
             }
             CosmicMissionInput::MissionBoardClosed { now_ms } => {
                 self.archive_active(now_ms, false);
-                self.state = CosmicMissionState::ArmedFromMissionBoard { armed_at_ms: now_ms };
+                self.state = CosmicMissionState::ArmedFromMissionBoard {
+                    armed_at_ms: now_ms,
+                };
             }
             CosmicMissionInput::NotebookObserved { obs, now_ms } => {
                 self.expire_stale_state(now_ms);
@@ -1149,14 +1157,13 @@ impl CosmicMissionMachine {
 
         if let Some((mid, mname, reason)) = ledger_contradiction {
             self.enter_fallback(Some(mid), mname, reason, now_ms);
-        } else if should_finish {
-            if let CosmicMissionState::Active(m) =
+        } else if should_finish
+            && let CosmicMissionState::Active(m) =
                 std::mem::replace(&mut self.state, CosmicMissionState::Idle)
-            {
-                let done = m.into_completed(now_ms, false);
-                self.push_history(done.clone());
-                self.state = CosmicMissionState::Completed(done);
-            }
+        {
+            let done = m.into_completed(now_ms, false);
+            self.push_history(done.clone());
+            self.state = CosmicMissionState::Completed(done);
         }
     }
 
@@ -1395,38 +1402,29 @@ impl CosmicMissionMachine {
             let mut provisional_hq_uncertain = false;
             let mut score_delta = 0u32;
 
-            if let Some(ref entry) = entry_opt {
-                if outcome == CosmicCraftOutcome::Completed {
-                    if entry.can_be_hq && !entry.is_collectable && entry.required_quality == 0 {
-                        // Normal HQ recipe:
-                        // - 100% quality -> guaranteed HQ (`Some(true)`).
-                        // - 0% quality -> practically NQ (`Some(false)`).
-                        // - Partial quality (0 < q < max) -> conservatively count NQ provisionally
-                        //   and mark `provisional_hq_uncertain = true` so the next `WKSRecipeNotebook`
-                        //   `N36` reading upgrades it to HQ (+600 / +170) if HQ actually rolled!
-                        if max_quality > 0 && final_quality >= max_quality {
-                            is_hq_opt = Some(true);
-                            score_delta = score_single_craft_with_multiplier(
-                                entry,
-                                max_quality,
-                                final_quality,
-                                true,
-                                true,
-                                multiplier_pct,
-                            );
-                        } else {
-                            is_hq_opt = Some(false);
-                            provisional_hq_uncertain = final_quality > 0;
-                            score_delta = score_single_craft_with_multiplier(
-                                entry,
-                                max_quality,
-                                final_quality,
-                                true,
-                                false,
-                                multiplier_pct,
-                            );
-                        }
+            if let Some(ref entry) = entry_opt
+                && outcome == CosmicCraftOutcome::Completed
+            {
+                if entry.can_be_hq && !entry.is_collectable && entry.required_quality == 0 {
+                    // Normal HQ recipe:
+                    // - 100% quality -> guaranteed HQ (`Some(true)`).
+                    // - 0% quality -> practically NQ (`Some(false)`).
+                    // - Partial quality (0 < q < max) -> conservatively count NQ provisionally
+                    //   and mark `provisional_hq_uncertain = true` so the next `WKSRecipeNotebook`
+                    //   `N36` reading upgrades it to HQ (+600 / +170) if HQ actually rolled!
+                    if max_quality > 0 && final_quality >= max_quality {
+                        is_hq_opt = Some(true);
+                        score_delta = score_single_craft_with_multiplier(
+                            entry,
+                            max_quality,
+                            final_quality,
+                            true,
+                            true,
+                            multiplier_pct,
+                        );
                     } else {
+                        is_hq_opt = Some(false);
+                        provisional_hq_uncertain = final_quality > 0;
                         score_delta = score_single_craft_with_multiplier(
                             entry,
                             max_quality,
@@ -1436,6 +1434,15 @@ impl CosmicMissionMachine {
                             multiplier_pct,
                         );
                     }
+                } else {
+                    score_delta = score_single_craft_with_multiplier(
+                        entry,
+                        max_quality,
+                        final_quality,
+                        true,
+                        false,
+                        multiplier_pct,
+                    );
                 }
             }
 
@@ -1448,10 +1455,7 @@ impl CosmicMissionMachine {
                             rp.failed_count = rp.failed_count.saturating_add(1);
                         } else {
                             rp.completed_count = rp.completed_count.saturating_add(1);
-                            if rp.is_collectable {
-                                rp.held_hq_or_collectable =
-                                    rp.held_hq_or_collectable.saturating_add(1);
-                            } else if is_hq_opt == Some(true) {
+                            if rp.is_collectable || is_hq_opt == Some(true) {
                                 rp.held_hq_or_collectable =
                                     rp.held_hq_or_collectable.saturating_add(1);
                             } else {
@@ -1661,9 +1665,9 @@ impl CosmicMissionMachine {
                     let safe_q = if entry.is_collectable && raw_q > 0 {
                         // Add conservative +3% margin to guard against minor collectable segment
                         // curve uncertainty until all Tooltip breakpoints are sampled in-game.
-                        let margin =
-                            (u64::from(max_quality) * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT))
-                                .div_ceil(100) as u32;
+                        let margin = (u64::from(max_quality)
+                            * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT))
+                        .div_ceil(100) as u32;
                         raw_q.saturating_add(margin).min(max_quality)
                     } else {
                         raw_q.min(max_quality)
@@ -1699,9 +1703,8 @@ impl CosmicMissionMachine {
                     duty_reserve_penalty = 0.0;
                     speed_pref_override = Some(0.85);
                     decision_badge_cn = "尾炉提速 · 收尾".to_string();
-                    detail_cn = format!(
-                        "本地估算剩余约 {rem_secs}s，放开技能并切入提速收尾避免超时作废"
-                    );
+                    detail_cn =
+                        format!("本地估算剩余约 {rem_secs}s，放开技能并切入提速收尾避免超时作废");
                 } else if !allow_duty_action {
                     decision_badge_cn = "2.0× · 无余量".to_string();
                     detail_cn = "任务技能次数已用尽，按常规最优继续刷分".to_string();
@@ -1754,7 +1757,8 @@ impl CosmicMissionMachine {
             } else {
                 "首炉冲金".to_string()
             };
-            detail_cn = "双箱冲 1000 分任务：第 1 炉满品即可一发金星省掉第 2 炉，放开技能".to_string();
+            detail_cn =
+                "双箱冲 1000 分任务：第 1 炉满品即可一发金星省掉第 2 炉，放开技能".to_string();
         } else if !has_duty {
             decision_badge_cn = if future_needing == 0 {
                 "最后一炉".to_string()
@@ -1830,8 +1834,10 @@ fn reconcile_notebook_held_hq(m: &mut ActiveCosmicMission, obs: &CosmicNotebookO
 
     if pending > 0 && obs_hq > prev_hq {
         let mut newly_confirmed_hq = (obs_hq - prev_hq).min(u16::from(pending));
-        let nq_pts = apply_stage_multiplier(score_normal_hq(eval_cat, false), m.stage_multiplier_pct);
-        let hq_pts = apply_stage_multiplier(score_normal_hq(eval_cat, true), m.stage_multiplier_pct);
+        let nq_pts =
+            apply_stage_multiplier(score_normal_hq(eval_cat, false), m.stage_multiplier_pct);
+        let hq_pts =
+            apply_stage_multiplier(score_normal_hq(eval_cat, true), m.stage_multiplier_pct);
         let diff = hq_pts.saturating_sub(nq_pts);
 
         for rec in &mut m.crafts {

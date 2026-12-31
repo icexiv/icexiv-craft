@@ -2342,69 +2342,71 @@ impl ExpertOnlineSolver {
         let recs: Vec<ActionRecommendation> = ranked
             .into_iter()
             .take(self.config.top_k.max(1))
-            .map(|(oracle_unsafe, lethal, _dominated, _, _rank_score, prior, action)| {
-                let is_hazard = lethal
-                    || (oracle_safe
-                        .as_ref()
-                        .is_some_and(|os| os.has_guaranteed_safe)
-                        && oracle_unsafe);
-                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
-                let p_gain = ExpertSim::progress_gain(state, spec, action);
-                let q_gain = ExpertSim::quality_gain(state, spec, action);
-                let det_finish = state.buffs.final_appraisal == 0
-                    && ExpertSim::success_rate(state, action) >= 100
-                    && p_gain > 0
-                    && state.progress.saturating_add(p_gain) >= spec.max_progress;
-                let expected_quality = if is_hazard {
-                    0
-                } else if det_finish {
-                    state.quality.saturating_add(q_gain).min(spec.max_quality)
-                } else {
-                    expected_q_base
-                };
-                let completion_prob = if is_hazard {
-                    0.0
-                } else if det_finish {
-                    1.0
-                } else {
-                    eval.completion_prob
-                };
-                let max_quality_prob = if is_hazard {
-                    0.0
-                } else if det_finish {
-                    if expected_quality >= target_q {
+            .map(
+                |(oracle_unsafe, lethal, _dominated, _, _rank_score, prior, action)| {
+                    let is_hazard = lethal
+                        || (oracle_safe
+                            .as_ref()
+                            .is_some_and(|os| os.has_guaranteed_safe)
+                            && oracle_unsafe);
+                    let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
+                    let p_gain = ExpertSim::progress_gain(state, spec, action);
+                    let q_gain = ExpertSim::quality_gain(state, spec, action);
+                    let det_finish = state.buffs.final_appraisal == 0
+                        && ExpertSim::success_rate(state, action) >= 100
+                        && p_gain > 0
+                        && state.progress.saturating_add(p_gain) >= spec.max_progress;
+                    let expected_quality = if is_hazard {
+                        0
+                    } else if det_finish {
+                        state.quality.saturating_add(q_gain).min(spec.max_quality)
+                    } else {
+                        expected_q_base
+                    };
+                    let completion_prob = if is_hazard {
+                        0.0
+                    } else if det_finish {
                         1.0
                     } else {
+                        eval.completion_prob
+                    };
+                    let max_quality_prob = if is_hazard {
                         0.0
-                    }
-                } else {
-                    eval.max_quality_prob
-                };
-                let expected_remaining_steps = if det_finish {
-                    Some(1.0)
-                } else {
-                    eval.expected_steps
-                };
-                ActionRecommendation {
-                    action,
-                    name_cn: action.name_cn().to_string(),
-                    expected_quality,
-                    max_quality_prob,
-                    completion_prob,
-                    visits: 0,
-                    delta_cp,
-                    delta_durability: delta_dur,
-                    strategy_tag: classify_strategy_tag_with_ctx(
-                        state,
-                        spec,
+                    } else if det_finish {
+                        if expected_quality >= target_q {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        eval.max_quality_prob
+                    };
+                    let expected_remaining_steps = if det_finish {
+                        Some(1.0)
+                    } else {
+                        eval.expected_steps
+                    };
+                    ActionRecommendation {
                         action,
-                        safe_continuation,
-                    )
-                    .to_string(),
-                    policy_prior: Some(prior),
-                    expected_remaining_steps,
-                }
-            })
+                        name_cn: action.name_cn().to_string(),
+                        expected_quality,
+                        max_quality_prob,
+                        completion_prob,
+                        visits: 0,
+                        delta_cp,
+                        delta_durability: delta_dur,
+                        strategy_tag: classify_strategy_tag_with_ctx(
+                            state,
+                            spec,
+                            action,
+                            safe_continuation,
+                        )
+                        .to_string(),
+                        policy_prior: Some(prior),
+                        expected_remaining_steps,
+                    }
+                },
+            )
             .collect();
 
         let elapsed_us = start.elapsed().as_micros() as u64;
@@ -3840,7 +3842,11 @@ impl ExpertOnlineSolver {
                     || is_redundant_buff_refresh(state, action);
 
                 let expected_quality = if is_kill_act {
-                    state.quality.max(target_q).min(spec.max_quality)
+                    state
+                        .quality
+                        .saturating_add(q_gain)
+                        .max(target_q)
+                        .min(spec.max_quality)
                 } else {
                     (st.quality_sum / v)
                         .round()
@@ -14250,11 +14256,13 @@ mod tests {
     fn duty_action_reserve_penalty_zero_is_bit_exact_and_positive_penalizes_duty_edges() {
         use craft_sim::CrafterProfile;
 
-        let mut profile = CrafterProfile::default();
-        profile.level = 100;
-        profile.craftsmanship = 5600;
-        profile.control = 5600;
-        profile.cp = 760;
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5600,
+            control: 5600,
+            cp: 760,
+            ..CrafterProfile::default()
+        };
 
         let mut spec = craft_sim::damaged_waterway_component_preset(&profile);
         spec.stellar_steady_hand_charges = 1;
@@ -14390,11 +14398,13 @@ mod tests {
 
     #[test]
     fn heuristic_mcts_respects_reduced_target_quality_override() {
-        let mut profile = craft_sim::CrafterProfile::default();
-        profile.level = 100;
-        profile.craftsmanship = 5634;
-        profile.control = 5629;
-        profile.cp = 764;
+        let profile = craft_sim::CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            ..craft_sim::CrafterProfile::default()
+        };
         let mut full_spec = craft_sim::damaged_waterway_component_preset(&profile);
         full_spec.max_progress = 9700;
         full_spec.max_quality = 17300;

@@ -735,8 +735,18 @@ impl SimSandbox {
             .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
         self.rng_state = 0x7550_C053_0000_0042;
         self.rollout_to_midgame(spec, 6, rl_model, speed_pref);
-        if scene == SimScene::CosmicU1060 {
-            let _ = self.cosmic_duty_state.sync_observed_pool_charges(0);
+        if scene == SimScene::CosmicU1060
+            && let Some(ref sp) = self.spec
+        {
+            self.cosmic_duty_state = CosmicDutyCraftState::for_spec(
+                sp,
+                self.cosmic_duty_limit_enabled,
+                self.cosmic_duty_per_craft_limit,
+            );
+            let max_charges = self.cosmic_duty_state.recipe_max_charges;
+            let _ = self
+                .cosmic_duty_state
+                .sync_observed_pool_fraction(0, max_charges);
         }
         self.build_frame_output(&rollout_profile, false)
     }

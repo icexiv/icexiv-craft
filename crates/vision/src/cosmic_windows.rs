@@ -370,7 +370,13 @@ fn verify_wks_mission_board(
 ) -> Option<f32> {
     // 1. Wide opaque dark-panel uniformity check on both left & right top chrome strips
     //    (separates 990×642 WKSMission from narrower dialogs).
-    if !verify_dark_panel_roi(frame, origin_x, origin_y, eff_scale, (16.0, 12.0, 220.0, 34.0)) {
+    if !verify_dark_panel_roi(
+        frame,
+        origin_x,
+        origin_y,
+        eff_scale,
+        (16.0, 12.0, 220.0, 34.0),
+    ) {
         return None;
     }
     if !verify_dark_panel_roi(
@@ -384,7 +390,13 @@ fn verify_wks_mission_board(
     }
 
     // 2. Top-left title bar closed-set ZNCC (`探索任务` / `宇宙探索任务`) with negative rejection.
-    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, (16.0, 10.0, 200.0, 36.0))?;
+    let roi = crop_logical_rect(
+        frame,
+        origin_x,
+        origin_y,
+        eff_scale,
+        (16.0, 10.0, 200.0, 36.0),
+    )?;
     let crop = extract_dark_panel_text_crop(&roi)?;
     if crop.height < 6 {
         return None;
@@ -470,7 +482,9 @@ impl WksRecipeNotebookReader {
             return None;
         }
         let eff_scale = (det.rect.width / WKS_RECIPE_NOTEBOOK_BASE_WIDTH).max(0.1);
-        Self::read_at_origin(frame, det.rect, det.rect.x, det.rect.y, eff_scale, det.score)
+        Self::read_at_origin(
+            frame, det.rect, det.rect.x, det.rect.y, eff_scale, det.score,
+        )
     }
 
     /// Read `WKSRecipeNotebook` fields given an explicit window origin and effective UI scale.
@@ -714,12 +728,8 @@ fn verify_n53_vertical_divider(
     eff_scale: f32,
 ) -> bool {
     let (fw, fh) = frame.dimensions();
-    let y0 = (origin_y + 46.0 * eff_scale)
-        .round()
-        .clamp(0.0, fh as f32) as u32;
-    let y1 = (origin_y + 260.0 * eff_scale)
-        .round()
-        .clamp(0.0, fh as f32) as u32;
+    let y0 = (origin_y + 46.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
+    let y1 = (origin_y + 260.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
     let span = y1.saturating_sub(y0);
     if span < 32 || fw < 8 {
         return false;
@@ -810,7 +820,13 @@ fn crop_logical_rect(
 }
 
 fn score_crop_against_template(crop: &TextForegroundCrop, tmpl: &TextTemplate) -> f32 {
-    let resized = resample_bilinear(&crop.pixels, crop.width, crop.height, tmpl.width, tmpl.height);
+    let resized = resample_bilinear(
+        &crop.pixels,
+        crop.width,
+        crop.height,
+        tmpl.width,
+        tmpl.height,
+    );
     best_shift_zncc(&resized, &tmpl.norm_pixels, tmpl.width, tmpl.height)
 }
 
@@ -920,12 +936,17 @@ mod tests {
                     if v > 0.25 {
                         let px = cur_x + gx as i32;
                         let py = y_top + gy as i32;
-                        if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height() {
+                        if px >= 0
+                            && py >= 0
+                            && (px as u32) < img.width()
+                            && (py as u32) < img.height()
+                        {
                             let dst = img.get_pixel_mut(px as u32, py as u32);
                             for c in 0..3 {
                                 dst[c] = ((f32::from(dst[c]) * (1.0 - v)) + f32::from(color[c]) * v)
                                     .round()
-                                    .clamp(0.0, 255.0) as u8;
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                             }
                             dst[3] = 255;
                         }

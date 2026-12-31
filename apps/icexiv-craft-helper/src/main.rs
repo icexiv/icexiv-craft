@@ -17623,7 +17623,10 @@ mod tests {
                 None,
             )
             .expect("off frame");
-        assert_eq!(p_off.cosmic_mission_snapshot.state, CosmicMissionState::Idle);
+        assert_eq!(
+            p_off.cosmic_mission_snapshot.state,
+            CosmicMissionState::Idle
+        );
         assert!(p_off.cosmic_mission_snapshot.directive.is_none());
 
         // 2. Toggle ON without WKSMission armed -> clean mid-craft fallback (never guesses!)
@@ -17757,8 +17760,32 @@ mod tests {
                 "Active U1060 Craft #2 hero card must display explicit makeup quality target (63%) ({theme_slug})"
             );
             assert!(
-                texts_u1060.iter().any(|t| t.text.contains("任务模式自动调度")),
+                texts_u1060
+                    .iter()
+                    .any(|t| t.text.contains("任务模式自动调度")),
                 "Active Cosmic mission must show auto-managed duty row without conflicting controls ({theme_slug})"
+            );
+            assert!(
+                texts_u1060
+                    .iter()
+                    .any(|t| t.text == "已用 0" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+                "Active U1060 Craft #2 decision row must show unified 已用 0 ({theme_slug})"
+            );
+            assert!(
+                texts_u1060
+                    .iter()
+                    .any(|t| t.text == "宇宙稳手 0/1" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH)
+                    && texts_u1060
+                        .iter()
+                        .any(|t| t.text == "宇宙稳手 0/1"
+                            && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+                "Active U1060 Craft #2 must show unified [宇宙稳手 0/1] in both decision row and sidebar ({theme_slug})"
+            );
+            assert!(
+                texts_u1060
+                    .iter()
+                    .all(|t| t.text != "局内已耗尽" && !t.text.contains("可用")),
+                "Active U1060 Craft #2 must not render legacy 局内已耗尽 or 可用 M labels ({theme_slug})"
             );
             if let Some(ref d) = out_dir {
                 img_u1060
@@ -17781,12 +17808,26 @@ mod tests {
                 "U1396 Stage 2 must display 阶段2 multiplier in mission strip ({theme_slug})"
             );
             assert!(
-                texts_u1396.iter().any(|t| t.text == "宇宙稳手 池余 4/4"),
-                "U1396 Stage 2 sidebar card must show mission-pool 宇宙稳手 池余 4/4 ({theme_slug})"
+                texts_u1396
+                    .iter()
+                    .any(|t| t.text == "已用 0" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+                "U1396 Stage 2 decision row must show unified 已用 0 ({theme_slug})"
             );
             assert!(
-                !texts_u1396.iter().any(|t| t.text == "宇宙稳手 可用 1"),
-                "U1396 Stage 2 sidebar card must NOT show conflicting single-craft 可用 1 ({theme_slug})"
+                texts_u1396
+                    .iter()
+                    .any(|t| t.text == "宇宙稳手 4/4" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH)
+                    && texts_u1396
+                        .iter()
+                        .any(|t| t.text == "宇宙稳手 4/4"
+                            && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+                "U1396 Stage 2 must show unified [宇宙稳手 4/4] in both decision row and sidebar ({theme_slug})"
+            );
+            assert!(
+                texts_u1396
+                    .iter()
+                    .all(|t| !t.text.contains("可用") && !t.text.contains("池余")),
+                "U1396 Stage 2 must NOT show legacy 可用 M or 池余 labels ({theme_slug})"
             );
             if let Some(ref d) = out_dir {
                 img_u1396
@@ -17811,6 +17852,19 @@ mod tests {
                 texts_fb.iter().any(|t| t.text.contains("宇宙技能限制")),
                 "Fallback scene must restore standard single-craft 宇宙技能限制 controls ({theme_slug})"
             );
+            assert!(
+                texts_fb
+                    .iter()
+                    .any(|t| t.text == "已用 0" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH)
+                    && texts_fb.iter().any(
+                        |t| t.text == "宇宙稳手 1/1" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH
+                    )
+                    && texts_fb
+                        .iter()
+                        .any(|t| t.text == "宇宙稳手 1/1"
+                            && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+                "Fallback scene must display unified 已用 0 [宇宙稳手 1/1] ({theme_slug})"
+            );
             if let Some(ref d) = out_dir {
                 img_fb
                     .save(d.join(format!("cosmic-fallback-{theme_slug}.png")))
@@ -17822,7 +17876,9 @@ mod tests {
             let (_, out_off) = render_audit::render_state_to_image(&mut s_u1060, 1180, 820);
             let texts_off = render_audit::collect_text_shapes(&out_off);
             assert!(
-                !texts_off.iter().any(|t| t.text == "宇宙任务" || t.text == "单炉回退"),
+                !texts_off
+                    .iter()
+                    .any(|t| t.text == "宇宙任务" || t.text == "单炉回退"),
                 "When experimental toggle is OFF, cosmic mission strip must be completely hidden ({theme_slug})"
             );
         }

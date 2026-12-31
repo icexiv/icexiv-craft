@@ -196,7 +196,9 @@ fn cosmic_mission_strip_card(
 
                             if let Some(kind) = m.duty_action_kind {
                                 let short_kind = match kind {
-                                    craft_session::CosmicDutyActionKind::StellarSteadyHand => "稳手",
+                                    craft_session::CosmicDutyActionKind::StellarSteadyHand => {
+                                        "稳手"
+                                    }
                                     craft_session::CosmicDutyActionKind::MaterialMiracle => "奇迹",
                                 };
                                 let pool_txt = format!(
@@ -207,7 +209,7 @@ fn cosmic_mission_strip_card(
                                 let (fg, bg) = if m.duty_charges_left > 0 {
                                     (p.accent_text, p.accent_soft)
                                 } else {
-                                    (p.text_muted, p.surface_alt)
+                                    (p.winrate, p.winrate_soft)
                                 };
                                 pill_badge(ui, &pool_txt, fg, bg).on_hover_text(format!(
                                     "整场任务{}剩余池：{}/{}",
@@ -299,23 +301,22 @@ fn cosmic_mission_strip_card(
 
                                     pill_badge(ui, "宇宙任务", p.accent_text, p.accent_soft);
 
-                                    let meta_txt = if m.archetype
-                                        == CosmicMissionArchetype::Mastery3Stage
-                                    {
-                                        format!(
-                                            "阶段{} · {:.1}×",
-                                            m.stage_idx + 1,
-                                            f32::from(m.stage_multiplier_pct) / 100.0
-                                        )
-                                    } else if m.total_intermediates_held() > 0 {
-                                        format!(
-                                            "剩 {} 箱 · 持半成品 {}",
-                                            m.crates_left,
-                                            m.total_intermediates_held()
-                                        )
-                                    } else {
-                                        format!("剩 {} 箱", m.crates_left)
-                                    };
+                                    let meta_txt =
+                                        if m.archetype == CosmicMissionArchetype::Mastery3Stage {
+                                            format!(
+                                                "阶段{} · {:.1}×",
+                                                m.stage_idx + 1,
+                                                f32::from(m.stage_multiplier_pct) / 100.0
+                                            )
+                                        } else if m.total_intermediates_held() > 0 {
+                                            format!(
+                                                "剩 {} 箱 · 持半成品 {}",
+                                                m.crates_left,
+                                                m.total_intermediates_held()
+                                            )
+                                        } else {
+                                            format!("剩 {} 箱", m.crates_left)
+                                        };
                                     let meta_w = ui.fonts_mut(|f| {
                                         f.layout_no_wrap(
                                             meta_txt.clone(),
@@ -325,7 +326,8 @@ fn cosmic_mission_strip_card(
                                         .size()
                                         .x
                                     });
-                                    let title_max_w = (ui.available_width() - meta_w - 10.0).max(40.0);
+                                    let title_max_w =
+                                        (ui.available_width() - meta_w - 10.0).max(40.0);
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(title_max_w, STRIP_INNER_H),
                                         egui::Layout::left_to_right(egui::Align::Center),
@@ -1651,44 +1653,73 @@ fn render_cosmic_duty_limit_row(
             ui.spacing_mut().item_spacing.x = 8.0;
 
             if mission_auto_managed {
-                if let Some(duty_kind) = duty_st.action_kind {
-                    pill_badge(
-                        ui,
-                        &format!("{} · 任务模式自动调度", duty_kind.name_cn()),
-                        p.accent_text,
-                        p.accent_soft,
-                    )
-                    .on_hover_text(
-                        "当前处于宇宙探索任务级模式，已自动接管本炉技能保留代价与放行策略（回退单炉或关闭实验开关后恢复手动单炉限制）",
-                    );
-                }
-                let pool_rem = state
-                    .live
-                    .cosmic_mission
-                    .state
-                    .active()
-                    .map_or(duty_st.pool_remaining(), |m| m.duty_charges_left);
-                let pool_max = state
-                    .live
-                    .cosmic_mission
-                    .state
-                    .active()
-                    .map_or(duty_st.recipe_max_charges, |m| {
-                        m.duty_charges_max_known.max(m.duty_initial_charges)
-                    });
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "本炉已用 {} · 任务池余 {pool_rem}/{pool_max}",
-                            duty_st.used_this_craft
-                        ))
-                        .size(11.5)
-                        .color(p.text_secondary),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                let font_id = egui::FontId::proportional(11.5);
+                let mk_fmt = |color: egui::Color32| egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    line_height: Some(14.0),
+                    ..Default::default()
+                };
+                pill_badge(ui, "任务模式自动调度", p.text_secondary, p.surface_alt).on_hover_text(
+                    "当前处于宇宙探索任务级模式，已自动接管本炉技能保留代价与放行策略（回退单炉或关闭实验开关后恢复手动单炉限制）",
                 );
-                if duty_st.action_contents_exhausted || pool_rem == 0 {
-                    pill_badge(ui, "局内已耗尽", p.winrate, p.winrate_soft);
+
+                let active_m = state.live.cosmic_mission.state.active();
+                let (obs_rem, obs_max) = duty_st.pool_display();
+                let pool_max = active_m.map_or(obs_max, |m| {
+                    m.duty_charges_max_known
+                        .max(m.duty_initial_charges)
+                        .max(obs_max)
+                });
+                let pool_obs = match obs_rem {
+                    Some(rem) => Some(rem.min(pool_max)),
+                    None => active_m.map(|m| m.duty_charges_left.min(pool_max)),
+                };
+                let allow_now = state
+                    .live
+                    .cosmic_mission
+                    .directive
+                    .as_ref()
+                    .is_none_or(|d| d.allow_duty_action);
+                let pool_desc = match pool_obs {
+                    Some(0) => format!("游戏内实际充能 0/{pool_max}（已耗尽）"),
+                    Some(rem) => format!("游戏内实际充能 {rem}/{pool_max}"),
+                    None => format!("游戏内实际充能 —/{pool_max}（未读到任务指令栏）"),
+                };
+                let mode_desc = if allow_now {
+                    "任务模式自动调度（允许本炉使用）"
+                } else {
+                    "任务模式自动调度（本炉暂留备用）"
+                };
+
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &format!("已用 {}", duty_st.used_this_craft),
+                    0.0,
+                    mk_fmt(p.text_secondary),
+                );
+                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
+                    .on_hover_text(format!(
+                        "本炉已用 {} 次 · {mode_desc} · {pool_desc}",
+                        duty_st.used_this_craft,
+                    ));
+
+                if let Some(duty_kind) = duty_st.action_kind {
+                    let skill_text = match pool_obs {
+                        Some(rem) => format!("{} {rem}/{pool_max}", duty_kind.name_cn()),
+                        None => format!("{} —/{pool_max}", duty_kind.name_cn()),
+                    };
+                    let (skill_fg, skill_bg) = match pool_obs {
+                        Some(0) => (p.winrate, p.winrate_soft),
+                        Some(_) if allow_now => (p.accent_text, p.accent_soft),
+                        _ => (p.text_muted, p.surface_alt),
+                    };
+                    let skill_tip = format!(
+                        "{}：{pool_desc} · 本炉已用 {} 次 · {mode_desc}",
+                        duty_kind.name_cn(),
+                        duty_st.used_this_craft,
+                    );
+                    pill_badge(ui, &skill_text, skill_fg, skill_bg).on_hover_text(skill_tip);
                 }
                 return;
             }
@@ -2021,6 +2052,7 @@ pub(crate) fn render_strategy_bar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_alt_row(
     ui: &mut egui::Ui,
     row_w: f32,
@@ -2054,7 +2086,11 @@ fn draw_alt_row(
         } else {
             String::new()
         };
-        let win_prefix = if has_makeup_target { "达标" } else { "满品" };
+        let win_prefix = if has_makeup_target {
+            "达标"
+        } else {
+            "满品"
+        };
         format!(
             "{win_prefix} {:.0}% · 均品 {} · CP {:+} 耐 {:+}{steps_part}",
             alt.win_prob * 100.0,

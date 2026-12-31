@@ -4832,16 +4832,15 @@ impl AppState {
                 self.cosmic_mission_finish_seq = self.cosmic_mission_finish_seq.wrapping_add(1);
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                if self.sim_mode {
-                    if let Some(mut sandbox) = self.sim_sandbox.take() {
-                        let profile = self.effective_profile();
-                        let rl_model =
-                            self.model_store.current().map(|m| Arc::clone(&m.evaluator));
-                        let speed_pref = self.config.speed_mode();
-                        let out = sandbox.finish_cosmic_mission(&profile, rl_model, speed_pref);
-                        self.sim_sandbox = Some(sandbox);
-                        self.apply_sim_frame_output(out);
-                    }
+                if self.sim_mode
+                    && let Some(mut sandbox) = self.sim_sandbox.take()
+                {
+                    let profile = self.effective_profile();
+                    let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+                    let speed_pref = self.config.speed_mode();
+                    let out = sandbox.finish_cosmic_mission(&profile, rl_model, speed_pref);
+                    self.sim_sandbox = Some(sandbox);
+                    self.apply_sim_frame_output(out);
                 }
             }
             Message::ToggleCosmicMissionExpand(instance_id) => {

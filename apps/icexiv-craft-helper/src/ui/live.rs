@@ -109,9 +109,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
-    // 2e. Explicit warning banner when no usable CJK font was found (e.g. macOS without PingFang/SC),
-    //     preventing silent degradation of buff-name / condition-text / recipe-title recognition.
-    if !state.sim_mode
+    // 2e. Explicit warning banner on idle home when no usable CJK font was found
+    //     (e.g. macOS without PingFang/SC), preventing silent degradation while keeping
+    //     the active crafting layout clean (also surfaced in Settings & status bar tooltip).
+    if !state.live.is_crafting
+        && !state.sim_mode
         && let Some(warn) = vision::cjk_font_status().warning.as_deref()
     {
         missing_cjk_font_guidance_banner(ui, warn, p);

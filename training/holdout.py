@@ -1,6 +1,6 @@
 """0-leakage benchmark holdout blacklist and `val_ood_v1` validation spec generator/checker.
 
-Strictly reads `/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/`
+Strictly reads `../craft-solver-bench/dataset/` (or `$CRAFT_SOLVER_BENCH_DIR/dataset/`)
 (`recipes_2x_to_7x.json` and `cosmic_missions_7x.json`) in read-only mode to produce
 `training/bench56_holdout.json`, including:
   - All legacy 56 benchmark `recipe_id`s + 57th recipe (`37986`, `flag=1491`)
@@ -18,17 +18,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-DEFAULT_BENCH_DATASET = Path(
-    "/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/recipes_2x_to_7x.json"
-)
-DEFAULT_COSMIC_DATASET = Path(
-    "/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/cosmic_missions_7x.json"
-)
 TRAINING_DIR = Path(__file__).resolve().parent
+DEFAULT_BENCH_DIR = Path(
+    os.environ.get("CRAFT_SOLVER_BENCH_DIR", str(TRAINING_DIR.parent.parent / "craft-solver-bench"))
+)
+DEFAULT_BENCH_DATASET = DEFAULT_BENCH_DIR / "dataset" / "recipes_2x_to_7x.json"
+DEFAULT_COSMIC_DATASET = DEFAULT_BENCH_DIR / "dataset" / "cosmic_missions_7x.json"
 DEFAULT_HOLDOUT_PATH = TRAINING_DIR / "bench56_holdout.json"
 DEFAULT_VAL_OOD_PATH = TRAINING_DIR / "val_ood_v1_spec.json"
 

@@ -1,7 +1,6 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::Instant;
 
-use ab_glyph::FontArc;
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +8,7 @@ use crate::calibration::{NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, read_uint_italic_regular, read_uint_with_family,
 };
-use crate::text_match::{rasterize_text_template, resample_bilinear, shared_cjk_font};
+use crate::text_match::{BitmapTextFont, FontGenCache, rasterize_text_template, resample_bilinear};
 
 /// FF14 `Synthesis` 制作窗口 Buff 面板标准网格维度（3 列 × 4 行，共 12 槽）
 pub const BUFF_GRID_COLS: usize = 3;
@@ -280,6 +279,21 @@ pub struct ObservedBuffSlot {
     pub layout: BuffSlotLayout,
 }
 
+impl ObservedBuffSlot {
+    /// 单槽综合置信度（`name_score * 0.65 + value_confidence * 0.35`），不受面板上其他槽位影响。
+    pub fn slot_confidence(&self) -> f32 {
+        (self.name_score * 0.65 + self.value_confidence * 0.35).clamp(0.0, 1.0)
+    }
+
+    /// 该槽位是否达到可独立生效的高置信要求（逐槽容错，即使存在其他未识别槽位也允许单独生效）。
+    pub fn is_high_confidence(&self) -> bool {
+        let value_ready = self.kind.is_boolean_buff()
+            || self.value.is_some()
+            || (self.kind == CraftingBuffKind::MaterialMiracle && self.name_score >= 0.72);
+        value_ready && self.name_score >= 0.55 && self.slot_confidence() >= 0.58
+    }
+}
+
 /// 从 `Synthesis` 制作窗口 Buff 面板直接无状态读出的全部活跃制作 Buff 真值
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ObservedCraftingBuffs {
@@ -353,8 +367,36 @@ impl ObservedCraftingBuffs {
         self.slots
             .iter()
             .filter(|s| s.kind == kind)
-            .map(|s| (s.name_score * 0.65 + s.value_confidence * 0.35).clamp(0.0, 1.0))
+            .map(ObservedBuffSlot::slot_confidence)
             .max_by(f32::total_cmp)
+    }
+
+    /// 迭代所有达到高置信单槽门槛的已识别槽位（用于逐槽容错：即使存在未识别占位槽，
+    /// 已清晰识别的槽位依然可在状态打分与增量同步中独立生效）。
+    pub fn confident_slots(&self) -> impl Iterator<Item = &ObservedBuffSlot> {
+        self.slots.iter().filter(|s| s.is_high_confidence())
+    }
+
+    /// 是否至少存在一个高置信识别的槽位。
+    pub fn has_any_confident_slot(&self) -> bool {
+        self.confident_slots().next().is_some()
+    }
+
+    /// 返回指定 Buff 类型得分最高的高置信单槽（不受其他未识别槽位影响）。
+    pub fn confident_slot(&self, kind: CraftingBuffKind) -> Option<&ObservedBuffSlot> {
+        self.confident_slots()
+            .filter(|s| s.kind == kind)
+            .max_by(|a, b| a.slot_confidence().total_cmp(&b.slot_confidence()))
+    }
+
+    /// 是否存在指定 Buff 类型的高置信单槽读数。
+    pub fn has_confident_slot(&self, kind: CraftingBuffKind) -> bool {
+        self.confident_slot(kind).is_some()
+    }
+
+    /// 返回指定 Buff 类型的高置信单槽数值（层数或剩余回合数）。
+    pub fn confident_slot_value(&self, kind: CraftingBuffKind) -> Option<u8> {
+        self.confident_slot(kind).and_then(|s| s.value)
     }
 
     /// 返回「内静」单槽自愈置信度（仅当读出明确层数 `1..=10` 时返回 `Some`），
@@ -363,7 +405,7 @@ impl ObservedCraftingBuffs {
         self.slots
             .iter()
             .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
-            .map(|s| (s.name_score * 0.65 + s.value_confidence * 0.35).clamp(0.0, 1.0))
+            .map(ObservedBuffSlot::slot_confidence)
             .max_by(f32::total_cmp)
     }
 
@@ -544,15 +586,11 @@ impl SynthesisBuffReader {
 
         if slot_conf_cnt > 0.0 {
             let base_conf = slot_conf_sum / slot_conf_cnt;
-            // 当面板内已清晰识别出含数值的「内静」槽时，不因其他无关不确定槽位过度扣减综合自愈置信度
+            // 当面板内已清晰识别出任意高置信 Buff 槽时，不因其他无关未识别槽位过度扣减综合置信度，
+            // 让已高置信识别的槽位可稳定参与逐槽容错同步
             // （整面板覆写仍由 `is_high_confidence()` 严格要求 `unrecognized_slots == 0` 守门）。
-            let has_clean_iq = out.slots.iter().any(|s| {
-                s.kind == CraftingBuffKind::InnerQuiet
-                    && s.value.is_some()
-                    && s.name_score >= 0.55
-                    && s.value_confidence >= 0.60
-            });
-            let penalty = if has_clean_iq {
+            let has_clean_slot = out.slots.iter().any(ObservedBuffSlot::is_high_confidence);
+            let penalty = if has_clean_slot {
                 0.0
             } else {
                 f32::from(out.unrecognized_slots) * 0.25
@@ -1298,16 +1336,13 @@ struct BuffTemplateBank {
     templates: Vec<BuffNameTemplate>,
 }
 
-static BUFF_TEMPLATE_BANK: OnceLock<Option<BuffTemplateBank>> = OnceLock::new();
+static BUFF_TEMPLATE_BANK: FontGenCache<BuffTemplateBank> = FontGenCache::new();
 
-fn get_buff_template_bank() -> Option<&'static BuffTemplateBank> {
-    BUFF_TEMPLATE_BANK
-        .get_or_init(build_buff_template_bank)
-        .as_ref()
+fn get_buff_template_bank() -> Option<Arc<BuffTemplateBank>> {
+    BUFF_TEMPLATE_BANK.get_or_build(build_buff_template_bank)
 }
 
-fn build_buff_template_bank() -> Option<BuffTemplateBank> {
-    let font = shared_cjk_font()?;
+fn build_buff_template_bank(font: &dyn BitmapTextFont) -> Option<BuffTemplateBank> {
     let mut templates = Vec::with_capacity(BUFF_VOCAB.len());
     for &entry in BUFF_VOCAB {
         if let Some(t) = rasterize_buff_template(font, entry) {
@@ -1321,7 +1356,10 @@ fn build_buff_template_bank() -> Option<BuffTemplateBank> {
     }
 }
 
-fn rasterize_buff_template(font: &FontArc, entry: BuffVocabEntry) -> Option<BuffNameTemplate> {
+fn rasterize_buff_template(
+    font: &dyn BitmapTextFont,
+    entry: BuffVocabEntry,
+) -> Option<BuffNameTemplate> {
     let target_h = 16usize;
     let target_w = usize::from(entry.char_count) * 16;
     let norm_pixels = rasterize_text_template(font, entry.label, target_w, target_h)?;
@@ -1624,4 +1662,56 @@ fn crop_rect(frame: &RgbaImage, rect: ffprofile::PixelRect) -> Option<RgbaImage>
         return None;
     }
     Some(imageops::crop_imm(frame, x, y, cw, ch).to_image())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_buff_slot_per_slot_fault_tolerance_works_despite_unrecognized_slots() {
+        let mut buffs = ObservedCraftingBuffs {
+            unrecognized_slots: 1,
+            confidence: 0.72,
+            ..Default::default()
+        };
+        // High-confidence Innovation slot
+        buffs.apply_slot(ObservedBuffSlot {
+            row: 0,
+            col: 0,
+            kind: CraftingBuffKind::Innovation,
+            label_cn: "改革".to_string(),
+            value: Some(4),
+            name_score: 0.84,
+            value_confidence: 0.92,
+            layout: BuffSlotLayout::default_at(0, 0),
+        });
+        // Low-confidence noisy Veneration slot (must NOT pass per-slot confidence gate)
+        buffs.apply_slot(ObservedBuffSlot {
+            row: 0,
+            col: 1,
+            kind: CraftingBuffKind::Veneration,
+            label_cn: "崇敬".to_string(),
+            value: Some(4),
+            name_score: 0.49,
+            value_confidence: 0.50,
+            layout: BuffSlotLayout::default_at(0, 1),
+        });
+
+        // Whole-panel overwrite stays conservative while unrecognized_slots > 0
+        assert!(!buffs.is_high_confidence());
+        // Per-slot API isolates high-confidence Innovation without losing it to the unrecognized slot
+        assert!(buffs.has_any_confident_slot());
+        assert!(buffs.has_confident_slot(CraftingBuffKind::Innovation));
+        assert_eq!(
+            buffs.confident_slot_value(CraftingBuffKind::Innovation),
+            Some(4)
+        );
+        assert!(!buffs.has_confident_slot(CraftingBuffKind::Veneration));
+        assert_eq!(
+            buffs.confident_slot_value(CraftingBuffKind::Veneration),
+            None
+        );
+        assert_eq!(buffs.confident_slots().count(), 1);
+    }
 }

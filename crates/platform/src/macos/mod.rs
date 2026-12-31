@@ -22,10 +22,10 @@ use core_graphics::display::{
 use core_graphics::window::{CGWindowID, copy_window_info, create_image};
 use overlay::{LayerMask, OverlayHostStatus, OverlayScene, RenderedFrame};
 
-use crate::pipeline::{CapturePipeline, OverlayCoordinator};
+use crate::pipeline::{CapturePipeline, OverlayCoordinator, resolve_macos_client_crop};
 use crate::primitives::{
-    FrameSource, OverlaySurface, OverlaySurfaceStatus, PixelFormat, RawFrame, WindowInspector,
-    WindowSnapshot,
+    ClientSizeHint, FrameSource, OverlaySurface, OverlaySurfaceStatus, PixelFormat, RawFrame,
+    WindowInspector, WindowSnapshot,
 };
 use crate::{
     CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
@@ -158,6 +158,7 @@ impl WindowInspector for MacosWindowInspector {
 pub struct CoreGraphicsFrameSource {
     config: PlatformHostConfig,
     bound_id: Option<CGWindowID>,
+    client_hint: Option<ClientSizeHint>,
 }
 
 impl CoreGraphicsFrameSource {
@@ -165,6 +166,7 @@ impl CoreGraphicsFrameSource {
         Self {
             config,
             bound_id: None,
+            client_hint: None,
         }
     }
 }
@@ -211,22 +213,13 @@ impl FrameSource for CoreGraphicsFrameSource {
         let data = cg_img.data();
         let bytes = data.bytes().to_vec();
 
-        // Derive backing-to-logical ratio (e.g. 2.0 on Retina displays) from CGWindow bounds.
-        let logical_w = enumerate_cg_windows()
+        // Derive backing-to-logical ratio (e.g. 2.0 on Retina displays) and windowed title-bar crop
+        // from CGWindow logical bounds + optional FFXIV.cfg client-area hint.
+        let logical_size = enumerate_cg_windows()
             .into_iter()
             .find(|(id, _, _)| *id == wid)
-            .map(|(_, _, geo)| geo.width)
-            .unwrap_or(0);
-        let buffer_to_game_scale = if logical_w > 0 && width > 0 {
-            let ratio = width as f32 / logical_w as f32;
-            if ratio.is_finite() && ratio > 0.25 {
-                ratio
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
+            .map(|(_, _, geo)| (geo.width, geo.height));
+        let resolved = resolve_macos_client_crop((width, height), logical_size, self.client_hint);
 
         Ok(RawFrame {
             width,
@@ -234,13 +227,17 @@ impl FrameSource for CoreGraphicsFrameSource {
             stride,
             format: PixelFormat::Bgra8,
             bytes,
-            client_crop: None,
-            buffer_to_game_scale,
+            client_crop: resolved.client_crop,
+            buffer_to_game_scale: resolved.buffer_to_game_scale,
         })
     }
 
     fn close(&mut self) {
         self.bound_id = None;
+    }
+
+    fn set_client_size_hint(&mut self, hint: Option<ClientSizeHint>) {
+        self.client_hint = hint;
     }
 }
 
@@ -316,6 +313,10 @@ impl WindowCapturer for MacosCapturer {
 
     fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
         self.pipeline.set_stop_flag(stop);
+    }
+
+    fn set_client_size_hint(&mut self, hint: Option<ClientSizeHint>) {
+        self.pipeline.set_client_size_hint(hint);
     }
 
     fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {

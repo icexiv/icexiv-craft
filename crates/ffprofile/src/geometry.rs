@@ -95,6 +95,7 @@ impl Default for GeometryCalibration {
 pub struct AddonGeometryProjector<'a> {
     addon: &'a AddonData,
     cfg: &'a FfxivCfg,
+    content_origin: (f32, f32),
     frame_w: u32,
     frame_h: u32,
     calibration: GeometryCalibration,
@@ -111,11 +112,34 @@ impl<'a> AddonGeometryProjector<'a> {
         Self {
             addon,
             cfg,
+            content_origin: (0.0, 0.0),
             frame_w: frame_size.0.max(1),
             frame_h: frame_size.1.max(1),
             calibration,
             buffer_to_game_scale: 1.0,
         }
+    }
+
+    /// 指定抓帧图像内部有效游戏客户区的起点与尺寸（例如含顶部标题栏的未裁切整窗截图），
+    /// 百分比锚点 `(x_pct, y_pct)` 将严格按客户区 `(width, height)` 投影并平移至 `(origin_x, origin_y)`。
+    pub fn with_client_rect(
+        mut self,
+        origin_x: f32,
+        origin_y: f32,
+        client_w: u32,
+        client_h: u32,
+    ) -> Self {
+        self.content_origin = (
+            if origin_x.is_finite() { origin_x } else { 0.0 },
+            if origin_y.is_finite() { origin_y } else { 0.0 },
+        );
+        self.frame_w = client_w.max(1);
+        self.frame_h = client_h.max(1);
+        self
+    }
+
+    pub fn content_origin(&self) -> (f32, f32) {
+        self.content_origin
     }
 
     fn sanitize_buffer_to_game_scale(scale: f32) -> f32 {
@@ -246,8 +270,10 @@ impl<'a> AddonGeometryProjector<'a> {
             .max(0.1);
         let width = base_width * scale;
         let height = base_height * scale;
-        let anchor_x = (x_pct / 100.0) * self.frame_w as f32 + self.calibration.dx;
-        let anchor_y = (y_pct / 100.0) * self.frame_h as f32 + self.calibration.dy;
+        let anchor_x =
+            self.content_origin.0 + (x_pct / 100.0) * self.frame_w as f32 + self.calibration.dx;
+        let anchor_y =
+            self.content_origin.1 + (y_pct / 100.0) * self.frame_h as f32 + self.calibration.dy;
         let (fx, fy) = anchor_factors;
 
         PixelRect {
@@ -809,5 +835,54 @@ mod tests {
                 eff_scale: 1.25,
             }
         );
+    }
+
+    #[test]
+    fn projector_with_client_rect_eliminates_macos_titlebar_vertical_drift() {
+        use icexiv_data::dat::{AddonAnchor, addon_name_crc};
+
+        // Issue #9 exact scenario: Synthesis anchored at y_pct = 12% on 1366x768 client area,
+        // captured with a 32px macOS title bar (1366x800).
+        let mut entry_bytes = [0u8; 32];
+        entry_bytes[0..4].copy_from_slice(&addon_name_crc("Synthesis").to_le_bytes());
+        entry_bytes[4..8].copy_from_slice(&50.0f32.to_le_bytes());
+        entry_bytes[8..12].copy_from_slice(&12.0f32.to_le_bytes());
+        entry_bytes[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        entry_bytes[16..20].copy_from_slice(&0u32.to_le_bytes());
+        entry_bytes[20..22].copy_from_slice(&476u16.to_le_bytes());
+        entry_bytes[22..24].copy_from_slice(&379u16.to_le_bytes());
+        entry_bytes[24] = AddonAnchor::TopLeft as u8;
+        entry_bytes[25] = 0;
+        entry_bytes[27] = 255;
+
+        let mut raw = vec![0u8; 0x70];
+        raw[16..20].copy_from_slice(b"ADDN");
+        raw[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&entry_bytes);
+        let addon = AddonData::parse(&raw).expect("parse synthetic addon");
+        let cfg = FfxivCfg::parse(
+            "UiBaseScale\t2\nUiHighScale\t0\nScreenWidth\t1366\nScreenHeight\t768\nScreenMode\t0\n",
+        )
+        .expect("cfg parse");
+
+        // Ground truth inside cropped 1366x768 client frame: y = 0.12 * 768 = 92.16
+        let cropped =
+            AddonGeometryProjector::new(&addon, &cfg, (1366, 768), GeometryCalibration::default());
+        let rect_cropped = cropped.project_addon("Synthesis").expect("cropped rect");
+        assert!((rect_cropped.y - 92.16).abs() < 1e-2);
+
+        // Uncropped 1366x800 frame WITH client_rect (0, 32, 1366, 768):
+        // must place window at 32.0 + 92.16 = 124.16 (0.0px drift vs naive 0.12 * 800 = 96.0 which drifted by 28.16px!)
+        let with_titlebar =
+            AddonGeometryProjector::new(&addon, &cfg, (1366, 800), GeometryCalibration::default())
+                .with_client_rect(0.0, 32.0, 1366, 768);
+        assert_eq!(with_titlebar.content_origin(), (0.0, 32.0));
+        let rect_in_full = with_titlebar
+            .project_addon("Synthesis")
+            .expect("full-frame rect with client_rect");
+        assert!((rect_in_full.y - (32.0 + rect_cropped.y)).abs() < 1e-2);
+        assert!((rect_in_full.x - rect_cropped.x).abs() < 1e-2);
+        assert!((rect_in_full.width - rect_cropped.width).abs() < 1e-2);
+        assert!((rect_in_full.height - rect_cropped.height).abs() < 1e-2);
     }
 }

@@ -41,7 +41,7 @@ eframe = "0.33"
 faer = { version = "0.24", default-features = false, features = ["std"] }
 flate2 = "1"
 fontdb = "0.23"
-icexiv-data = { git = "https://github.com/icexiv/icexiv-data", rev = "1ebc84acb165c46d74c51f02b84d8483d05f1128", default-features = false, features = ["serde"] }
+icexiv-data = { git = "https://github.com/icexiv/icexiv-data", rev = "da0ce31f4e75857870abfed2936a719f601a0551", default-features = false, features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 pulp = { version = "0.22", features = ["x86-v4"] }
@@ -57,7 +57,6 @@ tar = "0.4"
 tempfile = { version = "3", default-features = false }
 thiserror = "2"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
-tokio = { version = "1", default-features = false, features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

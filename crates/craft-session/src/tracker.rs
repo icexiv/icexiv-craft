@@ -215,6 +215,16 @@ pub struct InferredStep {
     pub confidence: ActionConfidence,
 }
 
+/// 数值完全等价候选（例如无 Buff 文本直读时的 `Veneration` vs `Innovation`）的待消歧平行分支
+#[derive(Debug, Clone)]
+struct PendingTieBranch {
+    tied_history_idx: usize,
+    alt_action: ExpertAction,
+    alt_state: ExpertState,
+}
+
+type SingleStepMatchResult = (InferredStep, ExpertState, Vec<(ExpertAction, ExpertState)>);
+
 /// 连续视觉观测的增量状态跟踪器
 ///
 /// 接收连续帧的 `SynthesisObservation`，自动完成：
@@ -261,6 +271,10 @@ pub struct ExpertStateTracker {
     pending_large_step_jump: Option<(u16, u32, u32, u16, u16)>,
     /// 待 2 帧确认的真新开局计数（仅在 `Active` 锁定态防止单帧回退切炉）
     pending_new_craft_streak: u8,
+    /// 可选上游求解器上一拍推荐的 Top-1 动作（仅在多候选数值残差完全平局时用于打破平局）
+    expected_action_hint: Option<ExpertAction>,
+    /// 数值完全等价动作（如 `Innovation` vs `Veneration`）的平行待消歧分支，供下一步数值自愈回溯
+    pending_tie_alternatives: Vec<PendingTieBranch>,
 }
 
 impl ExpertStateTracker {
@@ -288,7 +302,19 @@ impl ExpertStateTracker {
             session_active_locked: false,
             pending_large_step_jump: None,
             pending_new_craft_streak: 0,
+            expected_action_hint: None,
+            pending_tie_alternatives: Vec::new(),
         }
+    }
+
+    /// 设置当前拍可选的预期动作提示（例如求解器 Top-1 推荐动作），
+    /// 仅在 Buff 面板不可用且多候选数值残差完全平局（如 `Innovation` vs `Veneration`）时用于打破平局。
+    pub fn set_expected_action_hint(&mut self, action: Option<ExpertAction>) {
+        self.expected_action_hint = action;
+    }
+
+    pub fn expected_action_hint(&self) -> Option<ExpertAction> {
+        self.expected_action_hint
     }
 
     /// 同步单一真相源状态机的 `Active` 锁定标志（开搓后锁定配方上限与物理硬不变量）
@@ -575,6 +601,8 @@ impl ExpertStateTracker {
             || !state.active_buff_capsules().is_empty();
         self.efficiency_alert = efficiency_alert;
         self.speculative_zero_cp_prev = None;
+        self.expected_action_hint = None;
+        self.pending_tie_alternatives.clear();
         self.steady_hand_uses_this_craft = self
             .history
             .iter()
@@ -614,6 +642,8 @@ impl ExpertStateTracker {
         self.session_active_locked = false;
         self.pending_large_step_jump = None;
         self.pending_new_craft_streak = 0;
+        self.expected_action_hint = None;
+        self.pending_tie_alternatives.clear();
     }
 
     /// 判断一帧观测是否具备「真新开局」4 字段物理特征
@@ -888,6 +918,7 @@ impl ExpertStateTracker {
         b.final_appraisal = 0;
         self.state.material_miracle_left = 0;
         self.speculative_zero_cp_prev = None;
+        self.pending_tie_alternatives.clear();
     }
 
     /// 吸收一帧新的视觉观测，返回是否发生了有意义的制作状态变化（用于触发重求解）
@@ -1087,37 +1118,112 @@ impl ExpertStateTracker {
             self.speculative_zero_cp_prev = None;
             let step_diff = obs_step - self.state.step;
             if step_diff == 1 {
-                let normal_match = self.match_single_step(obs);
+                let normal_match = self.match_single_step_detailed(&self.state, obs);
                 // 若当前状态带有减耐/掌握/绝技 Buff，但单步匹配出现耐久误差（或直接失配），
                 // 优先对比「清空高危减耐 Buff 后」的匹配残差：若清掉后明显更吻合，立刻自愈纠正！
-                let dur_mismatched = normal_match.as_ref().is_some_and(|(_, ns)| {
+                let dur_mismatched = normal_match.as_ref().is_some_and(|(_, ns, _)| {
                     obs.durability
                         .is_some_and(|d| d.current as u16 != ns.durability)
                 });
                 let healed_match = if normal_match.is_none() || dur_mismatched {
                     self.try_match_without_durability_buffs(obs)
+                        .map(|(st, ns)| (st, ns, Vec::new()))
                 } else {
                     None
                 };
-                let chosen = match (normal_match, healed_match) {
-                    (Some((ns_step, _ns_state)), Some((h_step, h_state)))
+                let mut primary_chosen = match (normal_match, healed_match) {
+                    (Some((ns_step, _ns_state, _)), Some((h_step, h_state, h_alts)))
                         if h_step.residual < ns_step.residual =>
                     {
-                        Some((h_step, h_state))
+                        Some((h_step, h_state, h_alts))
                     }
                     (Some(m), _) => Some(m),
                     (None, Some(h)) => Some(h),
                     (None, None) => None,
                 };
 
-                if let Some((best_step, next_state)) = chosen {
+                // 若上一拍存在数值完全平局的平行候选分支（例如 `Veneration` vs `Innovation`），
+                // 利用本拍的真实数值变化（如加工步 1.5x 品质或作业步 1.5x 进展）自动回溯消歧！
+                let mut effective_prev_state = prev_state;
+                let mut resolved_tie_branch = false;
+                if !self.pending_tie_alternatives.is_empty() {
+                    let prev_branches = std::mem::take(&mut self.pending_tie_alternatives);
+                    let primary_res = primary_chosen
+                        .as_ref()
+                        .map(|(s, _, _)| s.residual)
+                        .unwrap_or(i64::MAX);
+                    let mut best_alt: Option<(PendingTieBranch, InferredStep, ExpertState)> = None;
+                    let mut surviving_branches: Vec<PendingTieBranch> = Vec::new();
+
+                    for branch in prev_branches {
+                        if let Some((a_step, a_next, _)) =
+                            self.match_single_step_detailed(&branch.alt_state, obs)
+                        {
+                            if best_alt
+                                .as_ref()
+                                .is_none_or(|(_, bs, _)| a_step.residual < bs.residual)
+                            {
+                                best_alt = Some((branch.clone(), a_step.clone(), a_next));
+                            }
+                            if a_next.buffs.innovation > 0 || a_next.buffs.veneration > 0 {
+                                surviving_branches.push(PendingTieBranch {
+                                    tied_history_idx: branch.tied_history_idx,
+                                    alt_action: branch.alt_action,
+                                    alt_state: a_next,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some((win_branch, win_step, win_next)) = best_alt {
+                        let primary_folded_zero =
+                            primary_chosen.as_ref().is_some_and(|(_, pn, _)| {
+                                (prev_state.buffs.quick_innovation_available
+                                    && !pn.buffs.quick_innovation_available)
+                                    || (prev_state.buffs.heart_and_soul_available
+                                        && !pn.buffs.heart_and_soul_available)
+                            });
+                        let alt_folded_zero =
+                            (win_branch.alt_state.buffs.quick_innovation_available
+                                && !win_next.buffs.quick_innovation_available)
+                                || (win_branch.alt_state.buffs.heart_and_soul_available
+                                    && !win_next.buffs.heart_and_soul_available);
+                        let alt_beats_folded_primary = primary_folded_zero
+                            && !alt_folded_zero
+                            && win_step.residual <= primary_res.saturating_add(5);
+                        if win_step.residual.saturating_add(15) < primary_res
+                            || (primary_chosen.is_none() && win_step.residual <= 40)
+                            || alt_beats_folded_primary
+                        {
+                            if let Some(h) = self.history.get_mut(win_branch.tied_history_idx) {
+                                h.action = win_branch.alt_action;
+                            }
+                            effective_prev_state = win_branch.alt_state;
+                            primary_chosen = Some((win_step, win_next, Vec::new()));
+                            resolved_tie_branch = true;
+                        } else if primary_res.saturating_add(15) < win_step.residual
+                            || (!primary_folded_zero && alt_folded_zero)
+                        {
+                            // 主分支已被本拍数值显著证实，丢弃平行分支
+                            resolved_tie_branch = true;
+                        } else {
+                            // 本拍仍为非区分动作（如再开阔步/精修/俭约），继续携带平行分支等待后续步骤消歧
+                            self.pending_tie_alternatives = surviving_branches;
+                        }
+                    }
+                }
+
+                // 单步推进一步后清空上拍预期提示，防止旧提示跨拍污染
+                self.expected_action_hint = None;
+
+                if let Some((best_step, next_state, new_tied_alts)) = primary_chosen {
                     let prev_ssh_uses = self.steady_hand_uses_this_craft;
                     if matches!(
                         best_step.action,
                         ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
                     ) {
                         self.speculative_zero_cp_prev =
-                            Some((best_step.action, prev_state, prev_ssh_uses));
+                            Some((best_step.action, effective_prev_state, prev_ssh_uses));
                     }
                     let act = best_step.action;
                     let conf = best_step.confidence;
@@ -1128,22 +1234,38 @@ impl ExpertStateTracker {
                             self.steady_hand_uses_this_craft.saturating_add(1);
                         consumed_ssh_this_ingest = true;
                     }
+                    let history_idx = self.history.len();
                     self.history.push(best_step);
+                    if !new_tied_alts.is_empty() && !resolved_tie_branch {
+                        self.pending_tie_alternatives = new_tied_alts
+                            .into_iter()
+                            .map(|(alt_action, alt_state)| PendingTieBranch {
+                                tied_history_idx: history_idx,
+                                alt_action,
+                                alt_state,
+                            })
+                            .collect();
+                    }
                     self.last_transition_action = Some((act, conf));
                     self.last_transition_succeeded = Some(succ);
-                    let folded_zero_step = (prev_state.buffs.quick_innovation_available
+                    let folded_zero_step = (effective_prev_state.buffs.quick_innovation_available
                         && !self.state.buffs.quick_innovation_available)
-                        || (prev_state.buffs.heart_and_soul_available
+                        || (effective_prev_state.buffs.heart_and_soul_available
                             && !self.state.buffs.heart_and_soul_available);
                     if !raw_pq_regressed && !folded_zero_step {
-                        calibrated_this_step =
-                            self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
+                        calibrated_this_step = self.check_and_calibrate_efficiency(
+                            &effective_prev_state,
+                            act,
+                            succ,
+                            obs,
+                        );
                     }
                 } else if let Some((struct_step, next_state)) =
                     self.match_single_step_structural(obs)
                 {
                     // 当面板/食物/职业或未收录配方估算 rLvl 导致 Δprogress/Δquality 与模型偏差较大
                     // （残差 > 140）时，利用精确的 (Δdur, Δcp, 进展/品质方向) 仍可锁定真实技能并完成在线校准。
+                    self.pending_tie_alternatives.clear();
                     let act = struct_step.action;
                     let conf = struct_step.confidence;
                     let succ = struct_step.succeeded;
@@ -1161,11 +1283,14 @@ impl ExpertStateTracker {
                             self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
                     }
                 } else {
+                    self.pending_tie_alternatives.clear();
                     self.fallback_advance_ticks(1);
                     self.reconcile_durability_buff_contradictions(&prev_state, obs);
                 }
             } else {
                 // 跨 >= 2 工次跳变：严禁双步盲猜，直接保守推进 Buff 回合数并严格记 `None`
+                self.expected_action_hint = None;
+                self.pending_tie_alternatives.clear();
                 self.fallback_advance_ticks(step_diff);
             }
         } else if obs_step == self.state.step {
@@ -1391,30 +1516,27 @@ impl ExpertStateTracker {
                 self.state.material_miracle_left = obs_miracle;
             }
             self.speculative_zero_cp_prev = None;
+            self.pending_tie_alternatives.clear();
             return;
         }
 
-        // 部分遮挡降级路径：
+        // 部分遮挡/单槽容错降级路径：
         // - 内静优先使用单槽自愈置信度（不受其他无关/低分槽位拖累，同时拒绝数字低置信噪点误覆写）；
         if ob.has_confident_inner_quiet() {
             let best_iq = ob
                 .slots
                 .iter()
                 .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
-                .max_by(|a, b| {
-                    let sa = a.name_score * 0.65 + a.value_confidence * 0.35;
-                    let sb = b.name_score * 0.65 + b.value_confidence * 0.35;
-                    sa.total_cmp(&sb)
-                })
+                .max_by(|a, b| a.slot_confidence().total_cmp(&b.slot_confidence()))
                 .and_then(|s| s.value)
                 .unwrap_or(ob.inner_quiet);
             if best_iq > 0 {
                 self.state.buffs.inner_quiet = best_iq.min(10);
             }
         }
-        // - 其余 Buff 仅同步已明确读出的高置信单槽
-        for slot in &ob.slots {
-            if slot.kind == CraftingBuffKind::InnerQuiet || slot.name_score < 0.55 {
+        // - 其余 Buff 逐槽容错：仅同步达到单槽高置信门槛的槽位，绝不因其他槽位未识别而全包丢弃
+        for slot in ob.confident_slots() {
+            if slot.kind == CraftingBuffKind::InnerQuiet {
                 continue;
             }
             match slot.kind {
@@ -1437,6 +1559,7 @@ impl ExpertStateTracker {
                 CraftingBuffKind::Veneration => {
                     if let Some(v) = slot.value {
                         self.state.buffs.veneration = v;
+                        self.pending_tie_alternatives.clear();
                     }
                 }
                 CraftingBuffKind::Innovation => {
@@ -1450,6 +1573,7 @@ impl ExpertStateTracker {
                             self.state.buffs.quick_innovation_available = false;
                         }
                         self.state.buffs.innovation = v;
+                        self.pending_tie_alternatives.clear();
                     }
                 }
                 CraftingBuffKind::GreatStrides => {
@@ -1634,22 +1758,103 @@ impl ExpertStateTracker {
         self.state.quality
     }
 
+    /// 数值残差完全平局时的语境优先序（数值越小越优先）：
+    /// 1. 若命中上游求解器上一拍 Top-1 推荐动作（`expected_action_hint`），优先采纳；
+    /// 2. 对数值完全等价的 `Innovation`（改革）与 `Veneration`（崇敬），结合当前阶段与既有 Buff
+    ///    （品质是否已满、是否已有崇敬/改革/坚信/阔步/内静、进展是否已收口）做出合理判别，
+    ///    避免因 `ExpertAction::ALL` 枚举顺序而盲目偏向 `Veneration`。
+    fn tie_break_rank_from(&self, from_state: &ExpertState, action: ExpertAction) -> u8 {
+        if self.expected_action_hint == Some(action) {
+            return 0;
+        }
+        match action {
+            ExpertAction::Innovation | ExpertAction::Veneration => {
+                let quality_done =
+                    self.spec.max_quality == 0 || from_state.quality >= self.spec.max_quality;
+                if quality_done {
+                    return if action == ExpertAction::Veneration {
+                        10
+                    } else {
+                        50
+                    };
+                }
+                if from_state.buffs.veneration > 0 && from_state.buffs.innovation == 0 {
+                    return if action == ExpertAction::Innovation {
+                        10
+                    } else {
+                        50
+                    };
+                }
+                if from_state.buffs.innovation > 0 && from_state.buffs.veneration == 0 {
+                    return if action == ExpertAction::Veneration {
+                        10
+                    } else {
+                        50
+                    };
+                }
+                if from_state.buffs.muscle_memory > 0 {
+                    return if action == ExpertAction::Veneration {
+                        15
+                    } else {
+                        45
+                    };
+                }
+                if from_state.buffs.great_strides > 0 {
+                    return if action == ExpertAction::Innovation {
+                        15
+                    } else {
+                        45
+                    };
+                }
+                if from_state.buffs.inner_quiet > 0 {
+                    return if action == ExpertAction::Innovation {
+                        20
+                    } else {
+                        40
+                    };
+                }
+                let rem_prog = self.spec.max_progress.saturating_sub(from_state.progress);
+                let one_synth_margin = ((f64::from(self.spec.base_progress) * 1.25).ceil() as u32)
+                    .max(self.spec.base_progress);
+                if rem_prog <= one_synth_margin {
+                    return if action == ExpertAction::Innovation {
+                        20
+                    } else {
+                        40
+                    };
+                }
+                30
+            }
+            _ => 30,
+        }
+    }
+
     fn match_single_step(&self, obs: &SynthesisObservation) -> Option<(InferredStep, ExpertState)> {
+        self.match_single_step_detailed(&self.state, obs)
+            .map(|(step, next_state, _)| (step, next_state))
+    }
+
+    fn match_single_step_detailed(
+        &self,
+        from_state: &ExpertState,
+        obs: &SynthesisObservation,
+    ) -> Option<SingleStepMatchResult> {
         let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
-        let mut candidates: Vec<(i64, ExpertAction, bool, ExpertState)> = Vec::with_capacity(40);
+        let mut candidates: Vec<(i64, u8, ExpertAction, bool, ExpertState)> =
+            Vec::with_capacity(40);
 
         for &action in ExpertAction::ALL {
-            if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
+            if !action.advances_step() || !ExpertSim::is_legal(from_state, &self.spec, action) {
                 continue;
             }
-            let outcomes: &[bool] = if ExpertSim::success_rate(&self.state, action) < 100 {
+            let outcomes: &[bool] = if ExpertSim::success_rate(from_state, action) < 100 {
                 &[true, false]
             } else {
                 &[true]
             };
             for &succeeded in outcomes {
                 let Some(out) =
-                    ExpertSim::apply_step(&self.state, &self.spec, action, succeeded, next_cond)
+                    ExpertSim::apply_step(from_state, &self.spec, action, succeeded, next_cond)
                 else {
                     continue;
                 };
@@ -1661,10 +1866,10 @@ impl ExpertStateTracker {
                 // 允许存在其他无关 Buff 1 回合误差而不要求严格 `res == 0`；无面板确认时仍要求精确吻合。
                 if is_durability_saving_action(action) {
                     if action == ExpertAction::TrainedPerfection {
-                        let buff_confirmed = obs
-                            .observed_buffs
-                            .as_ref()
-                            .is_some_and(|ob| ob.trained_perfection_active);
+                        let buff_confirmed = obs.observed_buffs.as_ref().is_some_and(|ob| {
+                            ob.trained_perfection_active
+                                || ob.has_confident_slot(CraftingBuffKind::TrainedPerfection)
+                        });
                         let buff_denied = obs.observed_buffs.as_ref().is_some_and(|ob| {
                             ob.is_high_confidence() && !ob.trained_perfection_active
                         });
@@ -1694,10 +1899,10 @@ impl ExpertStateTracker {
                 // 宇宙稳手同样为 0 蓝 0 耗耐动作：若 Buff 面板高置信可读但无稳手，严禁猜测；
                 // 无 Buff 面板时需精确吻合 CP 与耐久（res == 0）。
                 if action == ExpertAction::StellarSteadyHand {
-                    let buff_confirmed = obs
-                        .observed_buffs
-                        .as_ref()
-                        .is_some_and(|ob| ob.cosmic_steady_hand > 0);
+                    let buff_confirmed = obs.observed_buffs.as_ref().is_some_and(|ob| {
+                        ob.cosmic_steady_hand > 0
+                            || ob.has_confident_slot(CraftingBuffKind::CosmicSteadyHand)
+                    });
                     let buff_denied = obs
                         .observed_buffs
                         .as_ref()
@@ -1713,7 +1918,7 @@ impl ExpertStateTracker {
                 let no_numeric_delta = out.progress_gain == 0
                     && out.quality_gain == 0
                     && out.durability_cost == 0
-                    && out.next_state.durability == self.state.durability;
+                    && out.next_state.durability == from_state.durability;
                 if no_numeric_delta {
                     let Some(c) = obs.cp else {
                         continue;
@@ -1722,27 +1927,40 @@ impl ExpertStateTracker {
                         continue;
                     }
                 }
-                candidates.push((res, action, succeeded, out.next_state));
+                let rank = self.tie_break_rank_from(from_state, action);
+                candidates.push((res, rank, action, succeeded, out.next_state));
             }
         }
 
-        candidates.sort_by_key(|c| c.0);
+        candidates.sort_by_key(|c| (c.0, c.1));
+        let mut tied_alts: Vec<(ExpertAction, ExpertState)> = Vec::new();
         let mut best: Option<(i64, InferredStep, ExpertState)> =
             candidates
                 .first()
-                .map(|&(res, action, succeeded, next_state)| {
+                .map(|&(res, _rank, action, succeeded, next_state)| {
                     // 三级置信度判定：低残差 (<= 15) 且无近似并列次优不同动作候选 (gap > 15) -> Exact，否则 Guessed
-                    let runner_up_res = candidates.iter().find(|c| c.1 != action).map(|c| c.0);
+                    let runner_up_res = candidates.iter().find(|c| c.2 != action).map(|c| c.0);
                     let has_near_tie = runner_up_res.is_some_and(|r2| r2 <= res.saturating_add(15));
                     let confidence = if res <= 15 && !has_near_tie {
                         ActionConfidence::Exact
                     } else {
                         ActionConfidence::Guessed
                     };
+                    // 收集数值残差完全平局且产生不同 Buff 状态的平行候选（例如 Innovation vs Veneration），
+                    // 供下一步观测到实际品质/进展增量后自动回溯消歧
+                    for &(cand_res, _, cand_act, _, cand_state) in candidates.iter().skip(1) {
+                        if cand_res == res
+                            && cand_act != action
+                            && cand_state.buffs != next_state.buffs
+                            && !tied_alts.iter().any(|(a, _)| *a == cand_act)
+                        {
+                            tied_alts.push((cand_act, cand_state));
+                        }
+                    }
                     (
                         res,
                         InferredStep {
-                            from_step: self.state.step,
+                            from_step: from_state.step,
                             to_step: next_state.step,
                             action,
                             succeeded,
@@ -1755,15 +1973,15 @@ impl ExpertStateTracker {
 
         // 兜底 1：玩家在单帧抓帧间隔内连按「快速改革 + 加工类技能」（跳过同工次 innovation=1 中间帧）
         if self.spec.specialist
-            && self.state.buffs.quick_innovation_available
-            && self.state.buffs.innovation == 0
-            && obs.quality.is_some_and(|q| q.current > self.state.quality)
+            && from_state.buffs.quick_innovation_available
+            && from_state.buffs.innovation == 0
+            && obs.quality.is_some_and(|q| q.current > from_state.quality)
             && let Some(qi_out) = ExpertSim::apply_step(
-                &self.state,
+                from_state,
                 &self.spec,
                 ExpertAction::QuickInnovation,
                 true,
-                self.state.condition,
+                from_state.condition,
             )
         {
             let normal_best_res = best.as_ref().map(|(r, _, _)| *r).unwrap_or(i64::MAX);
@@ -1787,7 +2005,7 @@ impl ExpertStateTracker {
                     qi_best = Some((
                         res,
                         InferredStep {
-                            from_step: self.state.step,
+                            from_step: from_state.step,
                             to_step: out.next_state.step,
                             action,
                             succeeded: true,
@@ -1803,23 +2021,24 @@ impl ExpertStateTracker {
                 && qi_res.saturating_add(80) < normal_best_res
             {
                 best = Some((qi_res, qi_step, qi_st));
+                tied_alts.clear();
             }
         }
 
         // 兜底 2：玩家在非红/彩球单帧抓帧间隔内连按「专心致志 + 集中加工/集中制作/秘诀」
         if self.spec.specialist
-            && self.state.buffs.heart_and_soul_available
-            && !self.state.buffs.heart_and_soul_active
+            && from_state.buffs.heart_and_soul_available
+            && !from_state.buffs.heart_and_soul_active
             && !matches!(
-                self.state.condition,
+                from_state.condition,
                 CraftCondition::Good | CraftCondition::Excellent
             )
             && let Some(hs_out) = ExpertSim::apply_step(
-                &self.state,
+                from_state,
                 &self.spec,
                 ExpertAction::HeartAndSoul,
                 true,
-                self.state.condition,
+                from_state.condition,
             )
         {
             let normal_best_res = best.as_ref().map(|(r, _, _)| *r).unwrap_or(i64::MAX);
@@ -1842,7 +2061,7 @@ impl ExpertStateTracker {
                     hs_best = Some((
                         res,
                         InferredStep {
-                            from_step: self.state.step,
+                            from_step: from_state.step,
                             to_step: out.next_state.step,
                             action,
                             succeeded: true,
@@ -1858,11 +2077,12 @@ impl ExpertStateTracker {
                 && hs_res.saturating_add(60) < normal_best_res
             {
                 best = Some((hs_res, hs_step, hs_st));
+                tied_alts.clear();
             }
         }
 
         // 残差过大说明可能状态脱同步，退回保守推进或结构匹配而非强行套用无关 Buff
-        best.and_then(|(res, step, st)| (res <= 140).then_some((step, st)))
+        best.and_then(|(res, step, st)| (res <= 140).then_some((step, st, tied_alts)))
     }
 
     /// 结构化单步匹配（仅在常规数值匹配残差 > 140 且观测到实际非零 `Δprogress`/`Δquality` 时启用）：
@@ -2441,20 +2661,69 @@ fn score_observation_match(candidate: &ExpertState, obs: &SynthesisObservation) 
                 let mm_diff = (i64::from(cand_mm) - i64::from(obs_mm)).abs();
                 err += (mm_diff - 3).max(0) * 5;
             }
-        } else if ob.has_confident_inner_quiet() {
-            let obs_iq = ob
-                .slots
-                .iter()
-                .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
-                .max_by(|a, b| {
-                    let sa = a.name_score * 0.65 + a.value_confidence * 0.35;
-                    let sb = b.name_score * 0.65 + b.value_confidence * 0.35;
-                    sa.total_cmp(&sb)
-                })
-                .and_then(|s| s.value)
-                .unwrap_or(ob.inner_quiet)
-                .min(10);
-            err += (i64::from(candidate.buffs.inner_quiet) - i64::from(obs_iq)).abs() * 30;
+        } else {
+            // 逐槽容错打分：即使面板上存在其他未识别槽位（`unrecognized_slots > 0`），
+            // 仍用每一个高置信识别出的槽位参与候选动作打分（例如在有遮挡槽时依然能区分改革 vs 崇敬）。
+            let b = &candidate.buffs;
+            if ob.has_confident_inner_quiet()
+                && let Some(obs_iq) = ob.confident_slot_value(CraftingBuffKind::InnerQuiet)
+            {
+                err += (i64::from(b.inner_quiet) - i64::from(obs_iq.min(10))).abs() * 30;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::MuscleMemory) {
+                err += (i64::from(b.muscle_memory) - i64::from(v)).abs() * 35;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::Manipulation) {
+                err += (i64::from(b.manipulation) - i64::from(v)).abs() * 35;
+            }
+            let obs_wn = match (
+                ob.confident_slot_value(CraftingBuffKind::WasteNot),
+                ob.confident_slot_value(CraftingBuffKind::WasteNot2),
+            ) {
+                (Some(a), Some(b_v)) => Some(a.max(b_v)),
+                (Some(a), None) => Some(a),
+                (None, Some(b_v)) => Some(b_v),
+                (None, None) => None,
+            };
+            if let Some(v) = obs_wn {
+                err += (i64::from(b.waste_not) - i64::from(v)).abs() * 35;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::Veneration) {
+                err += (i64::from(b.veneration) - i64::from(v)).abs() * 40;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::Innovation) {
+                err += (i64::from(b.innovation) - i64::from(v)).abs() * 40;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::GreatStrides) {
+                err += (i64::from(b.great_strides) - i64::from(v)).abs() * 35;
+            }
+            if ob.has_confident_slot(CraftingBuffKind::HeartAndSoul) && !b.heart_and_soul_active {
+                err += 40;
+            }
+            if ob.has_confident_slot(CraftingBuffKind::TrainedPerfection)
+                && !b.trained_perfection_active
+            {
+                err += 40;
+            }
+            if ob.has_confident_slot(CraftingBuffKind::Expedience) && !b.expedience {
+                err += 35;
+            }
+            if let Some(v) = ob.confident_slot_value(CraftingBuffKind::FinalAppraisal) {
+                err += (i64::from(b.final_appraisal) - i64::from(v.min(7))).abs() * 35;
+            }
+            if let Some(slot) = ob.confident_slot(CraftingBuffKind::CosmicSteadyHand) {
+                let v = slot.value.unwrap_or(1).clamp(1, 5);
+                err += (i64::from(candidate.steady_hand_left) - i64::from(v)).abs() * 40;
+            }
+            if let Some(slot) = ob.confident_slot(CraftingBuffKind::MaterialMiracle) {
+                let cand_mm = candidate.material_miracle_left;
+                if cand_mm == 0 {
+                    err += 45;
+                } else if let Some(obs_mm) = slot.value {
+                    let mm_diff = (i64::from(cand_mm) - i64::from(obs_mm.min(45))).abs();
+                    err += (mm_diff - 3).max(0) * 5;
+                }
+            }
         }
     }
     err

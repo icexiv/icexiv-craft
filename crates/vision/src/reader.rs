@@ -422,7 +422,8 @@ impl SynthesisFrameReader {
         });
 
         let scale_ratio = (syn_cal.eff_scale / 1.5).max(0.5);
-        let local_search_y = (36.0 * scale_ratio).max(28.0);
+        // 至少保持 ±40px 纵向局部精对准窗口：兼容 macOS 窗口模式未裁切 28~36px 标题栏时的残余纵向偏移
+        let local_search_y = (40.0 * scale_ratio).max(40.0);
         let drag_search_y = (96.0 * scale_ratio).max(76.0);
 
         // 1. 热路径：若已锁定实时偏移 `(live_dx, live_dy)`，先用 `工次` 下方水平分割线做 1px 精对准再读取

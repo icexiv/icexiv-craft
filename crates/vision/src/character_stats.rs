@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
@@ -9,7 +9,7 @@ use crate::calibration::{AnchorPrior, CharacterWindowRois, NormalizedRect, Windo
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::reader::{CoarseFrameSignature, DEFAULT_RELOCATE_COOLDOWN};
 use crate::text_match::{
-    best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
+    FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
 };
 
 /// `Character`（角色「状态参数」页）单帧三围读取结果
@@ -444,24 +444,21 @@ struct StatLabelTemplates {
     height: usize,
 }
 
-static STAT_LABEL_TEMPLATES: OnceLock<Option<StatLabelTemplates>> = OnceLock::new();
+static STAT_LABEL_TEMPLATES: FontGenCache<StatLabelTemplates> = FontGenCache::new();
 
-fn get_stat_label_templates() -> Option<&'static StatLabelTemplates> {
-    STAT_LABEL_TEMPLATES
-        .get_or_init(|| {
-            let font = shared_cjk_font()?;
-            let width = 64usize;
-            let height = 16usize;
-            let craftsmanship = rasterize_text_template(font, "作业精度", width, height)?;
-            let control = rasterize_text_template(font, "加工精度", width, height)?;
-            Some(StatLabelTemplates {
-                craftsmanship,
-                control,
-                width,
-                height,
-            })
+fn get_stat_label_templates() -> Option<Arc<StatLabelTemplates>> {
+    STAT_LABEL_TEMPLATES.get_or_build(|font| {
+        let width = 64usize;
+        let height = 16usize;
+        let craftsmanship = rasterize_text_template(font, "作业精度", width, height)?;
+        let control = rasterize_text_template(font, "加工精度", width, height)?;
+        Some(StatLabelTemplates {
+            craftsmanship,
+            control,
+            width,
+            height,
         })
-        .as_ref()
+    })
 }
 
 fn verify_craft_stat_labels(
@@ -470,8 +467,8 @@ fn verify_craft_stat_labels(
     rois: &CharacterWindowRois,
 ) -> bool {
     let Some(tmpls) = get_stat_label_templates() else {
-        // 无系统 CJK 字体时平滑降级，依赖暗灰面板 + 金色激活点 + 紫色制作力条 + 数字读数校验
-        return true;
+        // 未加载游戏原生中文字体时严格 fail-closed，绝不跳过中文标签校验
+        return false;
     };
     let (fw, fh) = frame.dimensions();
     let Some(c_crop) = crop_rect(

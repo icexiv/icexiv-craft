@@ -843,12 +843,12 @@ version = "0.1.4"
 dependencies = [
  "craft-rl",
  "craft-sim",
+ "ffprofile",
  "flate2",
  "icexiv-data",
  "serde",
  "tempfile",
  "thiserror 2.0.24",
- "tokio",
  "vision",
 ]
 
@@ -2102,14 +2102,13 @@ dependencies = [
 [[package]]
 name = "icexiv-data"
 version = "0.1.0"
-source = "git+https://github.com/icexiv/icexiv-data?rev=1ebc84acb165c46d74c51f02b84d8483d05f1128#1ebc84acb165c46d74c51f02b84d8483d05f1128"
+source = "git+https://github.com/icexiv/icexiv-data?rev=da0ce31f4e75857870abfed2936a719f601a0551#da0ce31f4e75857870abfed2936a719f601a0551"
 dependencies = [
  "bcdec_rs",
  "binrw",
  "crc32fast",
  "flate2",
  "serde",
- "tokio",
 ]
 
 [[package]]
@@ -4802,7 +4801,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vision"
 version = "0.1.4"
 dependencies = [
- "ab_glyph",
  "craft-sim",
  "ffprofile",
  "icexiv-data",
@@ -4811,6 +4809,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "tracing",
 ]
 
 [[package]]

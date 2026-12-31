@@ -109,6 +109,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
+    // 2e. Explicit warning banner on idle home when no usable CJK font was found
+    //     (e.g. macOS without PingFang/SC), preventing silent degradation while keeping
+    //     the active crafting layout clean (also surfaced in Settings & status bar tooltip).
+    if !state.live.is_crafting
+        && !state.sim_mode
+        && let Some(warn) = vision::cjk_font_status().warning.as_deref()
+    {
+        missing_cjk_font_guidance_banner(ui, warn, p);
+        ui.add_space(10.0);
+    }
+
     // 3. Card 1 (100% Full Width): Decision Recommendations + Semantic 2-Group Strategy Bar
     decision_card(ui, state, p, actions);
 
@@ -225,6 +236,35 @@ fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
                     )
                     .size(11.5)
                     .color(p.warning_text),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn missing_cjk_font_guidance_banner(ui: &mut egui::Ui, warning: &str, p: Palette) {
+    egui::Frame::new()
+        .fill(p.warning_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("提示：未激活游戏原生字体（请配置游戏安装目录）")
+                        .size(12.5)
+                        .strong()
+                        .color(p.warning_text),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(warning)
+                        .size(11.5)
+                        .color(p.warning_text),
                 )
                 .wrap(),
             );

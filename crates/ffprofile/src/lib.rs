@@ -1,22 +1,38 @@
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
-//! Cross-platform FFXIV profile utilities:
-//! - Installation and `FFXIV_CHR*` character directory locator ([`FfxivDataLocator`])
-//! - Read-only `.DAT` / `FFXIV.cfg` snapshot loader ([`FfxivProfileSnapshot`])
-//! - `ADDON.DAT` + `FFXIV.cfg` UI geometry projector ([`AddonGeometryProjector`])
+//! Cross-platform FFXIV profile and game-asset utilities:
+//! - Installation and `FFXIV_CHR*` character directory locator (`profile` feature)
+//! - Read-only `.DAT` / `FFXIV.cfg` snapshot loader (`profile` feature)
+//! - `ADDON.DAT` + `FFXIV.cfg` UI geometry projector (`profile` feature)
+//! - Unified synchronous SqPack reader & lazy `.fdt` font atlas (`sqpack` feature)
+//! - Unified [`FfxivGameFiles`] entrypoint (`profile` + `sqpack` features)
 
+#[cfg(feature = "profile")]
 pub mod control;
+#[cfg(all(feature = "profile", feature = "sqpack"))]
+pub mod game;
+#[cfg(feature = "profile")]
 pub mod gearset;
+#[cfg(feature = "profile")]
 pub mod geometry;
+#[cfg(feature = "profile")]
 pub mod locator;
+#[cfg(feature = "profile")]
 pub mod profile;
+#[cfg(feature = "sqpack")]
+pub mod sqpack;
+#[cfg(feature = "profile")]
 pub mod watcher;
 
+#[cfg(feature = "profile")]
 pub use control::{
     ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP,
     DEFAULT_HOTBAR_DISP_GAMEPAD, DEFAULT_HOTBAR_DISP_KEYBOARD, HOTBAR_DISP_MASK, HudElement,
     parse_pad_mode_from_common_bytes, parse_pad_mode_from_common_str,
 };
+#[cfg(all(feature = "profile", feature = "sqpack"))]
+pub use game::{CharacterProfileStore, FfxivGameFiles, GameFilesError, SqPackResources};
+#[cfg(feature = "profile")]
 pub use gearset::{
     GEARSET_CURRENT_VERSION, GEARSET_ENTRY_SIZE_LEGACY, GEARSET_ENTRY_SIZE_V6D, GEARSET_FILE_ID,
     GEARSET_FLAG_DISPLAY_FACEWEAR, GEARSET_FLAG_DISPLAY_HEADGEAR, GEARSET_FLAG_DISPLAY_WEAPON,
@@ -25,14 +41,17 @@ pub use gearset::{
     GEARSET_USER_SLOT_LIMIT, GEARSET_VERSION_GLAMOUR_PLATE, GEARSET_VERSION_GLASSES,
     GEARSET_XOR_KEY, GEARSET_XOR_MARKER, GearsetData, GearsetEntry, GearsetEquipSlot, GearsetItem,
 };
+#[cfg(feature = "profile")]
 pub use geometry::{AddonGeometryProjector, DutyActionLayoutMode, GeometryCalibration, PixelRect};
+#[cfg(feature = "profile")]
 pub use icexiv_data::dat::{HotbarCommandType, Shortcut};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "profile", target_os = "linux"))]
 pub use locator::LinuxDataLocator;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "profile", target_os = "macos"))]
 pub use locator::MacosDataLocator;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "profile", target_os = "windows"))]
 pub use locator::WindowsDataLocator;
+#[cfg(feature = "profile")]
 pub use locator::{
     CharacterDir, ConfigDirResolveError, EorzeaConfigSnippet, FfxivDataLocator, LocatedPath,
     LocationSource, ResolvedConfigDir, config_dir_from_process_path, config_dirs_from_game_dir,
@@ -42,10 +61,19 @@ pub use locator::{
     parse_xivlauncher_game_path, parse_xlcore_launcher_ini_game_path, resolve_config_dir_input,
     sanitize_path_input,
 };
+#[cfg(feature = "profile")]
 pub use profile::{
     DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_BACKOFF, DatFile, FfxivProfileSnapshot,
     FileStamp, FileTimestamps, ProfileLoadError, ProfileResult,
 };
+#[cfg(feature = "sqpack")]
+pub use sqpack::{
+    DEFAULT_INDEX_CACHE_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_TEX_DECODE_BYTES,
+    DecodedTexture, FontAtlasLayout, GlyphBitmap, LazyFontAtlas, SqPackError, SqPackReader,
+    SyncLocalFile, SyncLocalPackSource, block_on_ready, icon_tex_path, read_game_version,
+    resolve_sqpack_dir,
+};
+#[cfg(feature = "profile")]
 pub use watcher::{
     DEFAULT_DEBOUNCE_DURATION, DEFAULT_MAX_WAIT_DURATION, DatFileWatcher, FALLBACK_POLL_INTERVAL,
     WATCHED_CHARACTER_FILES, WATCHED_CONFIG_FILES,

@@ -207,10 +207,10 @@ fn render_status_bar(
         .flatten()
         .map(|ms| format!("· {ms:.1}ms"));
 
-    let left_tip = format!(
-        "抓帧后端: {} · 缩放: {:.2}x",
-        state.live.capture_backend_label, state.live.buffer_to_game_scale
-    );
+    let mut left_tip = state.live.capture_diagnostics_tooltip();
+    if let Some(font_warn) = vision::cjk_font_status().warning.as_deref() {
+        left_tip.push_str(&format!("\n⚠ {font_warn}"));
+    }
 
     let version_text = state.version_badge_text();
     let version_tip = if let Some(full_sha) = state

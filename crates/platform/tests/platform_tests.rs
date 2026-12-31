@@ -8,15 +8,15 @@ use overlay::{
     RenderedFrame,
 };
 use platform::{
-    CaptureBackendPreference, CapturePipeline, CropRect, FramePostProcessor, FrameSource,
-    NoopOverlayBackend, OverlayBackend, OverlayCoordinator, OverlayCoordinatorCore,
-    OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus, PixelFormat, PlatformError,
-    PlatformHostConfig, RawFrame, TargetWindowGeometry, Win32OverlayZOrderState,
-    Win32VisibilityAction, WindowCapturer, WindowInfo, WindowInspector, WindowSelector,
-    WindowSnapshot, available_capture_backends, compute_client_crop,
+    CaptureBackendPreference, CapturePipeline, ClientSizeHint, CropRect, FramePostProcessor,
+    FrameSource, MacosClientCropResult, NoopOverlayBackend, OverlayBackend, OverlayCoordinator,
+    OverlayCoordinatorCore, OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus,
+    PixelFormat, PlatformError, PlatformHostConfig, RawFrame, TargetWindowGeometry,
+    Win32OverlayZOrderState, Win32VisibilityAction, WindowCapturer, WindowInfo, WindowInspector,
+    WindowSelector, WindowSnapshot, available_capture_backends, compute_client_crop,
     default_overlay_backend_with_config, is_browser_window, is_windows_target_overlay_foreground,
-    matches_window_selector, resolve_windows_client_crop, score_window_candidate,
-    select_best_window, should_skip_window_pid, snapshot_matches_selector,
+    matches_window_selector, resolve_macos_client_crop, resolve_windows_client_crop,
+    score_window_candidate, select_best_window, should_skip_window_pid, snapshot_matches_selector,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -2585,4 +2585,229 @@ fn overlay_coordinator_shutdown_returns_within_bounded_grace_when_worker_is_bloc
     let (lock, cvar) = &*release;
     *lock.lock().expect("lock release") = true;
     cvar.notify_all();
+}
+
+#[test]
+fn resolve_macos_client_crop_handles_windowed_titlebar_retina_hidpi_and_fullscreen() {
+    // 1. Issue #9 exact scenario: ScreenMode=0, 1366x768, 1x capture 1366x800 (32px macOS title bar)
+    let hint_1366 = ClientSizeHint {
+        screen_mode: 0,
+        width: 1366,
+        height: 768,
+    };
+    let r1 = resolve_macos_client_crop((1366, 800), Some((1366, 800)), Some(hint_1366));
+    assert_eq!(
+        r1,
+        MacosClientCropResult {
+            client_crop: Some(CropRect {
+                x: 0,
+                y: 32,
+                width: 1366,
+                height: 768,
+            }),
+            buffer_to_game_scale: 1.0,
+        }
+    );
+
+    // 2. Retina 2x display with 1x Wine logical resolution: CGImage 2732x1600, logical 1366x800
+    let r2 = resolve_macos_client_crop((2732, 1600), Some((1366, 800)), Some(hint_1366));
+    assert_eq!(
+        r2.client_crop,
+        Some(CropRect {
+            x: 0,
+            y: 64,
+            width: 2732,
+            height: 1536,
+        })
+    );
+    assert!((r2.buffer_to_game_scale - 2.0).abs() < 1e-4);
+
+    // 3. Non-integer HiDPI scaling (1.5x): CGImage 2049x1200, logical 1366x800
+    let r3 = resolve_macos_client_crop((2049, 1200), Some((1366, 800)), Some(hint_1366));
+    assert_eq!(
+        r3.client_crop,
+        Some(CropRect {
+            x: 0,
+            y: 48,
+            width: 2049,
+            height: 1152,
+        })
+    );
+    assert!((r3.buffer_to_game_scale - 1.5).abs() < 1e-4);
+
+    // 4. Wine Retina native mode: FFXIV.cfg already 2732x1536, CGImage 2732x1600, logical 1366x800
+    let hint_retina_native = ClientSizeHint {
+        screen_mode: 0,
+        width: 2732,
+        height: 1536,
+    };
+    let r4 = resolve_macos_client_crop((2732, 1600), Some((1366, 800)), Some(hint_retina_native));
+    assert_eq!(
+        r4,
+        MacosClientCropResult {
+            client_crop: Some(CropRect {
+                x: 0,
+                y: 64,
+                width: 2732,
+                height: 1536,
+            }),
+            buffer_to_game_scale: 1.0,
+        }
+    );
+
+    // 5. macOS 14/15 28pt title bar on 1280x720 Retina 2x -> 2560x1496
+    let hint_720p = ClientSizeHint {
+        screen_mode: 0,
+        width: 1280,
+        height: 720,
+    };
+    let r5 = resolve_macos_client_crop((2560, 1496), Some((1280, 748)), Some(hint_720p));
+    assert_eq!(
+        r5.client_crop,
+        Some(CropRect {
+            x: 0,
+            y: 56,
+            width: 2560,
+            height: 1440,
+        })
+    );
+    assert!((r5.buffer_to_game_scale - 2.0).abs() < 1e-4);
+
+    // 6. Borderless windowed (ScreenMode=2) & Exclusive fullscreen (ScreenMode=1): never crop
+    for mode in [1u32, 2] {
+        let fs_hint = ClientSizeHint {
+            screen_mode: mode,
+            width: 1366,
+            height: 768,
+        };
+        let rf = resolve_macos_client_crop((1366, 800), Some((1366, 800)), Some(fs_hint));
+        assert_eq!(rf.client_crop, None);
+    }
+
+    // 7. Already pure client-area frame (no title bar even though ScreenMode=0): no crop
+    let r_exact = resolve_macos_client_crop((1366, 768), Some((1366, 768)), Some(hint_1366));
+    assert_eq!(r_exact.client_crop, None);
+    assert!((r_exact.buffer_to_game_scale - 1.0).abs() < 1e-4);
+
+    // 8. Resized window whose width diverges from FFXIV.cfg: do not blindly guess crop
+    let r_resized = resolve_macos_client_crop((1600, 932), Some((1600, 932)), Some(hint_1366));
+    assert_eq!(r_resized.client_crop, None);
+    assert!((r_resized.buffer_to_game_scale - 1.0).abs() < 1e-4);
+
+    // 9. Missing hint: preserve backing scale with no crop
+    let r_no_hint = resolve_macos_client_crop((2732, 1600), Some((1366, 800)), None);
+    assert_eq!(r_no_hint.client_crop, None);
+    assert!((r_no_hint.buffer_to_game_scale - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn capture_pipeline_propagates_client_size_hint_and_records_raw_frame_size_and_crop() {
+    struct StaticInspector;
+    impl WindowInspector for StaticInspector {
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+            Ok(vec![mk_window(
+                "42",
+                "XIV on Mac",
+                Some("XIV on Mac"),
+                "最终幻想XIV",
+                1366,
+                800,
+                true,
+            )])
+        }
+
+        fn query_window(&self, native_id: &str) -> Result<WindowSnapshot, PlatformError> {
+            Ok(WindowSnapshot {
+                native_id: native_id.to_string(),
+                client_rect: TargetWindowGeometry {
+                    x: 10,
+                    y: 20,
+                    width: 1366,
+                    height: 800,
+                    visible: true,
+                    dpi_scale: 1.0,
+                    is_foreground: true,
+                },
+                dpi_scale: 1.0,
+                is_foreground: true,
+                is_minimized: false,
+                process_name: Some("XIV on Mac".to_string()),
+                process_path: None,
+                class_name: "XIV on Mac".to_string(),
+                title: "最终幻想XIV".to_string(),
+                monitor: None,
+            })
+        }
+    }
+
+    struct HintAwareSource {
+        hint: Option<ClientSizeHint>,
+    }
+    impl FrameSource for HintAwareSource {
+        fn backend_id(&self) -> &'static str {
+            "mock-macos"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Mock macOS"
+        }
+
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn set_client_size_hint(&mut self, hint: Option<ClientSizeHint>) {
+            self.hint = hint;
+        }
+
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            let (w, h) = (1366u32, 800u32);
+            let mut bytes = vec![0u8; (w * h * 4) as usize];
+            // Mark first client pixel (y = 32, x = 0) with a distinct BGRA signature
+            let off = (32 * w * 4) as usize;
+            bytes[off] = 11; // B
+            bytes[off + 1] = 22; // G
+            bytes[off + 2] = 33; // R
+            bytes[off + 3] = 255;
+
+            let resolved = resolve_macos_client_crop((w, h), Some((w, h)), self.hint);
+            Ok(RawFrame {
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: PixelFormat::Bgra8,
+                bytes,
+                client_crop: resolved.client_crop,
+                buffer_to_game_scale: resolved.buffer_to_game_scale,
+            })
+        }
+    }
+
+    let mut pipeline = CapturePipeline::new(
+        "mock-macos",
+        StaticInspector,
+        vec![Box::new(HintAwareSource { hint: None })],
+    );
+    pipeline.set_client_size_hint(Some(ClientSizeHint {
+        screen_mode: 0,
+        width: 1366,
+        height: 768,
+    }));
+    pipeline
+        .connect(&WindowSelector::NativeId("42".to_string()))
+        .expect("connect mock window");
+    let captured = pipeline.capture_frame().expect("capture cropped frame");
+
+    assert_eq!(captured.image.dimensions(), (1366, 768));
+    assert_eq!(captured.raw_frame_size, (1366, 800));
+    assert_eq!(
+        captured.client_crop,
+        Some(CropRect {
+            x: 0,
+            y: 32,
+            width: 1366,
+            height: 768,
+        })
+    );
+    assert_eq!(captured.image.get_pixel(0, 0).0, [33, 22, 11, 255]);
 }

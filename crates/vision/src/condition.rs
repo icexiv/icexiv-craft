@@ -1,12 +1,11 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 
-use ab_glyph::FontArc;
 use craft_sim::CraftCondition;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::text_match::{
-    best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
+    BitmapTextFont, FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
 };
 
 /// 全部 11 种 FF14 标准与高难可观测制作状态（固定索引顺序，便于向量化打分）
@@ -1402,14 +1401,13 @@ struct TemplateBank {
     templates: Vec<ConditionTemplate>,
 }
 
-static TEMPLATE_BANK: OnceLock<Option<TemplateBank>> = OnceLock::new();
+static TEMPLATE_BANK: FontGenCache<TemplateBank> = FontGenCache::new();
 
-fn get_template_bank() -> Option<&'static TemplateBank> {
-    TEMPLATE_BANK.get_or_init(build_template_bank).as_ref()
+fn get_template_bank() -> Option<Arc<TemplateBank>> {
+    TEMPLATE_BANK.get_or_build(build_template_bank)
 }
 
-fn build_template_bank() -> Option<TemplateBank> {
-    let font = shared_cjk_font()?;
+fn build_template_bank(font: &dyn BitmapTextFont) -> Option<TemplateBank> {
     let mut templates = Vec::with_capacity(CONDITION_VOCAB.len());
     for entry in CONDITION_VOCAB {
         if let Some(t) = rasterize_label_template(font, *entry) {
@@ -1423,7 +1421,10 @@ fn build_template_bank() -> Option<TemplateBank> {
     }
 }
 
-fn rasterize_label_template(font: &FontArc, entry: VocabEntry) -> Option<ConditionTemplate> {
+fn rasterize_label_template(
+    font: &dyn BitmapTextFont,
+    entry: VocabEntry,
+) -> Option<ConditionTemplate> {
     // 统一归一化到 `(char_count * 16, 16)` 模板网格，保证单帧匹配 < 0.15ms
     let target_h = 16usize;
     let target_w = usize::from(entry.char_count) * 16;

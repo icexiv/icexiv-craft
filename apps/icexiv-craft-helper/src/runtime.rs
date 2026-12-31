@@ -36,8 +36,8 @@ use ffprofile::{
 };
 use local_api::LocalApiServer;
 use platform::{
-    CaptureBackendPreference, PlatformError, default_window_capturer_with_config,
-    default_window_capturer_with_preference,
+    CaptureBackendPreference, ClientSizeHint, CropRect, PlatformError,
+    default_window_capturer_with_config, default_window_capturer_with_preference,
 };
 use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
@@ -301,6 +301,8 @@ pub struct RuntimeSamplePayload {
     #[allow(dead_code)]
     pub read_ms: f32,
     pub frame_size: (u32, u32),
+    pub raw_frame_size: Option<(u32, u32)>,
+    pub client_crop: Option<CropRect>,
     pub buffer_to_game_scale: f32,
     pub target_is_foreground: bool,
     pub observation: SynthesisObservation,
@@ -1383,6 +1385,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: suppressed_obs,
@@ -1515,6 +1519,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: obs,
@@ -1712,6 +1718,8 @@ impl LiveCopilotPipeline {
                         capture_ms,
                         read_ms,
                         frame_size,
+                        raw_frame_size: None,
+                        client_crop: None,
                         buffer_to_game_scale: 1.0,
                         target_is_foreground: true,
                         observation: suppressed_obs,
@@ -1790,6 +1798,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: obs,
@@ -2111,6 +2121,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: raw_obs,
@@ -2647,6 +2659,11 @@ impl LiveCopilotPipeline {
         let mut transition_action: Option<(ExpertAction, ActionConfidence)> = None;
         let mut transition_succeeded: Option<bool> = None;
         if should_ingest_tracker {
+            let expected_hint = self
+                .cached_solve
+                .as_ref()
+                .and_then(|s| s.recommendations.first().map(|r| r.action));
+            self.tracker.set_expected_action_hint(expected_hint);
             if self
                 .tracker
                 .ingest_confirmed_observation_with_step_alternatives(
@@ -2663,7 +2680,7 @@ impl LiveCopilotPipeline {
             if obs
                 .observed_buffs
                 .as_ref()
-                .is_none_or(|b| !b.is_high_confidence() && !b.has_confident_inner_quiet())
+                .is_none_or(|b| !b.is_high_confidence() && !b.has_any_confident_slot())
                 && buff_panel_empty == Some(true)
                 && !self.tracker.state().active_buff_capsules().is_empty()
             {
@@ -2957,6 +2974,8 @@ impl LiveCopilotPipeline {
             capture_ms,
             read_ms,
             frame_size,
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             target_is_foreground: true,
             observation: obs,
@@ -3019,6 +3038,8 @@ impl LiveCopilotPipeline {
             capture_ms,
             read_ms,
             frame_size,
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             target_is_foreground: true,
             observation: obs,
@@ -3611,37 +3632,63 @@ fn detect_settled_state_divergence(
             }
         } else {
             let slot_inno = b
-                .slots
-                .iter()
-                .find(|s| s.kind == CraftingBuffKind::Innovation && s.name_score >= 0.55)
-                .and_then(|s| s.value)
+                .confident_slot_value(CraftingBuffKind::Innovation)
                 .unwrap_or(0);
-            let slot_hs = b
-                .slots
-                .iter()
-                .any(|s| s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55);
+            let slot_ven = b
+                .confident_slot_value(CraftingBuffKind::Veneration)
+                .unwrap_or(0);
+            let slot_wn = b
+                .confident_slot_value(CraftingBuffKind::WasteNot)
+                .max(b.confident_slot_value(CraftingBuffKind::WasteNot2))
+                .unwrap_or(0);
+            let slot_manip = b
+                .confident_slot_value(CraftingBuffKind::Manipulation)
+                .unwrap_or(0);
+            let slot_gs = b
+                .confident_slot_value(CraftingBuffKind::GreatStrides)
+                .unwrap_or(0);
+            let slot_mm_open = b
+                .confident_slot_value(CraftingBuffKind::MuscleMemory)
+                .unwrap_or(0);
+            let slot_hs = b.has_confident_slot(CraftingBuffKind::HeartAndSoul);
+            let slot_tp = b.has_confident_slot(CraftingBuffKind::TrainedPerfection);
+            let slot_exp = b.has_confident_slot(CraftingBuffKind::Expedience);
             let slot_fa = b
-                .slots
-                .iter()
-                .find(|s| s.kind == CraftingBuffKind::FinalAppraisal && s.name_score >= 0.55)
-                .and_then(|s| s.value)
+                .confident_slot_value(CraftingBuffKind::FinalAppraisal)
                 .unwrap_or(0);
-            let slot_mm = b
-                .slots
-                .iter()
-                .any(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55);
-            let changed = slot_inno > prev.buffs.innovation
+            let slot_ssh = b
+                .confident_slot(CraftingBuffKind::CosmicSteadyHand)
+                .map(|s| s.value.unwrap_or(1).clamp(1, 5))
+                .unwrap_or(0);
+            let slot_mm = b.has_confident_slot(CraftingBuffKind::MaterialMiracle);
+            let changed = (slot_inno > 0 && slot_inno != prev.buffs.innovation)
+                || (slot_ven > 0 && slot_ven != prev.buffs.veneration)
+                || (slot_wn > 0 && slot_wn != prev.buffs.waste_not)
+                || (slot_manip > 0 && slot_manip != prev.buffs.manipulation)
+                || (slot_gs > 0 && slot_gs != prev.buffs.great_strides)
+                || (slot_mm_open > 0 && slot_mm_open != prev.buffs.muscle_memory)
                 || (slot_hs && !prev.buffs.heart_and_soul_active)
-                || slot_fa > prev.buffs.final_appraisal
+                || (slot_tp && !prev.buffs.trained_perfection_active)
+                || (slot_exp && !prev.buffs.expedience)
+                || (slot_fa > 0 && slot_fa != prev.buffs.final_appraisal)
+                || (slot_ssh > 0 && slot_ssh != prev.steady_hand_left)
                 || (slot_mm && prev.material_miracle_left == 0);
             if !changed {
                 0
             } else {
                 let mut sig = 1u64 << 63;
                 sig |= u64::from(slot_hs) << 1;
+                sig |= u64::from(slot_tp) << 2;
+                sig |= u64::from(slot_exp) << 3;
                 sig |= u64::from(slot_mm) << 4;
                 sig |= u64::from(slot_inno & 0xF) << 8;
+                sig |= u64::from(slot_ven & 0xF) << 12;
+                sig |= u64::from(slot_wn & 0xF) << 16;
+                sig |= u64::from(slot_manip & 0xF) << 20;
+                sig |= u64::from(slot_gs & 0xF) << 24;
+                sig |= u64::from(slot_mm_open & 0xF) << 28;
                 sig |= u64::from(slot_fa & 0xF) << 32;
+                sig |= u64::from(slot_ssh & 0xF) << 36;
                 sig
             }
         }
@@ -4020,6 +4067,7 @@ impl LiveCraftRuntime {
         max_cp: u32,
     ) -> Result<LiveProbeReport, String> {
         let mut cap = default_window_capturer_with_config(app_platform_host_config());
+        cap.set_client_size_hint(Some(client_size_hint_from_snapshot(snapshot)));
         let info = cap
             .connect(&ffxiv_window_selector())
             .map_err(|e| e.to_string())?;
@@ -4176,6 +4224,14 @@ fn send_worker_update(
     ok
 }
 
+fn client_size_hint_from_snapshot(snap: &FfxivProfileSnapshot) -> ClientSizeHint {
+    ClientSizeHint {
+        screen_mode: snap.cfg.screen_mode,
+        width: snap.cfg.screen_width,
+        height: snap.cfg.screen_height,
+    }
+}
+
 fn run_worker_loop(
     wake: Arc<WorkerWakeSignal>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
@@ -4196,6 +4252,7 @@ fn run_worker_loop(
     let mut char_stats_debouncer = CharacterStatsDebouncer::default();
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
+    capturer.set_client_size_hint(local_snapshot.as_ref().map(client_size_hint_from_snapshot));
     let mut craft_log_reader = local_snapshot
         .as_ref()
         .map(|snap| CraftLogReader::from_profile_snapshot(snap, init_cfg.calibration, 1.0))
@@ -4249,6 +4306,8 @@ fn run_worker_loop(
             drop(dat_watcher.take());
             wake.clear_dat_dirty();
             local_snapshot = cfg.snapshot.clone();
+            capturer
+                .set_client_size_hint(local_snapshot.as_ref().map(client_size_hint_from_snapshot));
             if let Some(ref snap) = local_snapshot {
                 craft_log_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
             } else {
@@ -4326,6 +4385,7 @@ fn run_worker_loop(
                 }
             }
             if dat_reloaded {
+                capturer.set_client_size_hint(Some(client_size_hint_from_snapshot(snap)));
                 reader.reset_live_offset();
                 craft_log_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
                 gcd_detector_key = None;
@@ -4341,28 +4401,6 @@ fn run_worker_loop(
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
-                    if !vision::is_native_font_bank_loaded()
-                        && let Some(ref proc_path) = info.process_path
-                        && let Some(game_dir) = ffprofile::game_dir_from_process_path(proc_path)
-                    {
-                        match vision::init_native_font_bank(&game_dir) {
-                            Ok(summary) if !summary.already_loaded => {
-                                tracing::info!(
-                                    condensed = summary.condensed_glyphs,
-                                    geometric = summary.geometric_glyphs,
-                                    regular = summary.regular_glyphs,
-                                    "loaded native FFXIV OCR digit font bank from running game process"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "native FFXIV OCR font bank unavailable from process path; using offline prototypes"
-                                );
-                            }
-                        }
-                    }
                     connected_info = Some((
                         info.native_id.clone(),
                         info.title.clone(),
@@ -4812,6 +4850,8 @@ fn run_worker_loop(
             Some(&on_solve_start),
         ) {
             Ok(mut payload) => {
+                payload.raw_frame_size = Some(captured.raw_frame_size);
+                payload.client_crop = captured.client_crop;
                 payload.buffer_to_game_scale = buffer_to_game_scale;
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;

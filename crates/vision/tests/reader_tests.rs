@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use craft_sim::{CraftCondition, DoHJob};
@@ -10,7 +12,7 @@ use vision::{
     analyze_condition_text_without_templates, classify_condition_joint,
     classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
     observable_condition_mask, parse_condition_text, read_exp_text_row, read_fraction, read_uint,
-    verify_condition_with_text,
+    verify_condition_with_text, with_scoped_cjk_font,
 };
 
 fn discover_local_config_dir() -> Option<PathBuf> {
@@ -349,48 +351,18 @@ fn make_synthetic_cjk_blocks(char_count: u32, char_h: u32, fg: Rgba<u8>) -> Rgba
     img
 }
 
-/// 辅助函数：使用仓库/本机 CJK 字体在暗底上渲染指定中文状态文本（验证封闭词表模板 ZNCC）
+/// 辅助函数：使用纯内存确定性位图字体在暗底上渲染指定中文状态文本（验证封闭词表模板 ZNCC）
 fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> Option<RgbaImage> {
-    use ab_glyph::{Font, PxScale, ScaleFont, point};
-    let font = vision::text_match::shared_cjk_font()?;
-    let scale = PxScale::from(px_size);
-    let scaled = font.as_scaled(scale);
-    let baseline = scaled.ascent().ceil() + 5.0;
-
     let mut img = RgbaImage::from_pixel(140, 38, Rgba([34, 34, 36, 255]));
-    let mut pen_x = 4.0f32;
-    for ch in label.chars() {
-        let gid = font.glyph_id(ch);
-        let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-        pen_x += scaled.h_advance(gid) + px_size * 0.06;
-        if let Some(outlined) = font.outline_glyph(g) {
-            let b = outlined.px_bounds();
-            let ox = b.min.x.floor() as i32;
-            let oy = b.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let x = ox + gx as i32;
-                let y = oy + gy as i32;
-                if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
-                    let dst = img.get_pixel(x as u32, y as u32);
-                    let blend = |bg: u8, f: u8| -> u8 {
-                        (f32::from(bg) * (1.0 - cov) + f32::from(f) * cov)
-                            .round()
-                            .clamp(0.0, 255.0) as u8
-                    };
-                    img.put_pixel(
-                        x as u32,
-                        y as u32,
-                        Rgba([
-                            blend(dst[0], fg[0]),
-                            blend(dst[1], fg[1]),
-                            blend(dst[2], fg[2]),
-                            255,
-                        ]),
-                    );
-                }
-            });
-        }
-    }
+    common::draw_bitmap_text(
+        &mut img,
+        &common::SyntheticBitmapFont,
+        label,
+        4.0,
+        5.0,
+        px_size,
+        fg,
+    );
     Some(img)
 }
 
@@ -574,51 +546,55 @@ fn joint_classifier_disambiguates_overlapping_hues_by_char_count_and_templates()
         },
     ];
 
-    for case in pairs {
-        let Some(txt_img) = render_cjk_condition_text(case.label, 22.0, case.fg) else {
-            continue;
-        };
-        let orb_img = make_synthetic_orb(case.outer, case.core, 24);
-        let text_analysis = analyze_condition_text(&txt_img).expect("analyze rendered CJK text");
-        assert!(text_analysis.used_template_matching);
-        assert_eq!(
-            text_analysis.estimated_char_count as usize,
-            case.label.chars().count(),
-            "char count mismatch for {}: {text_analysis:?}",
-            case.label
-        );
-        let joint = classify_condition_joint(&orb_img, Some(&txt_img), None);
-        assert_eq!(
-            joint.condition,
-            case.expected,
-            "joint mismatch for {}: got {:?}, summary={}",
-            case.label,
-            joint.condition,
-            joint.diagnostic_summary()
-        );
-    }
-
-    // 最高品质（4字 + 彩虹球）
-    if let Some(exc_txt) = render_cjk_condition_text("最高品质", 20.0, Rgba([245, 210, 255, 255]))
-    {
-        let mut rainbow = RgbaImage::from_pixel(24, 24, Rgba([40, 40, 44, 255]));
-        let palette = [
-            Rgba([250, 50, 60, 255]),
-            Rgba([245, 230, 40, 255]),
-            Rgba([40, 235, 115, 255]),
-            Rgba([55, 125, 250, 255]),
-            Rgba([210, 60, 245, 255]),
-        ];
-        for y in 4..20 {
-            for x in 4..20 {
-                let idx = ((x - 4) / 3 + (y - 4) / 4) as usize % palette.len();
-                rainbow.put_pixel(x, y, palette[idx]);
-            }
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        for case in pairs {
+            let Some(txt_img) = render_cjk_condition_text(case.label, 22.0, case.fg) else {
+                continue;
+            };
+            let orb_img = make_synthetic_orb(case.outer, case.core, 24);
+            let text_analysis =
+                analyze_condition_text(&txt_img).expect("analyze rendered CJK text");
+            assert!(text_analysis.used_template_matching);
+            assert_eq!(
+                text_analysis.estimated_char_count as usize,
+                case.label.chars().count(),
+                "char count mismatch for {}: {text_analysis:?}",
+                case.label
+            );
+            let joint = classify_condition_joint(&orb_img, Some(&txt_img), None);
+            assert_eq!(
+                joint.condition,
+                case.expected,
+                "joint mismatch for {}: got {:?}, summary={}",
+                case.label,
+                joint.condition,
+                joint.diagnostic_summary()
+            );
         }
-        let joint = classify_condition_joint(&rainbow, Some(&exc_txt), None);
-        assert_eq!(joint.condition, CraftCondition::Excellent);
-        assert_eq!(joint.text.as_ref().unwrap().estimated_char_count, 4);
-    }
+
+        // 最高品质（4字 + 彩虹球）
+        if let Some(exc_txt) =
+            render_cjk_condition_text("最高品质", 20.0, Rgba([245, 210, 255, 255]))
+        {
+            let mut rainbow = RgbaImage::from_pixel(24, 24, Rgba([40, 40, 44, 255]));
+            let palette = [
+                Rgba([250, 50, 60, 255]),
+                Rgba([245, 230, 40, 255]),
+                Rgba([40, 235, 115, 255]),
+                Rgba([55, 125, 250, 255]),
+                Rgba([210, 60, 245, 255]),
+            ];
+            for y in 4..20 {
+                for x in 4..20 {
+                    let idx = ((x - 4) / 3 + (y - 4) / 4) as usize % palette.len();
+                    rainbow.put_pixel(x, y, palette[idx]);
+                }
+            }
+            let joint = classify_condition_joint(&rainbow, Some(&exc_txt), None);
+            assert_eq!(joint.condition, CraftCondition::Excellent);
+            assert_eq!(joint.text.as_ref().unwrap().estimated_char_count, 4);
+        }
+    });
 }
 
 #[test]
@@ -654,44 +630,59 @@ fn robust_vs_sturdy_classification_and_conditions_flag_masking() {
     assert!(!mask_15[5] && !mask_15[9] && !mask_15[10]);
 
     // Same sky-blue orb (H≈207°), separated strictly by glowing gold Chinese text ZNCC
-    let sky_blue_orb = make_synthetic_orb([50, 156, 209], [160, 245, 255], 24);
-    if let (Some(raw_robust), Some(raw_sturdy)) = (
-        render_cjk_condition_text("强韧", 20.0, Rgba([223, 155, 4, 255])),
-        render_cjk_condition_text("结实", 20.0, Rgba([223, 155, 4, 255])),
-    ) {
-        let glow_robust = add_outer_glow(&raw_robust, [205, 145, 32], 0.65);
-        let glow_sturdy = add_outer_glow(&raw_sturdy, [205, 145, 32], 0.65);
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        let sky_blue_orb = make_synthetic_orb([50, 156, 209], [160, 245, 255], 24);
+        if let (Some(raw_robust), Some(raw_sturdy)) = (
+            render_cjk_condition_text("强韧", 20.0, Rgba([223, 155, 4, 255])),
+            render_cjk_condition_text("结实", 20.0, Rgba([223, 155, 4, 255])),
+        ) {
+            let glow_robust = add_outer_glow(&raw_robust, [205, 145, 32], 0.65);
+            let glow_sturdy = add_outer_glow(&raw_sturdy, [205, 145, 32], 0.65);
 
-        let r_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_robust), None);
-        let s_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_sturdy), None);
-        assert_eq!(r_unmasked.condition, CraftCondition::Robust);
-        assert_eq!(s_unmasked.condition, CraftCondition::Sturdy);
+            let r_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_robust), None);
+            let s_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_sturdy), None);
+            assert_eq!(r_unmasked.condition, CraftCondition::Robust);
+            assert_eq!(s_unmasked.condition, CraftCondition::Sturdy);
 
-        // Under flag=1491 (bit 10 without bit 5): BOTH Robust and Sturdy must classify accurately
-        let r_1491 =
-            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_robust), None, Some(1491));
-        let s_1491 =
-            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_sturdy), None, Some(1491));
-        assert_eq!(r_1491.condition, CraftCondition::Robust);
-        assert_eq!(s_1491.condition, CraftCondition::Sturdy);
+            // Under flag=1491 (bit 10 without bit 5): BOTH Robust and Sturdy must classify accurately
+            let r_1491 = classify_condition_joint_with_flag(
+                &sky_blue_orb,
+                Some(&glow_robust),
+                None,
+                Some(1491),
+            );
+            let s_1491 = classify_condition_joint_with_flag(
+                &sky_blue_orb,
+                Some(&glow_sturdy),
+                None,
+                Some(1491),
+            );
+            assert_eq!(r_1491.condition, CraftCondition::Robust);
+            assert_eq!(s_1491.condition, CraftCondition::Sturdy);
 
-        // Under flag=499 (no Robust bit 10): Robust candidate is masked out -> falls back to Sturdy
-        let r_499 =
-            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_robust), None, Some(499));
-        assert_eq!(r_499.condition, CraftCondition::Sturdy);
-    }
+            // Under flag=499 (no Robust bit 10): Robust candidate is masked out -> falls back to Sturdy
+            let r_499 = classify_condition_joint_with_flag(
+                &sky_blue_orb,
+                Some(&glow_robust),
+                None,
+                Some(499),
+            );
+            assert_eq!(r_499.condition, CraftCondition::Sturdy);
+        }
 
-    // Under flag=1523 (no GoodOmen): GoodOmen cannot be emitted even with orange orb + 好兆头 text
-    if let Some(go_txt) = render_cjk_condition_text("好兆头", 20.0, Rgba([245, 165, 60, 255])) {
-        let orange_orb = make_synthetic_orb([245, 150, 38], [255, 225, 160], 24);
-        let masked =
-            classify_condition_joint_with_flag(&orange_orb, Some(&go_txt), None, Some(1523));
-        assert_ne!(
-            masked.condition,
-            CraftCondition::GoodOmen,
-            "flag=1523 must mask out GoodOmen"
-        );
-    }
+        // Under flag=1523 (no GoodOmen): GoodOmen cannot be emitted even with orange orb + 好兆头 text
+        if let Some(go_txt) = render_cjk_condition_text("好兆头", 20.0, Rgba([245, 165, 60, 255]))
+        {
+            let orange_orb = make_synthetic_orb([245, 150, 38], [255, 225, 160], 24);
+            let masked =
+                classify_condition_joint_with_flag(&orange_orb, Some(&go_txt), None, Some(1523));
+            assert_ne!(
+                masked.condition,
+                CraftCondition::GoodOmen,
+                "flag=1523 must mask out GoodOmen"
+            );
+        }
+    });
 }
 
 #[test]
@@ -750,50 +741,53 @@ fn flashing_orb_and_glowing_gold_condition_text_fusion_regression() {
         );
     }
 
-    // 3. 发光金字「高品质」联合融合验证（若本机存在 CJK 字体，完整验证去光晕 ZNCC + 压制误判紫球）
-    if let Some(raw_gold_good) =
-        render_cjk_condition_text("高品质", 20.0, Rgba([220, 182, 62, 255]))
-    {
-        let glowing_gold_good = add_outer_glow(&raw_gold_good, [205, 145, 32], 0.72);
-        let text_analysis =
-            analyze_condition_text(&glowing_gold_good).expect("analyze glowing gold 高品质");
-        assert_eq!(text_analysis.estimated_char_count, 3);
-        let top = text_analysis
-            .top_candidate
-            .as_ref()
-            .expect("top CJK candidate");
-        assert_eq!(
-            top.condition,
-            CraftCondition::Good,
-            "去光晕后发光金字「高品质」模板 Top-1 必须命中 Good: {text_analysis:?}"
-        );
-        assert!(
-            top.score >= 0.50,
-            "去光晕后发光金字「高品质」ZNCC 应 >= 0.50, got {:.3}",
-            top.score
-        );
+    // 3. 发光金字「高品质」联合融合验证（使用纯内存位图字体，完整验证去光晕 ZNCC + 压制误判紫球）
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        if let Some(raw_gold_good) =
+            render_cjk_condition_text("高品质", 20.0, Rgba([220, 182, 62, 255]))
+        {
+            let glowing_gold_good = add_outer_glow(&raw_gold_good, [205, 145, 32], 0.72);
+            let text_analysis =
+                analyze_condition_text(&glowing_gold_good).expect("analyze glowing gold 高品质");
+            assert_eq!(text_analysis.estimated_char_count, 3);
+            let top = text_analysis
+                .top_candidate
+                .as_ref()
+                .expect("top CJK candidate");
+            assert_eq!(
+                top.condition,
+                CraftCondition::Good,
+                "去光晕后发光金字「高品质」模板 Top-1 必须命中 Good: {text_analysis:?}"
+            );
+            assert!(
+                top.score >= 0.50,
+                "去光晕后发光金字「高品质」ZNCC 应 >= 0.50, got {:.3}",
+                top.score
+            );
 
-        // 3a. 闪动红球 + 发光金字「高品质」 => 极高置信 Good
-        let joint = classify_condition_joint(&flashing_good_orb, Some(&glowing_gold_good), None);
-        assert_eq!(
-            joint.condition,
-            CraftCondition::Good,
-            "闪动红球 + 发光金字「高品质」必须判为 Good: {}",
-            joint.diagnostic_summary()
-        );
-        assert!(joint.confidence >= 0.85);
+            // 3a. 闪动红球 + 发光金字「高品质」 => 极高置信 Good
+            let joint =
+                classify_condition_joint(&flashing_good_orb, Some(&glowing_gold_good), None);
+            assert_eq!(
+                joint.condition,
+                CraftCondition::Good,
+                "闪动红球 + 发光金字「高品质」必须判为 Good: {}",
+                joint.diagnostic_summary()
+            );
+            assert!(joint.confidence >= 0.85);
 
-        // 3b. 极端压力测试：哪怕球色极端偏紫（完全被当成紫球），清晰的「高品质」中文大字也必须压回去！
-        let extreme_purple_orb = make_synthetic_orb([180, 62, 240], [238, 188, 255], 20);
-        let override_joint =
-            classify_condition_joint(&extreme_purple_orb, Some(&glowing_gold_good), None);
-        assert_eq!(
-            override_joint.condition,
-            CraftCondition::Good,
-            "极端闪动偏色球绝不能盖过清晰的「高品质」中文大字: {}",
-            override_joint.diagnostic_summary()
-        );
-    }
+            // 3b. 极端压力测试：哪怕球色极端偏紫（完全被当成紫球），清晰的「高品质」中文大字也必须压回去！
+            let extreme_purple_orb = make_synthetic_orb([180, 62, 240], [238, 188, 255], 20);
+            let override_joint =
+                classify_condition_joint(&extreme_purple_orb, Some(&glowing_gold_good), None);
+            assert_eq!(
+                override_joint.condition,
+                CraftCondition::Good,
+                "极端闪动偏色球绝不能盖过清晰的「高品质」中文大字: {}",
+                override_joint.diagnostic_summary()
+            );
+        }
+    });
 }
 
 #[test]
@@ -1262,79 +1256,22 @@ fn auto_relocation_recovers_shifted_synthesis_window_and_rejects_closed_frame() 
     }
 }
 
-/// 辅助函数：用仓库 CJK 字体渲染中文 + 清晰等宽笔画绘制 FF14 HUD 数字，构造 `_Exp` 下半行测试图
+/// 辅助函数：用纯内存位图字体渲染中文 + 清晰抗锯齿无衬线数字，构造 `_Exp` 下半行测试图
 fn render_synthetic_exp_row(text: &str, px_size: f32) -> Option<RgbaImage> {
-    use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let font_path = manifest_dir
-        .parent()?
-        .parent()?
-        .join("assets/HarmonyOS_Sans_SC_Regular.ttf");
-    let bytes = std::fs::read(font_path).ok()?;
-    let font = FontArc::try_from_vec(bytes).ok()?;
-    let scale = PxScale::from(px_size);
-    let scaled = font.as_scaled(scale);
-    let baseline = scaled.ascent().ceil() + 5.0;
-
+    let font = common::SyntheticBitmapFont;
     let mut img = RgbaImage::from_pixel(320, 34, Rgba([52, 48, 44, 255]));
     let fg = Rgba([248, 240, 224, 255]);
-    let digit_h = (px_size * 0.78).round() as u32;
-    let digit_w = (px_size * 0.62).round() as u32;
-    let digit_y = (baseline - digit_h as f32).round().max(2.0) as u32;
+    let scale = (px_size / 24.0).clamp(0.35, 3.0);
     let mut pen_x = 3.0f32;
     for ch in text.chars() {
         if ch == ' ' {
             pen_x += px_size * 0.85;
             continue;
         }
-        if ch.is_ascii_digit() {
-            let cw = if ch == '1' {
-                (digit_w / 3).max(3)
-            } else {
-                digit_w
-            };
-            draw_stroke_glyph(
-                &mut img,
-                ch,
-                pen_x.round() as u32,
-                digit_y,
-                cw,
-                digit_h,
-                2,
-                fg,
-            );
-            pen_x += cw as f32 + 3.0;
-            continue;
-        }
-        let gid = font.glyph_id(ch);
-        let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-        pen_x += scaled.h_advance(gid) + px_size * 0.04;
-        if let Some(outlined) = font.outline_glyph(g) {
-            let b = outlined.px_bounds();
-            let ox = b.min.x.floor() as i32;
-            let oy = b.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let x = ox + gx as i32;
-                let y = oy + gy as i32;
-                if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
-                    let dst = img.get_pixel(x as u32, y as u32);
-                    let blend = |bg: u8, f: u8| -> u8 {
-                        (f32::from(bg) * (1.0 - cov) + f32::from(f) * cov)
-                            .round()
-                            .clamp(0.0, 255.0) as u8
-                    };
-                    img.put_pixel(
-                        x as u32,
-                        y as u32,
-                        Rgba([
-                            blend(dst[0], fg[0]),
-                            blend(dst[1], fg[1]),
-                            blend(dst[2], fg[2]),
-                            255,
-                        ]),
-                    );
-                }
-            });
+        let s = ch.to_string();
+        common::draw_bitmap_text(&mut img, &font, &s, pen_x, 5.0, px_size, fg);
+        if let Some(bm) = vision::BitmapTextFont::glyph_bitmap(&font, ch) {
+            pen_x += (bm.advance_x.max(1) as f32) * scale;
         }
     }
     Some(img)
@@ -1342,50 +1279,52 @@ fn render_synthetic_exp_row(text: &str, px_size: f32) -> Option<RgbaImage> {
 
 #[test]
 fn exp_bar_reader_recognizes_all_eight_doh_jobs_and_rejects_non_doh() {
-    for (idx, job) in DoHJob::ALL.iter().enumerate() {
-        let lvl = [1u8, 15, 50, 72, 86, 90, 96, 100][idx];
-        let text = format!("{} {}级  经验值 --/--", job.full_name_cn(), lvl);
-        let Some(img) = render_synthetic_exp_row(&text, 18.0) else {
-            return;
-        };
-        let res = read_exp_text_row(&img);
-        assert_eq!(
-            res.job,
-            Some(*job),
-            "未能准确识别 {} (got {:?}, score={:.3}, second={:.3})",
-            job.full_name_cn(),
-            res.job,
-            res.job_score,
-            res.second_score
-        );
-        assert_eq!(
-            res.level,
-            Some(lvl),
-            "未能准确读出 {} 等级 {} (got {:?})",
-            job.full_name_cn(),
-            lvl,
-            res.level
-        );
-    }
-
-    // 非生产职业（采集/战斗）必须返回 None，绝不误切生产职业
-    for non_doh in [
-        "采矿工 100级",
-        "园艺工 100级",
-        "捕鱼人 100级",
-        "白魔法师 100级",
-        "暗黑骑士 100级",
-        "武士 100级",
-    ] {
-        if let Some(img) = render_synthetic_exp_row(non_doh, 16.0) {
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        for (idx, job) in DoHJob::ALL.iter().enumerate() {
+            let lvl = [1u8, 15, 50, 72, 86, 90, 96, 100][idx];
+            let text = format!("{} {}级  经验值 --/--", job.full_name_cn(), lvl);
+            let Some(img) = render_synthetic_exp_row(&text, 20.0) else {
+                return;
+            };
             let res = read_exp_text_row(&img);
             assert_eq!(
-                res.job, None,
-                "非生产职业 '{non_doh}' 不应误识别为生产职业: got {:?} (score={:.3}, second={:.3})",
-                res.job, res.job_score, res.second_score
+                res.job,
+                Some(*job),
+                "未能准确识别 {} (got {:?}, score={:.3}, second={:.3})",
+                job.full_name_cn(),
+                res.job,
+                res.job_score,
+                res.second_score
+            );
+            assert_eq!(
+                res.level,
+                Some(lvl),
+                "未能准确读出 {} 等级 {} (got {:?})",
+                job.full_name_cn(),
+                lvl,
+                res.level
             );
         }
-    }
+
+        // 非生产职业（采集/战斗）必须返回 None，绝不误切生产职业
+        for non_doh in [
+            "采矿工 100级",
+            "园艺工 100级",
+            "捕鱼人 100级",
+            "白魔法师 100级",
+            "暗黑骑士 100级",
+            "武士 100级",
+        ] {
+            if let Some(img) = render_synthetic_exp_row(non_doh, 16.0) {
+                let res = read_exp_text_row(&img);
+                assert_eq!(
+                    res.job, None,
+                    "非生产职业 '{non_doh}' 不应误识别为生产职业: got {:?} (score={:.3}, second={:.3})",
+                    res.job, res.job_score, res.second_score
+                );
+            }
+        }
+    });
 }
 
 #[test]
@@ -1645,191 +1584,193 @@ fn buff_reader_real_frames_regression_and_latency() {
 
 #[test]
 fn buff_reader_synthetic_empty_panel_and_multi_row_oneshot_buffs() {
-    let syn_cal = WindowCalibration {
-        origin_x: 0.0,
-        origin_y: 0.0,
-        eff_scale: 1.5,
-        base_width: 476.0,
-        base_height: 379.0,
-    };
-    let w = (syn_cal.base_width * syn_cal.eff_scale).round() as u32;
-    let h = (syn_cal.base_height * syn_cal.eff_scale).round() as u32;
-    let buff_reader = SynthesisBuffReader;
-
-    // 1. 纯深灰空 Buff 面板：必须返回高置信空 Buff 快照（与 window_open=false 的 None 严格区分）
-    let empty_img = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
-    let empty_res = buff_reader
-        .read_calibrated(&empty_img, &syn_cal)
-        .expect("empty panel must return Some(empty)");
-    assert!(empty_res.is_empty());
-    assert!(empty_res.is_high_confidence());
-
-    // 2. 多行合成 Buff 面板（覆盖 4/5 字一次性无数字 Buff 与多行排布）
-    let mut img = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
-    let test_slots: &[(u8, u8, CraftingBuffKind, Option<&str>)] = &[
-        (0, 0, CraftingBuffKind::Innovation, Some("4")),
-        (0, 1, CraftingBuffKind::WasteNot2, Some("8")),
-        (0, 2, CraftingBuffKind::GreatStrides, Some("3")),
-        (1, 0, CraftingBuffKind::HeartAndSoul, None),
-        (1, 1, CraftingBuffKind::TrainedPerfection, None),
-        (1, 2, CraftingBuffKind::Expedience, None),
-    ];
-
-    let mut rendered_any = false;
-    for &(row, col, kind, digit_opt) in test_slots {
-        let Some(name_patch) =
-            render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
-        else {
-            // 无系统 CJK 字体环境下跳过模板渲染断言
-            return;
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        let syn_cal = WindowCalibration {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            eff_scale: 1.5,
+            base_width: 476.0,
+            base_height: 379.0,
         };
-        rendered_any = true;
-        let layout = BuffSlotLayout::default_at(row, col);
+        let w = (syn_cal.base_width * syn_cal.eff_scale).round() as u32;
+        let h = (syn_cal.base_height * syn_cal.eff_scale).round() as u32;
+        let buff_reader = SynthesisBuffReader;
 
-        // 画模拟彩色 Buff 图标块
-        let ir = syn_cal.to_clamped_pixel_rect(layout.icon_rect, w, h);
-        for y in (ir.y as u32 + 2)..((ir.y + ir.height) as u32).saturating_sub(2) {
-            for x in (ir.x as u32 + 2)..((ir.x + ir.width) as u32).saturating_sub(2) {
-                img.put_pixel(x, y, Rgba([60, 165, 210, 255]));
-            }
-        }
+        // 1. 纯深灰空 Buff 面板：必须返回高置信空 Buff 快照（与 window_open=false 的 None 严格区分）
+        let empty_img = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
+        let empty_res = buff_reader
+            .read_calibrated(&empty_img, &syn_cal)
+            .expect("empty panel must return Some(empty)");
+        assert!(empty_res.is_empty());
+        assert!(empty_res.is_high_confidence());
 
-        // 紧致裁剪字形包围盒后贴到中文 Buff 名称区，避免 padding 导致底部被裁切
-        let mut p_min_x = name_patch.width();
-        let mut p_max_x = 0u32;
-        let mut p_min_y = name_patch.height();
-        let mut p_max_y = 0u32;
-        for py in 0..name_patch.height() {
-            for px in 0..name_patch.width() {
-                if name_patch.get_pixel(px, py)[0] > 60 {
-                    p_min_x = p_min_x.min(px);
-                    p_max_x = p_max_x.max(px);
-                    p_min_y = p_min_y.min(py);
-                    p_max_y = p_max_y.max(py);
+        // 2. 多行合成 Buff 面板（覆盖 4/5 字一次性无数字 Buff 与多行排布）
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
+        let test_slots: &[(u8, u8, CraftingBuffKind, Option<&str>)] = &[
+            (0, 0, CraftingBuffKind::Innovation, Some("4")),
+            (0, 1, CraftingBuffKind::WasteNot2, Some("8")),
+            (0, 2, CraftingBuffKind::GreatStrides, Some("3")),
+            (1, 0, CraftingBuffKind::HeartAndSoul, None),
+            (1, 1, CraftingBuffKind::TrainedPerfection, None),
+            (1, 2, CraftingBuffKind::Expedience, None),
+        ];
+
+        let mut rendered_any = false;
+        for &(row, col, kind, digit_opt) in test_slots {
+            let Some(name_patch) =
+                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
+            else {
+                // 无系统 CJK 字体环境下跳过模板渲染断言
+                return;
+            };
+            rendered_any = true;
+            let layout = BuffSlotLayout::default_at(row, col);
+
+            // 画模拟彩色 Buff 图标块
+            let ir = syn_cal.to_clamped_pixel_rect(layout.icon_rect, w, h);
+            for y in (ir.y as u32 + 2)..((ir.y + ir.height) as u32).saturating_sub(2) {
+                for x in (ir.x as u32 + 2)..((ir.x + ir.width) as u32).saturating_sub(2) {
+                    img.put_pixel(x, y, Rgba([60, 165, 210, 255]));
                 }
             }
-        }
-        let nr = syn_cal.to_clamped_pixel_rect(layout.name_rect, w, h);
-        if p_min_x <= p_max_x && p_min_y <= p_max_y {
-            let cw = (p_max_x - p_min_x + 1).min((nr.width as u32).saturating_sub(2));
-            let ch = (p_max_y - p_min_y + 1).min((nr.height as u32).saturating_sub(2));
-            for dy in 0..ch {
-                for dx in 0..cw {
-                    let p = *name_patch.get_pixel(p_min_x + dx, p_min_y + dy);
-                    if p[0] > 60 {
-                        img.put_pixel(nr.x as u32 + 2 + dx, nr.y as u32 + 2 + dy, p);
+
+            // 紧致裁剪字形包围盒后贴到中文 Buff 名称区，避免 padding 导致底部被裁切
+            let mut p_min_x = name_patch.width();
+            let mut p_max_x = 0u32;
+            let mut p_min_y = name_patch.height();
+            let mut p_max_y = 0u32;
+            for py in 0..name_patch.height() {
+                for px in 0..name_patch.width() {
+                    if name_patch.get_pixel(px, py)[0] > 60 {
+                        p_min_x = p_min_x.min(px);
+                        p_max_x = p_max_x.max(px);
+                        p_min_y = p_min_y.min(py);
+                        p_max_y = p_max_y.max(py);
+                    }
+                }
+            }
+            let nr = syn_cal.to_clamped_pixel_rect(layout.name_rect, w, h);
+            if p_min_x <= p_max_x && p_min_y <= p_max_y {
+                let cw = (p_max_x - p_min_x + 1).min((nr.width as u32).saturating_sub(2));
+                let ch = (p_max_y - p_min_y + 1).min((nr.height as u32).saturating_sub(2));
+                for dy in 0..ch {
+                    for dx in 0..cw {
+                        let p = *name_patch.get_pixel(p_min_x + dx, p_min_y + dy);
+                        if p[0] > 60 {
+                            img.put_pixel(nr.x as u32 + 2 + dx, nr.y as u32 + 2 + dy, p);
+                        }
+                    }
+                }
+            }
+
+            // 若有数字，贴在下方 duration_rect
+            if let Some(d_str) = digit_opt {
+                let dr = syn_cal.to_clamped_pixel_rect(layout.duration_rect, w, h);
+                let d_img = render_synthetic_text(d_str, 80);
+                for py in 0..d_img.height().min(dr.height as u32) {
+                    for px in 0..d_img.width().min(dr.width as u32) {
+                        let p = *d_img.get_pixel(px, py);
+                        if p[0] > 80 {
+                            img.put_pixel(
+                                dr.x as u32 + px,
+                                dr.y as u32 + py,
+                                Rgba([218, 198, 148, 255]),
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // 若有数字，贴在下方 duration_rect
-        if let Some(d_str) = digit_opt {
-            let dr = syn_cal.to_clamped_pixel_rect(layout.duration_rect, w, h);
-            let d_img = render_synthetic_text(d_str, 80);
-            for py in 0..d_img.height().min(dr.height as u32) {
-                for px in 0..d_img.width().min(dr.width as u32) {
-                    let p = *d_img.get_pixel(px, py);
-                    if p[0] > 80 {
-                        img.put_pixel(
-                            dr.x as u32 + px,
-                            dr.y as u32 + py,
-                            Rgba([218, 198, 148, 255]),
-                        );
-                    }
-                }
-            }
+        if rendered_any {
+            let read = buff_reader
+                .read_calibrated(&img, &syn_cal)
+                .expect("synthetic multi-row buffs");
+            assert!(read.is_high_confidence(), "read={read:?}");
+            assert_eq!(read.innovation, 4);
+            assert_eq!(read.waste_not, 8);
+            assert_eq!(read.great_strides, 3);
+            assert!(read.heart_and_soul_active);
+            assert!(read.trained_perfection_active);
+            assert!(read.expedience);
+            assert_eq!(read.slots.len(), 6);
         }
-    }
 
-    if rendered_any {
-        let read = buff_reader
-            .read_calibrated(&img, &syn_cal)
-            .expect("synthetic multi-row buffs");
-        assert!(read.is_high_confidence(), "read={read:?}");
-        assert_eq!(read.innovation, 4);
-        assert_eq!(read.waste_not, 8);
-        assert_eq!(read.great_strides, 3);
-        assert!(read.heart_and_soul_active);
-        assert!(read.trained_perfection_active);
-        assert!(read.expedience);
-        assert_eq!(read.slots.len(), 6);
-    }
-
-    // 3. 专家 0 步技专测：「快速改革」赋予的「改革 1」+「专心致志」无数字 Buff 不得被过滤或丢弃
-    let mut img_qi = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
-    let qi_slots: &[(u8, u8, CraftingBuffKind, Option<&str>)] = &[
-        (0, 0, CraftingBuffKind::Innovation, Some("1")),
-        (0, 1, CraftingBuffKind::HeartAndSoul, None),
-    ];
-    for &(row, col, kind, digit_opt) in qi_slots {
-        let Some(name_patch) =
-            render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
-        else {
-            return;
-        };
-        let layout = BuffSlotLayout::default_at(row, col);
-        let ir = syn_cal.to_clamped_pixel_rect(layout.icon_rect, w, h);
-        for y in (ir.y as u32 + 2)..((ir.y + ir.height) as u32).saturating_sub(2) {
-            for x in (ir.x as u32 + 2)..((ir.x + ir.width) as u32).saturating_sub(2) {
-                img_qi.put_pixel(x, y, Rgba([60, 165, 210, 255]));
-            }
-        }
-        let mut p_min_x = name_patch.width();
-        let mut p_max_x = 0u32;
-        let mut p_min_y = name_patch.height();
-        let mut p_max_y = 0u32;
-        for py in 0..name_patch.height() {
-            for px in 0..name_patch.width() {
-                if name_patch.get_pixel(px, py)[0] > 60 {
-                    p_min_x = p_min_x.min(px);
-                    p_max_x = p_max_x.max(px);
-                    p_min_y = p_min_y.min(py);
-                    p_max_y = p_max_y.max(py);
+        // 3. 专家 0 步技专测：「快速改革」赋予的「改革 1」+「专心致志」无数字 Buff 不得被过滤或丢弃
+        let mut img_qi = RgbaImage::from_pixel(w, h, Rgba([28, 28, 30, 255]));
+        let qi_slots: &[(u8, u8, CraftingBuffKind, Option<&str>)] = &[
+            (0, 0, CraftingBuffKind::Innovation, Some("1")),
+            (0, 1, CraftingBuffKind::HeartAndSoul, None),
+        ];
+        for &(row, col, kind, digit_opt) in qi_slots {
+            let Some(name_patch) =
+                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
+            else {
+                return;
+            };
+            let layout = BuffSlotLayout::default_at(row, col);
+            let ir = syn_cal.to_clamped_pixel_rect(layout.icon_rect, w, h);
+            for y in (ir.y as u32 + 2)..((ir.y + ir.height) as u32).saturating_sub(2) {
+                for x in (ir.x as u32 + 2)..((ir.x + ir.width) as u32).saturating_sub(2) {
+                    img_qi.put_pixel(x, y, Rgba([60, 165, 210, 255]));
                 }
             }
-        }
-        let nr = syn_cal.to_clamped_pixel_rect(layout.name_rect, w, h);
-        if p_min_x <= p_max_x && p_min_y <= p_max_y {
-            let cw = (p_max_x - p_min_x + 1).min((nr.width as u32).saturating_sub(2));
-            let ch = (p_max_y - p_min_y + 1).min((nr.height as u32).saturating_sub(2));
-            for dy in 0..ch {
-                for dx in 0..cw {
-                    let p = *name_patch.get_pixel(p_min_x + dx, p_min_y + dy);
-                    if p[0] > 60 {
-                        img_qi.put_pixel(nr.x as u32 + 2 + dx, nr.y as u32 + 2 + dy, p);
+            let mut p_min_x = name_patch.width();
+            let mut p_max_x = 0u32;
+            let mut p_min_y = name_patch.height();
+            let mut p_max_y = 0u32;
+            for py in 0..name_patch.height() {
+                for px in 0..name_patch.width() {
+                    if name_patch.get_pixel(px, py)[0] > 60 {
+                        p_min_x = p_min_x.min(px);
+                        p_max_x = p_max_x.max(px);
+                        p_min_y = p_min_y.min(py);
+                        p_max_y = p_max_y.max(py);
+                    }
+                }
+            }
+            let nr = syn_cal.to_clamped_pixel_rect(layout.name_rect, w, h);
+            if p_min_x <= p_max_x && p_min_y <= p_max_y {
+                let cw = (p_max_x - p_min_x + 1).min((nr.width as u32).saturating_sub(2));
+                let ch = (p_max_y - p_min_y + 1).min((nr.height as u32).saturating_sub(2));
+                for dy in 0..ch {
+                    for dx in 0..cw {
+                        let p = *name_patch.get_pixel(p_min_x + dx, p_min_y + dy);
+                        if p[0] > 60 {
+                            img_qi.put_pixel(nr.x as u32 + 2 + dx, nr.y as u32 + 2 + dy, p);
+                        }
+                    }
+                }
+            }
+            if let Some(d_str) = digit_opt {
+                let dr = syn_cal.to_clamped_pixel_rect(layout.duration_rect, w, h);
+                let d_img = render_synthetic_text(d_str, 80);
+                for py in 0..d_img.height().min(dr.height as u32) {
+                    for px in 0..d_img.width().min(dr.width as u32) {
+                        let p = *d_img.get_pixel(px, py);
+                        if p[0] > 80 {
+                            img_qi.put_pixel(
+                                dr.x as u32 + px,
+                                dr.y as u32 + py,
+                                Rgba([218, 198, 148, 255]),
+                            );
+                        }
                     }
                 }
             }
         }
-        if let Some(d_str) = digit_opt {
-            let dr = syn_cal.to_clamped_pixel_rect(layout.duration_rect, w, h);
-            let d_img = render_synthetic_text(d_str, 80);
-            for py in 0..d_img.height().min(dr.height as u32) {
-                for px in 0..d_img.width().min(dr.width as u32) {
-                    let p = *d_img.get_pixel(px, py);
-                    if p[0] > 80 {
-                        img_qi.put_pixel(
-                            dr.x as u32 + px,
-                            dr.y as u32 + py,
-                            Rgba([218, 198, 148, 255]),
-                        );
-                    }
-                }
-            }
+        if rendered_any {
+            let read_qi = buff_reader
+                .read_calibrated(&img_qi, &syn_cal)
+                .expect("synthetic QuickInnovation=1 + HeartAndSoul");
+            assert!(read_qi.is_high_confidence(), "read_qi={read_qi:?}");
+            assert_eq!(read_qi.innovation, 1, "改革 1 必须精确读出且不被过滤");
+            assert!(
+                read_qi.heart_and_soul_active,
+                "专心致志无数字 Buff 必须精确识别"
+            );
         }
-    }
-    if rendered_any {
-        let read_qi = buff_reader
-            .read_calibrated(&img_qi, &syn_cal)
-            .expect("synthetic QuickInnovation=1 + HeartAndSoul");
-        assert!(read_qi.is_high_confidence(), "read_qi={read_qi:?}");
-        assert_eq!(read_qi.innovation, 1, "改革 1 必须精确读出且不被过滤");
-        assert!(
-            read_qi.heart_and_soul_active,
-            "专心致志无数字 Buff 必须精确识别"
-        );
-    }
+    });
 }
 
 #[test]
@@ -2738,7 +2679,6 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
 
 #[test]
 fn cosmic_steady_hand_buff_template_recognition_and_zero_false_positive_regression() {
-    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     use vision::{BuffSlotLayout, CraftingBuffKind, SynthesisBuffReader, WindowCalibration};
 
     // 1. 现有真实非宇宙制作截图必须 0 误报 `cosmic_steady_hand == 0`
@@ -2770,109 +2710,66 @@ fn cosmic_steady_hand_buff_template_recognition_and_zero_false_positive_regressi
     }
 
     // 2. 在合成 1.5x 制作窗 Buff 栏中绘制「宇宙稳手」+ 剩余回合「3」，验证封闭词表 ZNCC 精确命中
-    let ws_font = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|r| r.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
-    let font_bytes = ws_font.and_then(|p| std::fs::read(p).ok()).or_else(|| {
-        [
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ]
-        .into_iter()
-        .find_map(|p| std::fs::read(p).ok())
-    });
-    let Some(font_bytes) = font_bytes else {
-        eprintln!("[COSMIC-BUFF] 跳过合成渲染验证：系统无 CJK 字体");
-        return;
-    };
-    let font = FontRef::try_from_slice(&font_bytes).expect("parse cjk font");
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        let cal = WindowCalibration {
+            origin_x: 100.0,
+            origin_y: 80.0,
+            eff_scale: 1.5,
+            base_width: 476.0,
+            base_height: 379.0,
+        };
+        let mut canvas = RgbaImage::from_pixel(960, 720, Rgba([28, 28, 30, 255]));
+        let slot0 = BuffSlotLayout::at_row_y(0, 0, 0.5255);
+        let icon_px = cal.to_clamped_pixel_rect(slot0.icon_rect, canvas.width(), canvas.height());
+        let name_px = cal.to_clamped_pixel_rect(slot0.name_rect, canvas.width(), canvas.height());
+        let dur_px =
+            cal.to_clamped_pixel_rect(slot0.duration_rect, canvas.width(), canvas.height());
 
-    let cal = WindowCalibration {
-        origin_x: 100.0,
-        origin_y: 80.0,
-        eff_scale: 1.5,
-        base_width: 476.0,
-        base_height: 379.0,
-    };
-    let mut canvas = RgbaImage::from_pixel(960, 720, Rgba([28, 28, 30, 255]));
-    let slot0 = BuffSlotLayout::at_row_y(0, 0, 0.5255);
-    let icon_px = cal.to_clamped_pixel_rect(slot0.icon_rect, canvas.width(), canvas.height());
-    let name_px = cal.to_clamped_pixel_rect(slot0.name_rect, canvas.width(), canvas.height());
-    let dur_px = cal.to_clamped_pixel_rect(slot0.duration_rect, canvas.width(), canvas.height());
-
-    // 画一枚高饱和青金色 Buff 图标以激活槽位检测
-    for y in (icon_px.y as u32 + 4)..((icon_px.y + icon_px.height) as u32 - 4) {
-        for x in (icon_px.x as u32 + 4)..((icon_px.x + icon_px.width) as u32 - 4) {
-            canvas.put_pixel(x, y, Rgba([74, 178, 232, 255]));
-        }
-    }
-
-    let draw_text = |img: &mut RgbaImage, text: &str, x0: f32, y0: f32, px_h: f32, col: [u8; 3]| {
-        let scale = PxScale::from(px_h);
-        let scaled = font.as_scaled(scale);
-        let mut cursor_x = x0;
-        let baseline_y = y0 + scaled.ascent();
-        for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            if let Some(outline) = font.outline_glyph(glyph) {
-                let bb = outline.px_bounds();
-                outline.draw(|gx, gy, cov| {
-                    let px = bb.min.x as i32 + gx as i32;
-                    let py = bb.min.y as i32 + gy as i32;
-                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height()
-                    {
-                        let a = cov.clamp(0.0, 1.0);
-                        let p = img.get_pixel_mut(px as u32, py as u32);
-                        for c in 0..3 {
-                            p[c] =
-                                ((1.0 - a) * f32::from(p[c]) + a * f32::from(col[c])).round() as u8;
-                        }
-                    }
-                });
+        // 画一枚高饱和青金色 Buff 图标以激活槽位检测
+        for y in (icon_px.y as u32 + 4)..((icon_px.y + icon_px.height) as u32 - 4) {
+            for x in (icon_px.x as u32 + 4)..((icon_px.x + icon_px.width) as u32 - 4) {
+                canvas.put_pixel(x, y, Rgba([74, 178, 232, 255]));
             }
-            cursor_x += scaled.h_advance(gid);
         }
-    };
 
-    draw_text(
-        &mut canvas,
-        "宇宙稳手",
-        name_px.x + 2.0,
-        name_px.y + 3.0,
-        18.0,
-        [242, 240, 232],
-    );
-    draw_text(
-        &mut canvas,
-        "3",
-        dur_px.x + 4.0,
-        dur_px.y + 2.0,
-        17.0,
-        [244, 244, 244],
-    );
+        common::draw_bitmap_text(
+            &mut canvas,
+            &common::SyntheticBitmapFont,
+            "宇宙稳手",
+            name_px.x + 2.0,
+            name_px.y + 3.0,
+            18.0,
+            Rgba([242, 240, 232, 255]),
+        );
+        common::draw_bitmap_text(
+            &mut canvas,
+            &common::SyntheticBitmapFont,
+            "3",
+            dur_px.x + 4.0,
+            dur_px.y + 2.0,
+            17.0,
+            Rgba([244, 244, 244, 255]),
+        );
 
-    let obs_buffs = SynthesisBuffReader
-        .read_calibrated(&canvas, &cal)
-        .expect("read synthetic cosmic steady hand");
-    assert!(
-        obs_buffs
-            .slots
-            .iter()
-            .any(|s| s.kind == CraftingBuffKind::CosmicSteadyHand),
-        "应识别出「宇宙稳手」槽位: {obs_buffs:?}"
-    );
-    assert_eq!(
-        obs_buffs.cosmic_steady_hand, 3,
-        "合成「宇宙稳手 3」应精确读出剩余回合 3: {obs_buffs:?}"
-    );
+        let obs_buffs = SynthesisBuffReader
+            .read_calibrated(&canvas, &cal)
+            .expect("read synthetic cosmic steady hand");
+        assert!(
+            obs_buffs
+                .slots
+                .iter()
+                .any(|s| s.kind == CraftingBuffKind::CosmicSteadyHand),
+            "应识别出「宇宙稳手」槽位: {obs_buffs:?}"
+        );
+        assert_eq!(
+            obs_buffs.cosmic_steady_hand, 3,
+            "合成「宇宙稳手 3」应精确读出剩余回合 3: {obs_buffs:?}"
+        );
+    });
 }
 
 #[test]
 fn material_miracle_buff_template_recognition_and_zero_false_positive_regression() {
-    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     use vision::{BuffSlotLayout, CraftingBuffKind, SynthesisBuffReader, WindowCalibration};
 
     assert_eq!(CraftingBuffKind::MaterialMiracle.label_cn(), "奇迹之材");
@@ -2910,110 +2807,68 @@ fn material_miracle_buff_template_recognition_and_zero_false_positive_regression
     }
 
     // 2. 在合成 1.5x 制作窗 Buff 栏中绘制「奇迹之材」+ `"45"` / `"45s"` / `"45秒"`，验证封闭词表 ZNCC 与后缀剥离精确命中
-    let ws_font = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|r| r.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
-    let font_bytes = ws_font.and_then(|p| std::fs::read(p).ok()).or_else(|| {
-        [
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ]
-        .into_iter()
-        .find_map(|p| std::fs::read(p).ok())
-    });
-    let Some(font_bytes) = font_bytes else {
-        eprintln!("[MIRACLE-BUFF] 跳过合成渲染验证：系统无 CJK 字体");
-        return;
-    };
-    let font = FontRef::try_from_slice(&font_bytes).expect("parse cjk font");
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        let cal = WindowCalibration {
+            origin_x: 100.0,
+            origin_y: 80.0,
+            eff_scale: 1.5,
+            base_width: 476.0,
+            base_height: 379.0,
+        };
+        let mut canvas = RgbaImage::from_pixel(960, 720, Rgba([28, 28, 30, 255]));
+        let slot0 = BuffSlotLayout::at_row_y(0, 0, 0.5255);
+        let icon_px = cal.to_clamped_pixel_rect(slot0.icon_rect, canvas.width(), canvas.height());
+        let name_px = cal.to_clamped_pixel_rect(slot0.name_rect, canvas.width(), canvas.height());
+        let dur_px =
+            cal.to_clamped_pixel_rect(slot0.duration_rect, canvas.width(), canvas.height());
 
-    let cal = WindowCalibration {
-        origin_x: 100.0,
-        origin_y: 80.0,
-        eff_scale: 1.5,
-        base_width: 476.0,
-        base_height: 379.0,
-    };
-    let mut canvas = RgbaImage::from_pixel(960, 720, Rgba([28, 28, 30, 255]));
-    let slot0 = BuffSlotLayout::at_row_y(0, 0, 0.5255);
-    let icon_px = cal.to_clamped_pixel_rect(slot0.icon_rect, canvas.width(), canvas.height());
-    let name_px = cal.to_clamped_pixel_rect(slot0.name_rect, canvas.width(), canvas.height());
-    let dur_px = cal.to_clamped_pixel_rect(slot0.duration_rect, canvas.width(), canvas.height());
-
-    for y in (icon_px.y as u32 + 4)..((icon_px.y + icon_px.height) as u32 - 4) {
-        for x in (icon_px.x as u32 + 4)..((icon_px.x + icon_px.width) as u32 - 4) {
-            canvas.put_pixel(x, y, Rgba([218, 168, 72, 255]));
-        }
-    }
-
-    let draw_text = |img: &mut RgbaImage, text: &str, x0: f32, y0: f32, px_h: f32, col: [u8; 3]| {
-        let scale = PxScale::from(px_h);
-        let scaled = font.as_scaled(scale);
-        let mut cursor_x = x0;
-        let baseline_y = y0 + scaled.ascent();
-        for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            if let Some(outline) = font.outline_glyph(glyph) {
-                let bb = outline.px_bounds();
-                outline.draw(|gx, gy, cov| {
-                    let px = bb.min.x as i32 + gx as i32;
-                    let py = bb.min.y as i32 + gy as i32;
-                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height()
-                    {
-                        let a = cov.clamp(0.0, 1.0);
-                        let p = img.get_pixel_mut(px as u32, py as u32);
-                        for c in 0..3 {
-                            p[c] =
-                                ((1.0 - a) * f32::from(p[c]) + a * f32::from(col[c])).round() as u8;
-                        }
-                    }
-                });
+        for y in (icon_px.y as u32 + 4)..((icon_px.y + icon_px.height) as u32 - 4) {
+            for x in (icon_px.x as u32 + 4)..((icon_px.x + icon_px.width) as u32 - 4) {
+                canvas.put_pixel(x, y, Rgba([218, 168, 72, 255]));
             }
-            cursor_x += scaled.h_advance(gid);
         }
-    };
 
-    for (dur_label, expected_secs) in [("45", 45u8), ("45s", 45u8), ("45秒", 45u8)] {
-        let mut img_case = canvas.clone();
-        draw_text(
-            &mut img_case,
-            "奇迹之材",
-            name_px.x + 2.0,
-            name_px.y + 3.0,
-            18.0,
-            [242, 240, 232],
-        );
-        draw_text(
-            &mut img_case,
-            dur_label,
-            dur_px.x + 4.0,
-            dur_px.y + 2.0,
-            17.0,
-            [244, 244, 244],
-        );
+        for (dur_label, expected_secs) in [("45", 45u8), ("45s", 45u8), ("45秒", 45u8)] {
+            let mut img_case = canvas.clone();
+            common::draw_bitmap_text(
+                &mut img_case,
+                &common::SyntheticBitmapFont,
+                "奇迹之材",
+                name_px.x + 2.0,
+                name_px.y + 3.0,
+                18.0,
+                Rgba([242, 240, 232, 255]),
+            );
+            common::draw_bitmap_text(
+                &mut img_case,
+                &common::SyntheticBitmapFont,
+                dur_label,
+                dur_px.x + 4.0,
+                dur_px.y + 2.0,
+                17.0,
+                Rgba([244, 244, 244, 255]),
+            );
 
-        let obs_buffs = SynthesisBuffReader
-            .read_calibrated(&img_case, &cal)
-            .expect("read synthetic material miracle");
-        assert!(
-            obs_buffs
-                .slots
-                .iter()
-                .any(|s| s.kind == CraftingBuffKind::MaterialMiracle),
-            "应识别出「奇迹之材」槽位 ({dur_label}): {obs_buffs:?}"
-        );
-        assert_eq!(
-            obs_buffs.material_miracle, expected_secs,
-            "合成「奇迹之材 {dur_label}」应精确读出剩余秒数 {expected_secs}: {obs_buffs:?}"
-        );
-        assert_eq!(
-            obs_buffs.unrecognized_slots, 0,
-            "「奇迹之材 {dur_label}」不得计入 unrecognized_slots: {obs_buffs:?}"
-        );
-    }
+            let obs_buffs = SynthesisBuffReader
+                .read_calibrated(&img_case, &cal)
+                .expect("read synthetic material miracle");
+            assert!(
+                obs_buffs
+                    .slots
+                    .iter()
+                    .any(|s| s.kind == CraftingBuffKind::MaterialMiracle),
+                "应识别出「奇迹之材」槽位 ({dur_label}): {obs_buffs:?}"
+            );
+            assert_eq!(
+                obs_buffs.material_miracle, expected_secs,
+                "合成「奇迹之材 {dur_label}」应精确读出剩余秒数 {expected_secs}: {obs_buffs:?}"
+            );
+            assert_eq!(
+                obs_buffs.unrecognized_slots, 0,
+                "「奇迹之材 {dur_label}」不得计入 unrecognized_slots: {obs_buffs:?}"
+            );
+        }
+    });
 }
 
 #[test]

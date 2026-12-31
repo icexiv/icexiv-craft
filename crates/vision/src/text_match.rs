@@ -1,10 +1,7 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-pub use ab_glyph::FontArc;
-use ab_glyph::{Font, PxScale, ScaleFont, point};
-use ffprofile::PixelRect;
+use ffprofile::{GlyphBitmap, LazyFontAtlas, PixelRect, SqPackError, SqPackReader};
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
@@ -42,136 +39,373 @@ const HYBRID_DIFF_SPAN_MAX_SHORTLIST: usize = 8;
 const HYBRID_GLOBAL_WEIGHT: f32 = 0.40;
 const HYBRID_DIFF_SPAN_WEIGHT: f32 = 0.60;
 
-static SHARED_CJK_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-
-/// 获取进程内单次加载缓存的通用 CJK 无衬线字体（优先复用仓库/运行目录旁 `assets/HarmonyOS_Sans_SC_Regular.ttf`，
-/// 其次探测常见系统与用户字体目录；无可用中文字体时返回 `None`）。
-pub fn shared_cjk_font() -> Option<&'static FontArc> {
-    SHARED_CJK_FONT.get_or_init(load_cjk_font).as_ref()
+/// 进程共享原生游戏 CJK 字体加载状态（用于日志告警与 UI 明确提示，杜绝未激活时静默失效）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CjkFontStatus {
+    pub available: bool,
+    /// 成功加载时的字体来源描述（如 `ChnAXIS_180.fdt`）
+    pub source: Option<String>,
+    /// 字体未激活时的中文提示信息（可用时为 `None`）
+    pub warning: Option<String>,
 }
 
-fn load_cjk_font() -> Option<FontArc> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// 游戏原生中文字体未激活时的标准中文提示文案。
+pub const MISSING_CJK_FONT_WARNING_CN: &str = "未激活游戏原生字体（请配置游戏安装目录），制作窗口 Buff 名称、状态文字、配方标题、制作笔记与职业/属性标签识别已停用";
 
-    // 1. 优先复用仓库自带 / 运行目录旁的 HarmonyOS Sans SC
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(4) {
-            candidates.push(ancestor.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
+/// 供 `text_match`、`buff_reader` 与 `condition` 校验 CJK 字体覆盖度的代表性汉字集合。
+const REQUIRED_CJK_PROBE_CHARS: &[char] = &['结', '实', '改', '革', '崇', '敬', '内', '静'];
+
+/// 默认优先加载的国服原生 `ChnAXIS` 字库路径：
+/// 实测 `ChnAXIS_180.fdt`（18pt，单字约 20×20，总计 7 页）与 16px ZNCC 模板高度接近 1:1，
+/// 解码全量视觉词表仅需 3 页（对比 `ChnAXIS_360.fdt` 需 11/20 页、耗时 4.6×、内存 3.7×），
+/// 并在 100%~200% UI 缩放下保持高自相关与高区分边际；缺失时自动回退 `ChnAXIS_360.fdt`。
+pub const PREFERRED_CHN_FDT_PATHS: &[&str] =
+    &["common/font/ChnAXIS_180.fdt", "common/font/ChnAXIS_360.fdt"];
+
+/// 面向封闭词表 ZNCC 模板光栅化的位图字体抽象。
+///
+/// 生产路径为本机 SqPack 原生 [`NativeCjkFont`]（`ChnAXIS_*.fdt` + `font_chn_*.tex` 懒解码）；
+/// 单测路径可使用纯内存确定性 `SyntheticBitmapFont`，彻底消除系统字体与 `ab_glyph`/`fontdb` 依赖。
+pub trait BitmapTextFont: Send + Sync {
+    /// 来源描述（如 `ChnAXIS_180.fdt` 或 `synthetic`），供诊断状态与日志展示。
+    fn source_label(&self) -> &str;
+    /// 字体行高（像素）。
+    fn line_height(&self) -> u32;
+    /// 是否包含该字符的有效字形。
+    fn has_glyph(&self, ch: char) -> bool;
+    /// 提取单个字符的 8-bit 覆盖率位图及排版度量（缺失或空白时返回 `None`）。
+    fn glyph_bitmap(&self, ch: char) -> Option<GlyphBitmap>;
+    /// 返回 `(left, right)` 字符对的字距微调（像素，无字距表时返回 `0`）。
+    fn kerning(&self, _left: char, _right: char) -> i16 {
+        0
+    }
+}
+
+/// 基于本机游戏 SqPack `ChnAXIS_*.fdt` + `font_chn_{n}.tex` 懒解码的原生中文字体。
+#[derive(Debug)]
+pub struct NativeCjkFont {
+    atlas: LazyFontAtlas,
+    source_label: String,
+}
+
+impl NativeCjkFont {
+    /// 按 [`PREFERRED_CHN_FDT_PATHS`] 顺序从 `reader` 打开国服原生 `ChnAXIS` 字库。
+    pub fn open(reader: &Arc<SqPackReader>) -> Result<Self, SqPackError> {
+        let mut last_err = None;
+        for &path in PREFERRED_CHN_FDT_PATHS {
+            match Self::open_fdt(reader, path) {
+                Ok(font) if has_required_cjk_glyphs(&font) => return Ok(font),
+                Ok(_) => {
+                    last_err = Some(SqPackError::Fdt {
+                        resource: path.to_string(),
+                        message: "missing required CJK probe glyphs".to_string(),
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| SqPackError::Fdt {
+            resource: PREFERRED_CHN_FDT_PATHS[0].to_string(),
+            message: "no ChnAXIS font available".to_string(),
+        }))
+    }
+
+    /// 打开指定 `.fdt` 路径的原生位图字库（不立即解码纹理页，按需懒解码）。
+    pub fn open_fdt(reader: &Arc<SqPackReader>, fdt_path: &str) -> Result<Self, SqPackError> {
+        let atlas = LazyFontAtlas::open(reader.clone(), fdt_path)?;
+        let file_name = fdt_path.rsplit('/').next().unwrap_or(fdt_path).to_string();
+        Ok(Self {
+            atlas,
+            source_label: file_name,
+        })
+    }
+
+    /// 访问底层懒加载 [`LazyFontAtlas`]。
+    pub fn atlas(&self) -> &LazyFontAtlas {
+        &self.atlas
+    }
+}
+
+impl BitmapTextFont for NativeCjkFont {
+    fn source_label(&self) -> &str {
+        &self.source_label
+    }
+
+    fn line_height(&self) -> u32 {
+        self.atlas.line_height()
+    }
+
+    fn has_glyph(&self, ch: char) -> bool {
+        self.atlas.glyph(ch).is_some()
+    }
+
+    fn glyph_bitmap(&self, ch: char) -> Option<GlyphBitmap> {
+        self.atlas.extract_glyph_bitmap(ch)
+    }
+
+    fn kerning(&self, left: char, right: char) -> i16 {
+        self.atlas.kerning(left, right)
+    }
+}
+
+struct ActiveCjkFontState {
+    generation: u64,
+    font: Option<Arc<dyn BitmapTextFont>>,
+}
+
+static ACTIVE_CJK_FONT: RwLock<ActiveCjkFontState> = RwLock::new(ActiveCjkFontState {
+    generation: 0,
+    font: None,
+});
+
+/// 从已打开的统一 [`SqPackReader`] 激活进程共享原生 `ChnAXIS` 中文字体，并递增字体代际号，
+/// 使所有下游 [`FontGenCache`] 模板库在下一次查询时自动重建。
+pub fn init_native_cjk_font_from_reader(
+    reader: &Arc<SqPackReader>,
+) -> Result<CjkFontStatus, SqPackError> {
+    match NativeCjkFont::open(reader) {
+        Ok(font) => {
+            let source = font.source_label().to_string();
+            let font_arc: Arc<dyn BitmapTextFont> = Arc::new(font);
+            if let Ok(mut guard) = ACTIVE_CJK_FONT.write() {
+                guard.generation = guard.generation.wrapping_add(1).max(1);
+                guard.font = Some(font_arc);
+            }
+            tracing::info!(
+                font_source = %source,
+                "activated native FFXIV ChnAXIS bitmap font for vision text matching"
+            );
+            Ok(CjkFontStatus {
+                available: true,
+                source: Some(source),
+                warning: None,
+            })
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "{}",
+                MISSING_CJK_FONT_WARNING_CN
+            );
+            Err(err)
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(ws_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        candidates.push(ws_root.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
-    }
+}
 
-    // 2. 本机用户与系统常见 CJK 无衬线字体（Linux / NixOS / Windows / macOS）
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
-        candidates.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
-        candidates.push(h.join(".local/share/fonts/NotoSansCJKsc-Regular.otf"));
-        candidates.push(h.join(".local/share/fonts/SourceHanSansSC-Regular.otf"));
-    }
-    if let Ok(user) = std::env::var("USER") {
-        let p = PathBuf::from(format!(
-            "/etc/profiles/per-user/{user}/share/fonts/truetype"
-        ));
-        candidates.push(p.join("HarmonyOS_Sans_SC_Regular.ttf"));
-        candidates.push(p.join("HarmonyOS_Sans_SC_Medium.ttf"));
-    }
-    if let Some(sys_root) = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .or_else(|| cfg!(target_os = "windows").then(|| PathBuf::from(r"C:\Windows")))
+/// 返回当前进程生效的原生 CJK 位图字体（未激活时返回 `None`，严格 fail-closed）。
+pub fn active_cjk_font() -> Option<Arc<dyn BitmapTextFont>> {
+    ACTIVE_CJK_FONT
+        .read()
+        .ok()
+        .and_then(|guard| guard.font.clone())
+}
+
+/// 返回当前进程生效的原生 CJK 字体及其单调代际号；未激活时返回 `None`。
+pub fn active_cjk_font_with_gen() -> Option<(u64, Arc<dyn BitmapTextFont>)> {
+    ACTIVE_CJK_FONT.read().ok().and_then(|guard| {
+        guard
+            .font
+            .as_ref()
+            .map(|font| (guard.generation, Arc::clone(font)))
+    })
+}
+
+/// 返回当前 CJK 字体代际号（每次激活、热替换或测试切换均单调递增）。
+pub fn cjk_font_generation() -> u64 {
+    ACTIVE_CJK_FONT
+        .read()
+        .map(|guard| guard.generation)
+        .unwrap_or(0)
+}
+
+/// 返回进程内原生 CJK 字体的加载状态（含来源或未激活告警文案），供 UI 与诊断面板展示。
+pub fn cjk_font_status() -> CjkFontStatus {
+    if let Ok(guard) = ACTIVE_CJK_FONT.read()
+        && let Some(ref font) = guard.font
     {
-        let fonts_dir = sys_root.join("Fonts");
-        candidates.push(fonts_dir.join("msyh.ttc"));
-        candidates.push(fonts_dir.join("simhei.ttf"));
+        return CjkFontStatus {
+            available: true,
+            source: Some(font.source_label().to_string()),
+            warning: None,
+        };
     }
-    for sys_path in [
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-    ] {
-        candidates.push(PathBuf::from(sys_path));
+    CjkFontStatus {
+        available: false,
+        source: None,
+        warning: Some(MISSING_CJK_FONT_WARNING_CN.to_string()),
+    }
+}
+
+/// 进程内是否已激活可用原生 CJK 字体。
+pub fn is_cjk_font_available() -> bool {
+    ACTIVE_CJK_FONT
+        .read()
+        .map(|guard| guard.font.is_some())
+        .unwrap_or(false)
+}
+
+/// 校验给定字体是否包含制作窗口 Buff / 状态识别所需的基础简体中文字形。
+pub fn has_required_cjk_glyphs(font: &dyn BitmapTextFont) -> bool {
+    REQUIRED_CJK_PROBE_CHARS
+        .iter()
+        .all(|&ch| font.has_glyph(ch))
+}
+
+/// 跟随全局原生 CJK 字体代际号自动失效/重建的并发缓存容器（`RwLock`）。
+///
+/// - 当原生中文字体未激活时，[`Self::get_or_build`] 严格返回 `None`（fail-closed）；
+/// - 当后台线程完成游戏目录激活或用户切换游戏目录时，字体代际号递增，下次读取自动重建模板，
+///   彻底避免 `OnceLock` 永久锁死在 `None` 的问题。
+pub struct FontGenCache<T> {
+    inner: RwLock<Option<(u64, Arc<T>)>>,
+}
+
+impl<T> Default for FontGenCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> FontGenCache<T> {
+    pub const fn new() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
     }
 
-    for path in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(font) = FontArc::try_from_vec(bytes)
+    /// 获取与当前全局 CJK 字体代际匹配的缓存值；若字体未激活则严格返回 `None`。
+    pub fn get_or_build(
+        &self,
+        build: impl FnOnce(&dyn BitmapTextFont) -> Option<T>,
+    ) -> Option<Arc<T>> {
+        let (font_gen, font) = active_cjk_font_with_gen()?;
+        if let Ok(guard) = self.inner.read()
+            && let Some((cached_gen, ref cached)) = *guard
+            && cached_gen == font_gen
         {
-            // 确认该字体确实包含中文字符字形（避免命中仅含 ASCII 的字体）
-            if font.glyph_id('结').0 != 0 && font.glyph_id('实').0 != 0 {
-                return Some(font);
+            return Some(Arc::clone(cached));
+        }
+        let built = Arc::new(build(font.as_ref())?);
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = Some((font_gen, Arc::clone(&built)));
+        }
+        Some(built)
+    }
+}
+
+/// 测试辅助：串行化临时替换全局 CJK 字体并在闭包结束（含 panic）时自动恢复原字体与代际。
+#[doc(hidden)]
+pub fn with_scoped_cjk_font<R>(font: Option<Arc<dyn BitmapTextFont>>, f: impl FnOnce() -> R) -> R {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _serial = TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    struct RestoreGuard {
+        prev: Option<Arc<dyn BitmapTextFont>>,
+    }
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = ACTIVE_CJK_FONT.write() {
+                guard.generation = guard.generation.wrapping_add(1).max(1);
+                guard.font = self.prev.take();
             }
         }
     }
-    None
+
+    let prev = if let Ok(mut guard) = ACTIVE_CJK_FONT.write() {
+        guard.generation = guard.generation.wrapping_add(1).max(1);
+        std::mem::replace(&mut guard.font, font)
+    } else {
+        None
+    };
+    let _restore = RestoreGuard { prev };
+    f()
 }
 
 type TightGlyphBitmap = (Vec<f32>, usize, usize, Vec<(f32, f32)>);
 
-/// 将给定文本用 `font` 光栅化为紧致裁剪后的灰度覆盖图（值域 `[0.0, 1.0]`），
+/// 将给定文本用位图字体 `font` 光栅化为紧致裁剪后的灰度覆盖图（值域 `[0.0, 1.0]`），
 /// 返回 `(pixels, width, height, char_x_spans_in_tight_crop)`。
-fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<TightGlyphBitmap> {
-    let px_size = 36.0f32;
-    let scale = PxScale::from(px_size);
-    let scaled = font.as_scaled(scale);
-    let baseline = scaled.ascent().ceil() + 4.0;
-    let letter_spacing = px_size * 0.04;
-
-    let mut glyphs = Vec::new();
+fn rasterize_tight_glyph_bitmap(
+    font: &dyn BitmapTextFont,
+    label: &str,
+) -> Option<TightGlyphBitmap> {
+    let line_h = font.line_height().max(8) as f32;
+    let mut placed: Vec<(i32, i32, GlyphBitmap)> = Vec::new();
     let mut raw_char_bounds: Vec<(f32, f32)> = Vec::with_capacity(label.chars().count());
     let mut pen_x = 4.0f32;
+    let mut prev_ch: Option<char> = None;
+
     for ch in label.chars() {
-        let start_x = pen_x;
-        let gid = font.glyph_id(ch);
-        if gid.0 == 0 {
-            if ch.is_whitespace() {
-                pen_x += px_size * 0.30 + letter_spacing;
-                raw_char_bounds.push((start_x, pen_x));
-                continue;
-            }
-            return None;
+        if ch.is_whitespace() {
+            let start_x = pen_x;
+            let advance = if ch == '\u{3000}' {
+                line_h * 0.75
+            } else {
+                line_h * 0.33
+            };
+            pen_x += advance;
+            raw_char_bounds.push((start_x, pen_x));
+            prev_ch = Some(ch);
+            continue;
         }
-        let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-        let advance = scaled.h_advance(gid);
-        pen_x += advance + letter_spacing;
-        if let Some(outlined) = font.outline_glyph(g) {
-            let bounds = outlined.px_bounds();
-            raw_char_bounds.push((bounds.min.x, bounds.max.x));
-            glyphs.push(outlined);
-        } else {
-            raw_char_bounds.push((start_x, start_x + advance));
+        if let Some(prev) = prev_ch {
+            pen_x += f32::from(font.kerning(prev, ch));
         }
+        let bm = font.glyph_bitmap(ch)?;
+        let gx0 = pen_x.round() as i32;
+        let gy0 = 4 + i32::from(bm.y_offset);
+        let draw_w = bm.width as f32;
+        let advance = bm.advance_x.max(1) as f32;
+        raw_char_bounds.push((pen_x, pen_x + draw_w.max(advance)));
+        pen_x += advance;
+        placed.push((gx0, gy0, bm));
+        prev_ch = Some(ch);
     }
-    if glyphs.is_empty() {
+    if placed.is_empty() {
         return None;
     }
 
-    let canvas_w = (pen_x.ceil() as usize + 8).max(16);
-    let canvas_h = ((baseline - scaled.descent()).ceil() as usize + 8).max(16);
+    let mut box_min_x = i32::MAX;
+    let mut box_min_y = i32::MAX;
+    let mut box_max_x = i32::MIN;
+    let mut box_max_y = i32::MIN;
+    for (gx0, gy0, bm) in &placed {
+        box_min_x = box_min_x.min(*gx0);
+        box_min_y = box_min_y.min(*gy0);
+        box_max_x = box_max_x.max(*gx0 + bm.width as i32);
+        box_max_y = box_max_y.max(*gy0 + bm.height as i32);
+    }
+    let origin_x = box_min_x.min(0);
+    let origin_y = box_min_y.min(0);
+    let canvas_w = ((box_max_x - origin_x).max(1) as usize) + 4;
+    let canvas_h = ((box_max_y - origin_y).max(1) as usize) + 4;
     let mut buf = vec![0.0f32; canvas_w * canvas_h];
 
-    for outlined in glyphs {
-        let bounds = outlined.px_bounds();
-        let ox = bounds.min.x.floor() as i32;
-        let oy = bounds.min.y.floor() as i32;
-        outlined.draw(|gx, gy, cov| {
-            let px = ox + gx as i32;
+    for (gx0, gy0, bm) in placed {
+        let ox = gx0 - origin_x;
+        let oy = gy0 - origin_y;
+        for gy in 0..bm.height {
             let py = oy + gy as i32;
-            if px >= 0 && py >= 0 && (px as usize) < canvas_w && (py as usize) < canvas_h {
-                let idx = py as usize * canvas_w + px as usize;
-                buf[idx] = buf[idx].max(cov);
+            if py < 0 || (py as usize) >= canvas_h {
+                continue;
             }
-        });
+            let dst_row = py as usize * canvas_w;
+            let src_row = gy * bm.width;
+            for gx in 0..bm.width {
+                let px = ox + gx as i32;
+                if px < 0 || (px as usize) >= canvas_w {
+                    continue;
+                }
+                let cov = f32::from(bm.alpha[src_row + gx]) / 255.0;
+                let idx = dst_row + px as usize;
+                if cov > buf[idx] {
+                    buf[idx] = cov;
+                }
+            }
+        }
     }
 
     // 紧致裁剪至非零字形包围盒，确保缩放与留白完全无关
@@ -202,11 +436,12 @@ fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<TightGlyp
         }
     }
 
+    let shift_x = origin_x as f32 + min_x as f32;
     let char_spans: Vec<(f32, f32)> = raw_char_bounds
         .into_iter()
         .map(|(bx0, bx1)| {
-            let rel0 = (bx0 - min_x as f32).clamp(0.0, cw as f32);
-            let rel1 = (bx1 - min_x as f32).clamp(rel0, cw as f32);
+            let rel0 = (bx0 - shift_x).clamp(0.0, cw as f32);
+            let rel1 = (bx1 - shift_x).clamp(rel0, cw as f32);
             (rel0, rel1)
         })
         .collect();
@@ -217,7 +452,7 @@ fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<TightGlyp
 /// 将给定文本光栅化为紧致包围盒，双线性重采样至 `(target_w, target_h)`，
 /// 并执行零均值单位 L2 范数归一化，可直接传入 [`best_shift_zncc`]。
 pub fn rasterize_text_template(
-    font: &FontArc,
+    font: &dyn BitmapTextFont,
     label: &str,
     target_w: usize,
     target_h: usize,
@@ -634,7 +869,11 @@ fn scale_char_x_spans(raw_spans: &[(f32, f32)], cw: usize, target_w: usize) -> V
 
 impl TextTemplate {
     /// 按文本自身自然宽高比光栅化为高度 `target_h` 的归一化模板（兼容纯中文及中英数混排文本）。
-    pub fn rasterize(font: &FontArc, label: impl Into<String>, target_h: usize) -> Option<Self> {
+    pub fn rasterize(
+        font: &dyn BitmapTextFont,
+        label: impl Into<String>,
+        target_h: usize,
+    ) -> Option<Self> {
         if target_h < 4 {
             return None;
         }
@@ -661,7 +900,7 @@ impl TextTemplate {
 
     /// 按显式指定尺寸 `(target_w, target_h)` 光栅化归一化模板。
     pub fn rasterize_sized(
-        font: &FontArc,
+        font: &dyn BitmapTextFont,
         label: impl Into<String>,
         target_w: usize,
         target_h: usize,
@@ -727,15 +966,15 @@ pub struct ClosedVocabMatcher {
 }
 
 impl ClosedVocabMatcher {
-    /// 使用进程共享 CJK 字体（[`shared_cjk_font`]）和默认模板高度 `16px` 构建封闭词表匹配器。
+    /// 使用当前生效的原生 CJK 字体（[`active_cjk_font`]）和默认模板高度 `16px` 构建封闭词表匹配器。
     pub fn from_labels<S: AsRef<str>>(labels: &[S]) -> Option<Self> {
-        let font = shared_cjk_font()?;
-        Self::from_labels_with_font(font, labels, 16)
+        let font = active_cjk_font()?;
+        Self::from_labels_with_font(font.as_ref(), labels, 16)
     }
 
-    /// 使用显式指定的 `font` 与模板高度 `target_h` 构建封闭词表匹配器。
+    /// 使用显式指定的位图字体 `font` 与模板高度 `target_h` 构建封闭词表匹配器。
     pub fn from_labels_with_font<S: AsRef<str>>(
-        font: &FontArc,
+        font: &dyn BitmapTextFont,
         labels: &[S],
         target_h: usize,
     ) -> Option<Self> {
@@ -1076,16 +1315,23 @@ fn merge_char_x_span(
 
 type RecipeTitleMatcherCacheEntry = (Vec<String>, Arc<ClosedVocabMatcher>);
 
-static RECIPE_TITLE_MATCHER_CACHE: OnceLock<Mutex<VecDeque<RecipeTitleMatcherCacheEntry>>> =
-    OnceLock::new();
+struct RecipeTitleLruCache {
+    entries: Mutex<VecDeque<RecipeTitleMatcherCacheEntry>>,
+}
+
+static RECIPE_TITLE_MATCHER_CACHE: FontGenCache<RecipeTitleLruCache> = FontGenCache::new();
 
 fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedVocabMatcher>> {
-    if candidate_names.len() <= 1 || shared_cjk_font().is_none() {
+    if candidate_names.len() <= 1 {
         return None;
     }
-    let cache = RECIPE_TITLE_MATCHER_CACHE
-        .get_or_init(|| Mutex::new(VecDeque::with_capacity(RECIPE_TITLE_MATCHER_CACHE_CAPACITY)));
-    if let Ok(mut guard) = cache.lock()
+    let font = active_cjk_font()?;
+    let cache = RECIPE_TITLE_MATCHER_CACHE.get_or_build(|_| {
+        Some(RecipeTitleLruCache {
+            entries: Mutex::new(VecDeque::with_capacity(RECIPE_TITLE_MATCHER_CACHE_CAPACITY)),
+        })
+    })?;
+    if let Ok(mut guard) = cache.entries.lock()
         && let Some(pos) = guard
             .iter()
             .position(|(k, _)| k.as_slice() == candidate_names)
@@ -1096,13 +1342,13 @@ fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedV
         return Some(matcher);
     }
 
-    let built = ClosedVocabMatcher::from_labels(candidate_names)?;
+    let built = ClosedVocabMatcher::from_labels_with_font(font.as_ref(), candidate_names, 16)?;
     // 严格要求封闭词表中全部候选名均可光栅化，防止缺字导致只剩部分候选（甚至单候选 second=None）而误锁错配方
     if built.templates().len() != candidate_names.len() {
         return None;
     }
     let built = Arc::new(built);
-    if let Ok(mut guard) = cache.lock() {
+    if let Ok(mut guard) = cache.entries.lock() {
         if let Some(pos) = guard
             .iter()
             .position(|(k, _)| k.as_slice() == candidate_names)
@@ -1181,7 +1427,7 @@ pub fn match_recipe_title_in_frame(
     recipe_title_roi: NormalizedRect,
     candidate_names: &[String],
 ) -> Option<TextMatchResult> {
-    if candidate_names.len() <= 1 || shared_cjk_font().is_none() {
+    if candidate_names.len() <= 1 || !is_cjk_font_available() {
         return None;
     }
     let crop = extract_recipe_title_crop(frame, synthesis_window_rect, recipe_title_roi)?;
@@ -1189,66 +1435,243 @@ pub fn match_recipe_title_in_frame(
 }
 
 #[cfg(test)]
-mod tests {
-    use ab_glyph::{Font, PxScale, ScaleFont, point};
+pub(crate) mod test_font {
+    use ffprofile::GlyphBitmap;
     use image::{Rgba, RgbaImage};
 
-    use super::*;
+    use super::{BitmapTextFont, resample_bilinear};
 
-    fn render_label_on_panel(
-        font: &FontArc,
+    /// 纯内存确定性程序化位图字体（零外部字体文件依赖）：
+    /// 按 Unicode 标量值生成高区分度 20×20 抗锯齿多笔画图案，用于离线/CI 单元测试。
+    /// 私有区字符（`U+E000..=U+F8FF`）刻意返回缺失以支持缺字 fail-closed 测试。
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct SyntheticBitmapFont;
+
+    impl SyntheticBitmapFont {
+        const CELL_SIZE: usize = 20;
+
+        fn is_supported(ch: char) -> bool {
+            let code = ch as u32;
+            !ch.is_control() && !(0xE000..=0xF8FF).contains(&code)
+        }
+
+        fn hash64(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_seg(
+            buf: &mut [f32],
+            w: usize,
+            h: usize,
+            x0: f32,
+            y0: f32,
+            x1: f32,
+            y1: f32,
+            rad: f32,
+        ) {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len2 = (dx * dx + dy * dy).max(1e-5);
+            for y in 0..h {
+                let py = y as f32 + 0.5;
+                for x in 0..w {
+                    let px = x as f32 + 0.5;
+                    let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
+                    let dist = ((px - (x0 + t * dx)).powi(2) + (py - (y0 + t * dy)).powi(2)).sqrt();
+                    let cov = (rad + 0.6 - dist).clamp(0.0, 1.0);
+                    let idx = y * w + x;
+                    if cov > buf[idx] {
+                        buf[idx] = cov;
+                    }
+                }
+            }
+        }
+    }
+
+    impl BitmapTextFont for SyntheticBitmapFont {
+        fn source_label(&self) -> &str {
+            "synthetic-bitmap-font"
+        }
+
+        fn line_height(&self) -> u32 {
+            24
+        }
+
+        fn has_glyph(&self, ch: char) -> bool {
+            Self::is_supported(ch)
+        }
+
+        fn glyph_bitmap(&self, ch: char) -> Option<GlyphBitmap> {
+            if !Self::is_supported(ch) || ch.is_whitespace() {
+                return None;
+            }
+            if ch.is_ascii_digit() {
+                let bank = crate::font_bank::offline_font_bank();
+                if let Some(tmpl) = bank.regular.base_digits.iter().find(|t| t.ch == ch) {
+                    let h = Self::CELL_SIZE;
+                    let w = ((tmpl.w as f32 / crate::font_bank::CANON_H as f32) * h as f32)
+                        .round()
+                        .max(5.0) as usize;
+                    let resized =
+                        resample_bilinear(&tmpl.raw, tmpl.w, crate::font_bank::CANON_H, w, h);
+                    let alpha = resized
+                        .into_iter()
+                        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                        .collect();
+                    return Some(GlyphBitmap {
+                        codepoint: ch,
+                        width: w,
+                        height: h,
+                        advance_x: (w as i32) + 2,
+                        y_offset: 1,
+                        alpha,
+                    });
+                }
+            }
+
+            let is_narrow = ch.is_ascii();
+            let w = if is_narrow { 12 } else { Self::CELL_SIZE };
+            let h = Self::CELL_SIZE;
+            let mut buf = vec![0.0f32; w * h];
+            let mut seed = Self::hash64(
+                (ch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517c_c1b7_2722_0a95,
+            );
+
+            // 每个非数字字符绘制 5 条确定性独立笔画，确保互相关性低且自相关性 ~1.0
+            for stroke in 0..5 {
+                seed = Self::hash64(
+                    seed.wrapping_add((stroke as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                );
+                let x0 = 1.5 + ((seed & 0xFF) as f32 / 255.0) * (w as f32 - 3.0);
+                let y0 = 1.5 + (((seed >> 8) & 0xFF) as f32 / 255.0) * (h as f32 - 3.0);
+                let x1 = 1.5 + (((seed >> 16) & 0xFF) as f32 / 255.0) * (w as f32 - 3.0);
+                let y1 = 1.5 + (((seed >> 24) & 0xFF) as f32 / 255.0) * (h as f32 - 3.0);
+                Self::draw_seg(&mut buf, w, h, x0, y0, x1, y1, 1.15);
+            }
+            // 保证字符上下左右都有清晰支点，避免紧致裁剪尺寸漂移
+            Self::draw_seg(&mut buf, w, h, 2.0, 2.0, 3.5, 2.0, 0.9);
+            Self::draw_seg(
+                &mut buf,
+                w,
+                h,
+                w as f32 - 3.5,
+                h as f32 - 2.0,
+                w as f32 - 2.0,
+                h as f32 - 2.0,
+                0.9,
+            );
+
+            let alpha = buf
+                .into_iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            Some(GlyphBitmap {
+                codepoint: ch,
+                width: w,
+                height: h,
+                advance_x: (w as i32) + 1,
+                y_offset: 1,
+                alpha,
+            })
+        }
+    }
+
+    /// 用任意 [`BitmapTextFont`] 在暗底面板上渲染文本（用于单测合成截图，完全无外部字体依赖）。
+    pub fn render_label_on_panel(
+        font: &dyn BitmapTextFont,
         label: &str,
         px_size: f32,
         bg: Rgba<u8>,
         fg: Rgba<u8>,
     ) -> RgbaImage {
-        let scale = PxScale::from(px_size);
-        let scaled = font.as_scaled(scale);
-        let baseline = scaled.ascent().ceil() + 8.0;
-        let letter_spacing = px_size * 0.04;
+        let base_line_h = font.line_height().max(8) as f32;
+        let scale = (px_size / base_line_h).clamp(0.35, 3.0);
+        let pad_x = 10usize;
+        let pad_y = 8usize;
 
-        let mut pen_x = 10.0f32;
-        let mut glyphs = Vec::new();
+        let mut items: Vec<(usize, usize, i32, Vec<f32>)> = Vec::new();
+        let mut pen_x = 0.0f32;
+        let mut max_h = (px_size.ceil() as usize).max(12);
+        let mut prev_ch: Option<char> = None;
+
         for ch in label.chars() {
-            let gid = font.glyph_id(ch);
-            let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-            pen_x += scaled.h_advance(gid) + letter_spacing;
-            if let Some(outlined) = font.outline_glyph(g) {
-                glyphs.push(outlined);
+            if ch.is_whitespace() {
+                let adv = if ch == '\u{3000}' {
+                    px_size * 0.85
+                } else {
+                    px_size * 0.35
+                };
+                pen_x += adv;
+                prev_ch = Some(ch);
+                continue;
             }
+            if let Some(prev) = prev_ch {
+                pen_x += f32::from(font.kerning(prev, ch)) * scale;
+            }
+            let Some(bm) = font.glyph_bitmap(ch) else {
+                continue;
+            };
+            let dw = ((bm.width as f32) * scale).round().max(2.0) as usize;
+            let dh = ((bm.height as f32) * scale).round().max(2.0) as usize;
+            let src: Vec<f32> = bm.alpha.iter().map(|&a| f32::from(a) / 255.0).collect();
+            let resized = resample_bilinear(&src, bm.width, bm.height, dw, dh);
+            let y_off = (f32::from(bm.y_offset) * scale).round() as i32;
+            max_h = max_h.max((y_off.max(0) as usize) + dh);
+            items.push((pen_x.round().max(0.0) as usize, dw, y_off, resized));
+            pen_x += (bm.advance_x.max(1) as f32) * scale;
+            prev_ch = Some(ch);
         }
-        let w = (pen_x.ceil() as u32 + 12).max(24);
-        let h = ((baseline - scaled.descent()).ceil() as u32 + 10).max(20);
+
+        let w = (pen_x.ceil() as usize + pad_x * 2).max(24) as u32;
+        let h = (max_h + pad_y * 2).max(20) as u32;
         let mut img = RgbaImage::from_pixel(w, h, bg);
-        for outlined in glyphs {
-            let bounds = outlined.px_bounds();
-            let ox = bounds.min.x.floor() as i32;
-            let oy = bounds.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let x = ox + gx as i32;
-                let y = oy + gy as i32;
-                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    let px = img.get_pixel_mut(x as u32, y as u32);
-                    let a = cov.clamp(0.0, 1.0);
+        for (gx0, dw, y_off, buf) in items {
+            let dh = buf.len() / dw.max(1);
+            for dy in 0..dh {
+                let py = pad_y as i32 + y_off + dy as i32;
+                if py < 0 || (py as u32) >= h {
+                    continue;
+                }
+                for dx in 0..dw {
+                    let px = pad_x + gx0 + dx;
+                    if (px as u32) >= w {
+                        continue;
+                    }
+                    let a = buf[dy * dw + dx].clamp(0.0, 1.0);
+                    if a <= 0.01 {
+                        continue;
+                    }
+                    let dst = img.get_pixel_mut(px as u32, py as u32);
                     for c in 0..3 {
-                        let blended = f32::from(px[c]) * (1.0 - a) + f32::from(fg[c]) * a;
-                        px[c] = blended.round().clamp(0.0, 255.0) as u8;
+                        let blended = f32::from(dst[c]) * (1.0 - a) + f32::from(fg[c]) * a;
+                        dst[c] = blended.round().clamp(0.0, 255.0) as u8;
                     }
                 }
-            });
+            }
         }
         img
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{Rgba, RgbaImage};
+
+    use super::test_font::{SyntheticBitmapFont, render_label_on_panel};
+    use super::*;
 
     #[test]
     fn zncc_exact_shifted_and_mismatched_templates() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
+        let font = SyntheticBitmapFont;
         let t_a =
-            rasterize_text_template(font, "星际合金加工", 96, 16).expect("rasterize template A");
+            rasterize_text_template(&font, "星际合金加工", 96, 16).expect("rasterize template A");
         let t_b =
-            rasterize_text_template(font, "精密零件组装", 96, 16).expect("rasterize template B");
+            rasterize_text_template(&font, "精密零件组装", 96, 16).expect("rasterize template B");
 
         let exact = best_shift_zncc(&t_a, &t_a, 96, 16);
         assert!(exact > 0.99, "self ZNCC should be ~1.0, got {exact}");
@@ -1275,112 +1698,111 @@ mod tests {
 
     #[test]
     fn closed_vocab_matcher_identifies_cjk_and_mixed_labels_on_tinted_dark_panels() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
-        let vocab = [
-            "精密零件加工",
-            "耐热合金精炼",
-            "高纯度能源封装",
-            "工具阶段 1",
-            "工具阶段 2",
-            "研究数据达标",
-        ];
-        let matcher = ClosedVocabMatcher::from_labels(&vocab).expect("build matcher");
-        assert_eq!(matcher.templates().len(), vocab.len());
+        let font: Arc<dyn BitmapTextFont> = Arc::new(SyntheticBitmapFont);
+        with_scoped_cjk_font(Some(Arc::clone(&font)), || {
+            let vocab = [
+                "精密零件加工",
+                "耐热合金精炼",
+                "高纯度能源封装",
+                "工具阶段 1",
+                "工具阶段 2",
+                "研究数据达标",
+            ];
+            let matcher = ClosedVocabMatcher::from_labels(&vocab).expect("build matcher");
+            assert_eq!(matcher.templates().len(), vocab.len());
 
-        // 测试中性暗灰白字、深蓝底亮红字、深灰底亮金字
-        let cases = [
-            (
-                0,
-                22.0f32,
-                Rgba([38, 38, 42, 255]),
-                Rgba([238, 240, 244, 255]),
-            ),
-            (
-                2,
-                18.0f32,
-                Rgba([26, 40, 66, 255]),
-                Rgba([248, 72, 72, 255]),
-            ),
-            (
-                3,
-                24.0f32,
-                Rgba([34, 38, 46, 255]),
-                Rgba([252, 218, 74, 255]),
-            ),
-            (
-                4,
-                24.0f32,
-                Rgba([34, 38, 46, 255]),
-                Rgba([88, 236, 128, 255]),
-            ),
-            (
-                5,
-                20.0f32,
-                Rgba([30, 44, 70, 255]),
-                Rgba([240, 244, 248, 255]),
-            ),
-        ];
+            // 测试中性暗灰白字、深蓝底亮红字、深灰底亮金字
+            let cases = [
+                (
+                    0,
+                    22.0f32,
+                    Rgba([38, 38, 42, 255]),
+                    Rgba([238, 240, 244, 255]),
+                ),
+                (
+                    2,
+                    18.0f32,
+                    Rgba([26, 40, 66, 255]),
+                    Rgba([248, 72, 72, 255]),
+                ),
+                (
+                    3,
+                    24.0f32,
+                    Rgba([34, 38, 46, 255]),
+                    Rgba([252, 218, 74, 255]),
+                ),
+                (
+                    4,
+                    24.0f32,
+                    Rgba([34, 38, 46, 255]),
+                    Rgba([88, 236, 128, 255]),
+                ),
+                (
+                    5,
+                    20.0f32,
+                    Rgba([30, 44, 70, 255]),
+                    Rgba([240, 244, 248, 255]),
+                ),
+            ];
 
-        for (expected_idx, px_size, bg, fg) in cases {
-            let roi = render_label_on_panel(font, vocab[expected_idx], px_size, bg, fg);
-            let res = matcher
-                .match_dark_panel_roi(&roi)
-                .unwrap_or_else(|| panic!("match failed for {}", vocab[expected_idx]));
-            assert_eq!(
-                res.best.index,
-                expected_idx,
-                "expected {}, got {} (score={:.3}, margin={:.3})",
-                vocab[expected_idx],
-                res.best.label,
-                res.best.score,
-                res.margin()
-            );
-            assert!(
-                res.best.score >= 0.72,
-                "score too low for {}: {:.3}",
-                vocab[expected_idx],
-                res.best.score
-            );
-            assert!(
-                res.margin() >= 0.08,
-                "margin too small for {}: {:.3}",
-                vocab[expected_idx],
-                res.margin()
-            );
-        }
+            for (expected_idx, px_size, bg, fg) in cases {
+                let roi =
+                    render_label_on_panel(font.as_ref(), vocab[expected_idx], px_size, bg, fg);
+                let res = matcher
+                    .match_dark_panel_roi(&roi)
+                    .unwrap_or_else(|| panic!("match failed for {}", vocab[expected_idx]));
+                assert_eq!(
+                    res.best.index,
+                    expected_idx,
+                    "expected {}, got {} (score={:.3}, margin={:.3})",
+                    vocab[expected_idx],
+                    res.best.label,
+                    res.best.score,
+                    res.margin()
+                );
+                assert!(
+                    res.best.score >= 0.72,
+                    "score too low for {}: {:.3}",
+                    vocab[expected_idx],
+                    res.best.score
+                );
+                assert!(
+                    res.margin() >= 0.08,
+                    "margin too small for {}: {:.3}",
+                    vocab[expected_idx],
+                    res.margin()
+                );
+            }
 
-        // 空白暗底面板应安全返回 None
-        let blank = RgbaImage::from_pixel(120, 28, Rgba([36, 36, 40, 255]));
-        assert!(matcher.match_dark_panel_roi(&blank).is_none());
+            // 空白暗底面板应安全返回 None
+            let blank = RgbaImage::from_pixel(120, 28, Rgba([36, 36, 40, 255]));
+            assert!(matcher.match_dark_panel_roi(&blank).is_none());
+        });
     }
 
     #[test]
     fn recipe_title_cropper_bridges_fullwidth_space_and_rejects_far_right_step_badge() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
+        let font = SyntheticBitmapFont;
         let bg = Rgba([48, 48, 50, 255]);
         let fg = Rgba([238, 225, 197, 255]);
 
         // 1. 全角空格 `\u{3000}` 桥接测试：默认 0.95*line_h 会截断，而 1.8*line_h 完整保留全串
         let spaced_title = "管弦乐琴乐谱：高贝扎四天王之战\u{3000}～禁断的记忆～";
-        let roi = render_label_on_panel(font, spaced_title, 20.0, bg, fg);
+        let roi = render_label_on_panel(&font, spaced_title, 20.0, bg, fg);
         let default_crop = extract_dark_panel_text_crop(&roi).expect("default crop");
         let bridged_crop =
             extract_dark_panel_text_crop_with_gap(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
                 .expect("bridged crop");
         assert!(
-            bridged_crop.width > default_crop.width + 60,
+            bridged_crop.width > default_crop.width + 40,
             "1.8*line_h must bridge full-width space (bridged_w={} vs default_w={})",
             bridged_crop.width,
             default_crop.width
         );
 
         // 2. 右侧远端「工次」/ `#54` 角标（间距 > 4 * line_h）必须被拒绝，不污染标题裁剪宽度
-        let title_img = render_label_on_panel(font, "损毁的水道部件", 20.0, bg, fg);
-        let badge_img = render_label_on_panel(font, "#54", 18.0, bg, Rgba([248, 220, 120, 255]));
+        let title_img = render_label_on_panel(&font, "损毁的水道部件", 20.0, bg, fg);
+        let badge_img = render_label_on_panel(&font, "#54", 18.0, bg, Rgba([248, 220, 120, 255]));
         let gap_px = 110u32; // > 5 * line_h
         let combined_w = title_img.width() + gap_px + badge_img.width();
         let combined_h = title_img.height().max(badge_img.height());
@@ -1409,86 +1831,226 @@ mod tests {
 
     #[test]
     fn hybrid_diff_span_zncc_resolves_cosmic_one_char_diff_triples_and_respects_gates() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
-        let bg = Rgba([48, 48, 50, 255]);
-        let fg = Rgba([238, 225, 197, 255]);
+        let font: Arc<dyn BitmapTextFont> = Arc::new(SyntheticBitmapFont);
+        with_scoped_cjk_font(Some(Arc::clone(&font)), || {
+            let bg = Rgba([48, 48, 50, 255]);
+            let fg = Rgba([238, 225, 197, 255]);
 
-        let triples: [&[&str]; 3] = [
-            &[
-                "宇宙探索用的名匠药",
-                "宇宙探索用的巨匠药",
-                "宇宙探索用的魔匠药",
-            ],
-            &["特定用途的合金块", "特定用途的合金板", "特定用途的合金锭"],
-            &[
-                "宇宙探索用的红滴糖",
-                "宇宙探索用的绿滴糖",
-                "宇宙探索用的黄滴糖",
-            ],
-        ];
+            let triples: [&[&str]; 3] = [
+                &[
+                    "宇宙探索用的名匠药",
+                    "宇宙探索用的巨匠药",
+                    "宇宙探索用的魔匠药",
+                ],
+                &["特定用途的合金块", "特定用途的合金板", "特定用途的合金锭"],
+                &[
+                    "宇宙探索用的红滴糖",
+                    "宇宙探索用的绿滴糖",
+                    "宇宙探索用的黄滴糖",
+                ],
+            ];
 
-        for triple in triples {
-            let candidates: Vec<String> = triple.iter().map(|s| (*s).to_string()).collect();
-            let matcher = ClosedVocabMatcher::from_labels(&candidates).expect("build matcher");
-            for px_size in [14.0f32, 21.0f32] {
-                for (expected_idx, &label) in triple.iter().enumerate() {
-                    let roi = render_label_on_panel(font, label, px_size, bg, fg);
-                    let crop =
-                        extract_dark_panel_text_crop_with_gap(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
-                            .expect("extract crop");
-                    let res = matcher
-                        .match_crop_hybrid(&crop)
-                        .unwrap_or_else(|| panic!("hybrid match failed for {label} @ {px_size}px"));
-                    assert_eq!(
-                        res.best.index,
-                        expected_idx,
-                        "expected {label} @ {px_size}px, got {} (score={:.3}, margin={:.3})",
-                        res.best.label,
-                        res.best.score,
-                        res.margin()
-                    );
-                    assert!(
-                        res.best.score >= 0.70 && res.margin() >= 0.08,
-                        "weak hybrid separation for {label} @ {px_size}px: score={:.3}, margin={:.3}",
-                        res.best.score,
-                        res.margin()
-                    );
+            for triple in triples {
+                let candidates: Vec<String> = triple.iter().map(|s| (*s).to_string()).collect();
+                let matcher = ClosedVocabMatcher::from_labels(&candidates).expect("build matcher");
+                for px_size in [16.0f32, 22.0f32] {
+                    for (expected_idx, &label) in triple.iter().enumerate() {
+                        let roi = render_label_on_panel(font.as_ref(), label, px_size, bg, fg);
+                        let crop = extract_dark_panel_text_crop_with_gap(
+                            &roi,
+                            RECIPE_TITLE_INTER_GAP_RATIO,
+                        )
+                        .expect("extract crop");
+                        let res = matcher.match_crop_hybrid(&crop).unwrap_or_else(|| {
+                            panic!("hybrid match failed for {label} @ {px_size}px")
+                        });
+                        assert_eq!(
+                            res.best.index,
+                            expected_idx,
+                            "expected {label} @ {px_size}px, got {} (score={:.3}, margin={:.3})",
+                            res.best.label,
+                            res.best.score,
+                            res.margin()
+                        );
+                        assert!(
+                            res.best.score >= 0.70 && res.margin() >= 0.08,
+                            "weak hybrid separation for {label} @ {px_size}px: score={:.3}, margin={:.3}",
+                            res.best.score,
+                            res.margin()
+                        );
 
-                    // 走有界 LRU 缓存入口同样精确命中（且单候选直接返回 None）
-                    let cached_res = match_recipe_title_candidates(&crop, &candidates)
-                        .expect("cached recipe title match");
-                    assert_eq!(cached_res.best.label, label);
-                    assert!(match_recipe_title_candidates(&crop, &candidates[..1]).is_none());
+                        // 走有界 LRU 缓存入口同样精确命中（且单候选直接返回 None）
+                        let cached_res = match_recipe_title_candidates(&crop, &candidates)
+                            .expect("cached recipe title match");
+                        assert_eq!(cached_res.best.label, label);
+                        assert!(match_recipe_title_candidates(&crop, &candidates[..1]).is_none());
+                    }
                 }
             }
-        }
 
-        // 过矮裁剪图（height < 6px）必须安全返回 None
-        let tiny_crop = TextForegroundCrop {
-            pixels: vec![1.0; 40 * 5],
-            width: 40,
-            height: 5,
+            // 过矮裁剪图（height < 6px）必须安全返回 None
+            let tiny_crop = TextForegroundCrop {
+                pixels: vec![1.0; 40 * 5],
+                width: 40,
+                height: 5,
+            };
+            let cands = vec![
+                "宇宙探索用的名匠药".to_string(),
+                "宇宙探索用的巨匠药".to_string(),
+            ];
+            assert!(match_recipe_title_candidates(&tiny_crop, &cands).is_none());
+
+            // 若封闭词表中有候选包含字体缺失字形（如 PUA 字符），绝不可构建残缺单候选词表并误锁另一候选
+            let valid_roi =
+                render_label_on_panel(font.as_ref(), "宇宙探索用的名匠药", 20.0, bg, fg);
+            let valid_crop =
+                extract_dark_panel_text_crop_with_gap(&valid_roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                    .expect("extract valid crop");
+            let incomplete_cands = vec![
+                "宇宙探索用的名匠药".to_string(),
+                "缺失字形\u{E000}配方".to_string(),
+            ];
+            assert!(
+                match_recipe_title_candidates(&valid_crop, &incomplete_cands).is_none(),
+                "incomplete closed vocab with unrasterizable glyph must safely return None"
+            );
+        });
+    }
+
+    #[test]
+    fn font_gen_cache_is_fail_closed_when_unloaded_and_rebuilds_on_activation() {
+        let cache: FontGenCache<String> = FontGenCache::new();
+        with_scoped_cjk_font(None, || {
+            let status = cjk_font_status();
+            assert!(!status.available);
+            assert!(!is_cjk_font_available());
+            assert_eq!(status.warning.as_deref(), Some(MISSING_CJK_FONT_WARNING_CN));
+            assert!(
+                cache
+                    .get_or_build(|f| Some(f.source_label().to_string()))
+                    .is_none()
+            );
+            assert!(ClosedVocabMatcher::from_labels(&["改革", "崇敬"]).is_none());
+        });
+
+        let synth: Arc<dyn BitmapTextFont> = Arc::new(SyntheticBitmapFont);
+        with_scoped_cjk_font(Some(synth), || {
+            let status = cjk_font_status();
+            assert!(status.available);
+            assert!(is_cjk_font_available());
+            assert!(status.warning.is_none());
+            let built = cache
+                .get_or_build(|f| Some(f.source_label().to_string()))
+                .expect("cache rebuilds once font activates");
+            assert_eq!(built.as_str(), "synthetic-bitmap-font");
+        });
+
+        // 卸载后立即重新 fail-closed，绝不返回旧代际缓存
+        with_scoped_cjk_font(None, || {
+            assert!(
+                cache
+                    .get_or_build(|f| Some(f.source_label().to_string()))
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn real_cn_chn_axis_180_vs_360_zncc_regression_when_env_set() {
+        let Some(dir) = std::env::var_os("ICEXIV_FFXIV_SQPACK_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            return;
         };
-        let cands = vec![
-            "宇宙探索用的名匠药".to_string(),
-            "宇宙探索用的巨匠药".to_string(),
-        ];
-        assert!(match_recipe_title_candidates(&tiny_crop, &cands).is_none());
+        let reader = Arc::new(SqPackReader::open(&dir).expect("open real SqPack"));
+        let font_180 = NativeCjkFont::open_fdt(&reader, "common/font/ChnAXIS_180.fdt")
+            .expect("open ChnAXIS_180.fdt");
+        let font_360 = NativeCjkFont::open_fdt(&reader, "common/font/ChnAXIS_360.fdt")
+            .expect("open ChnAXIS_360.fdt");
+        assert!(has_required_cjk_glyphs(&font_180));
+        assert!(has_required_cjk_glyphs(&font_360));
 
-        // 若封闭词表中有候选包含字体缺失字形（如 PUA 字符），绝不可构建残缺单候选词表并误锁另一候选
-        let valid_roi = render_label_on_panel(font, "宇宙探索用的名匠药", 20.0, bg, fg);
-        let valid_crop =
-            extract_dark_panel_text_crop_with_gap(&valid_roi, RECIPE_TITLE_INTER_GAP_RATIO)
-                .expect("extract valid crop");
-        let incomplete_cands = vec![
-            "宇宙探索用的名匠药".to_string(),
-            "缺失字形\u{E000}配方".to_string(),
+        let bg = Rgba([38, 38, 42, 255]);
+        let fg = Rgba([238, 240, 244, 255]);
+        let buff_vocab = [
+            "改革",
+            "崇敬",
+            "阔步",
+            "俭约",
+            "长期俭约",
+            "内静",
+            "掌握",
+            "最终确认",
+            "宇宙稳手",
         ];
-        assert!(
-            match_recipe_title_candidates(&valid_crop, &incomplete_cands).is_none(),
-            "incomplete closed vocab with unrasterizable glyph must safely return None"
-        );
+        let recipe_triple = [
+            "宇宙探索用的名匠药",
+            "宇宙探索用的巨匠药",
+            "宇宙探索用的魔匠药",
+        ];
+
+        // 跨字号对照测试：分别用 180 模板与 360 模板匹配 18pt(100%/150%) 与 36pt(200%) 渲染文本
+        for (tmpl_name, tmpl_font) in [("ChnAXIS_180", &font_180), ("ChnAXIS_360", &font_360)] {
+            let buff_matcher =
+                ClosedVocabMatcher::from_labels_with_font(tmpl_font, &buff_vocab, 16)
+                    .expect("build buff matcher");
+            let recipe_matcher =
+                ClosedVocabMatcher::from_labels_with_font(tmpl_font, &recipe_triple, 16)
+                    .expect("build recipe matcher");
+
+            let mut min_buff_score = 1.0f32;
+            let mut min_buff_margin = 1.0f32;
+            let mut worst_buff = String::new();
+            let mut min_recipe_score = 1.0f32;
+            let mut min_recipe_margin = 1.0f32;
+            for (src_name, src_font, px) in [
+                ("180@24", &font_180, 24.0f32),
+                ("180@18", &font_180, 18.0f32),
+                ("360@48", &font_360, 48.0f32),
+                ("360@36", &font_360, 36.0f32),
+            ] {
+                for (idx, &label) in buff_vocab.iter().enumerate() {
+                    let roi = render_label_on_panel(src_font, label, px, bg, fg);
+                    let res = buff_matcher.match_dark_panel_roi(&roi).unwrap_or_else(|| {
+                        panic!("{tmpl_name} failed on buff {label} @ {src_name}")
+                    });
+                    assert_eq!(
+                        res.best.index, idx,
+                        "{tmpl_name} misclassified {label} @ {src_name} as {}",
+                        res.best.label
+                    );
+                    if res.best.score < min_buff_score {
+                        min_buff_score = res.best.score;
+                        worst_buff = format!("{label}@{src_name}");
+                    }
+                    min_buff_margin = min_buff_margin.min(res.margin());
+                }
+                for (idx, &label) in recipe_triple.iter().enumerate() {
+                    let roi = render_label_on_panel(src_font, label, px, bg, fg);
+                    let res = recipe_matcher
+                        .match_dark_panel_roi_hybrid(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                        .unwrap_or_else(|| {
+                            panic!("{tmpl_name} failed on recipe {label} @ {src_name}")
+                        });
+                    assert_eq!(
+                        res.best.index, idx,
+                        "{tmpl_name} misclassified recipe {label} @ {src_name} as {}",
+                        res.best.label
+                    );
+                    min_recipe_score = min_recipe_score.min(res.best.score);
+                    min_recipe_margin = min_recipe_margin.min(res.margin());
+                }
+            }
+            eprintln!(
+                "{tmpl_name}: min_buff_score={min_buff_score:.4} ({worst_buff}), min_buff_margin={min_buff_margin:.4}, min_recipe_score={min_recipe_score:.4}, min_recipe_margin={min_recipe_margin:.4}, loaded_sheets={}/{}",
+                tmpl_font.atlas().loaded_sheet_count(),
+                tmpl_font.atlas().fdt().sheet_count(),
+            );
+            assert!(
+                min_buff_score >= 0.58 && min_buff_margin >= 0.15,
+                "{tmpl_name} weak buff match: score={min_buff_score:.4}, margin={min_buff_margin:.4}"
+            );
+        }
     }
 }

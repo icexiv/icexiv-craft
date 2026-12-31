@@ -1,3 +1,5 @@
+mod common;
+
 use craft_sim::{DoHJob, ExpertAction as Action};
 use ffprofile::{
     ControlDat, ControlMode, FfxivProfileSnapshot, FileTimestamps, GeometryCalibration, PixelRect,
@@ -10,10 +12,10 @@ use image::{Rgba, RgbaImage, imageops};
 use vision::font_bank::{CANON_H, FamilyBank, GlyphTemplate};
 use vision::{
     ActionDispatch, BuffSlotLayout, CraftingBuffKind, DigitFontFamily, DigitReadMode,
-    HotbarGcdConfig, HotbarGcdDetector, HotbarGcdSlot, ObservedBuffSlot, ObservedCraftingBuffs,
-    SkillDispatchTable, SynthesisBuffReader, SynthesisFrameReader, SynthesisWindowRois,
-    WindowCalibration, action_binding_id, measure_slot_inner_mean_v, offline_font_bank,
-    read_uint_with_bank, read_uint_with_family, resample_bilinear, shared_cjk_font,
+    HotbarGcdConfig, HotbarGcdDetector, HotbarGcdSlot, SkillDispatchTable, SynthesisBuffReader,
+    SynthesisFrameReader, SynthesisWindowRois, WindowCalibration, action_binding_id,
+    measure_slot_inner_mean_v, offline_font_bank, read_uint_with_bank, read_uint_with_family,
+    resample_bilinear, with_scoped_cjk_font,
 };
 
 fn find_glyph(bank: &FamilyBank, ch: char) -> &GlyphTemplate {
@@ -250,39 +252,12 @@ fn widened_step_count_roi_reads_55_and_exposes_step_alternatives() {
 }
 
 fn render_cjk_label(text: &str, px_size: f32, fg: Rgba<u8>) -> Option<RgbaImage> {
-    use ab_glyph::{Font, PxScale, ScaleFont, point};
-    let font = shared_cjk_font()?;
-    let scale = PxScale::from(px_size);
-    let scaled = font.as_scaled(scale);
-    let mut glyphs = Vec::new();
-    let mut pen_x = 2.0f32;
-    let baseline = scaled.ascent().ceil() + 2.0;
-    for ch in text.chars() {
-        let gid = font.glyph_id(ch);
-        let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-        pen_x += scaled.h_advance(gid);
-        glyphs.push(g);
-    }
-    let w = (pen_x.ceil() as u32 + 4).max(8);
-    let h = ((scaled.ascent() - scaled.descent()).ceil() as u32 + 4).max(8);
-    let mut img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
-    for g in glyphs {
-        if let Some(outlined) = font.outline_glyph(g) {
-            let b = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let x = (b.min.x as i32) + (gx as i32);
-                let y = (b.min.y as i32) + (gy as i32);
-                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let cur = img.get_pixel(x as u32, y as u32);
-                    if a > cur[3] {
-                        img.put_pixel(x as u32, y as u32, Rgba([fg[0], fg[1], fg[2], a]));
-                    }
-                }
-            });
-        }
-    }
-    Some(img)
+    Some(common::render_transparent_text(
+        &common::SyntheticBitmapFont,
+        text,
+        px_size,
+        fg,
+    ))
 }
 
 /// 在合成 `Synthesis` Buff 面板中渲染「内静」图标（左侧亮白工匠帽 + 右上右倾斜体白字黑描边层数 + 右侧中文「内静」）
@@ -434,97 +409,69 @@ fn render_synthetic_inner_quiet_panel(
 /// 且其他无关不确定槽位绝不惩罚干净「内静」读数的自愈置信度。
 #[test]
 fn italic_inner_quiet_8_ocr_over_bright_hat_and_unpenalized_self_heal_confidence() {
-    if shared_cjk_font().is_none() {
-        // 无系统 CJK 字体时直接验证 `ObservedCraftingBuffs` 自愈置信度语义不变量
-        let mut buffs = ObservedCraftingBuffs {
-            unrecognized_slots: 2,
-            confidence: 0.78,
-            ..Default::default()
-        };
-        buffs.apply_slot(ObservedBuffSlot {
-            row: 0,
-            col: 0,
-            kind: CraftingBuffKind::InnerQuiet,
-            label_cn: "内静".to_string(),
-            value: Some(8),
-            name_score: 0.80,
-            value_confidence: 0.86,
-            layout: BuffSlotLayout::default_at(0, 0),
-        });
-        assert!(
-            !buffs.is_high_confidence(),
-            "存在未识别槽时整面板覆写仍须保守返回 false"
-        );
-        assert!(buffs.has_confident_inner_quiet());
-        let iq_conf = buffs.inner_quiet_self_heal_confidence().unwrap();
-        assert!(
-            iq_conf >= 0.80,
-            "内静单槽自愈置信度不应受其他槽惩罚: {iq_conf}"
-        );
-        return;
-    }
+    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
+        for scale in [1.00f32, 1.10, 1.38] {
+            let (img, cal) = render_synthetic_inner_quiet_panel(scale, 8, false);
+            let buffs = SynthesisBuffReader
+                .read_calibrated(&img, &cal)
+                .expect("must read synthetic IQ 8 panel");
+            assert_eq!(
+                buffs.inner_quiet, 8,
+                "italic InnerQuiet 8 over bright hat failed at scale={scale}: {buffs:?}"
+            );
+            assert!(
+                buffs.is_high_confidence(),
+                "clean IQ 8 panel must be high confidence at scale={scale}: {buffs:?}"
+            );
+            assert!(
+                buffs.has_confident_inner_quiet(),
+                "clean IQ 8 must satisfy has_confident_inner_quiet at scale={scale}"
+            );
+            let iq_slot = buffs
+                .slots
+                .iter()
+                .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
+                .expect("IQ slot present");
+            assert!(
+                iq_slot.value_confidence >= 0.72,
+                "IQ 8 value_confidence too low at scale={scale}: {:.3}",
+                iq_slot.value_confidence
+            );
+        }
 
-    for scale in [1.00f32, 1.10, 1.38] {
-        let (img, cal) = render_synthetic_inner_quiet_panel(scale, 8, false);
-        let buffs = SynthesisBuffReader
-            .read_calibrated(&img, &cal)
-            .expect("must read synthetic IQ 8 panel");
-        assert_eq!(
-            buffs.inner_quiet, 8,
-            "italic InnerQuiet 8 over bright hat failed at scale={scale}: {buffs:?}"
-        );
-        assert!(
-            buffs.is_high_confidence(),
-            "clean IQ 8 panel must be high confidence at scale={scale}: {buffs:?}"
-        );
-        assert!(
-            buffs.has_confident_inner_quiet(),
-            "clean IQ 8 must satisfy has_confident_inner_quiet at scale={scale}"
-        );
-        let iq_slot = buffs
-            .slots
-            .iter()
-            .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
-            .expect("IQ slot present");
-        assert!(
-            iq_slot.value_confidence >= 0.72,
-            "IQ 8 value_confidence too low at scale={scale}: {:.3}",
-            iq_slot.value_confidence
-        );
-    }
+        // 确认两位数 `10` 与其他代表层数（`1`, `5`, `9`, `10`）在亮帽背景下同样零回归
+        for stack in [1u8, 5, 8, 9, 10] {
+            let (img, cal) = render_synthetic_inner_quiet_panel(1.38, stack, false);
+            let buffs = SynthesisBuffReader
+                .read_calibrated(&img, &cal)
+                .unwrap_or_else(|| panic!("must read synthetic IQ {stack} panel"));
+            assert_eq!(
+                buffs.inner_quiet, stack,
+                "italic InnerQuiet {stack} over bright hat failed: {buffs:?}"
+            );
+        }
 
-    // 确认两位数 `10` 与其他代表层数（`1`, `5`, `9`, `10`）在亮帽背景下同样零回归
-    for stack in [1u8, 5, 8, 9, 10] {
-        let (img, cal) = render_synthetic_inner_quiet_panel(1.38, stack, false);
-        let buffs = SynthesisBuffReader
-            .read_calibrated(&img, &cal)
-            .unwrap_or_else(|| panic!("must read synthetic IQ {stack} panel"));
-        assert_eq!(
-            buffs.inner_quiet, stack,
-            "italic InnerQuiet {stack} over bright hat failed: {buffs:?}"
+        // 同时存在一个无关未识别噪声槽：整面板 `is_high_confidence()` 保持 false（防盲清其余 Buff），
+        // 但干净读出的 `InnerQuiet 8` 自愈置信度绝不被拉低！
+        let (img_noisy, cal_noisy) = render_synthetic_inner_quiet_panel(1.38, 8, true);
+        let noisy_buffs = SynthesisBuffReader
+            .read_calibrated(&img_noisy, &cal_noisy)
+            .expect("must read IQ 8 panel with unrelated uncertain slot");
+        assert_eq!(noisy_buffs.inner_quiet, 8);
+        assert!(noisy_buffs.unrecognized_slots >= 1);
+        assert!(
+            !noisy_buffs.is_high_confidence(),
+            "presence of unrecognized slot must still gate full-panel overwrite"
         );
-    }
-
-    // 同时存在一个无关未识别噪声槽：整面板 `is_high_confidence()` 保持 false（防盲清其余 Buff），
-    // 但干净读出的 `InnerQuiet 8` 自愈置信度绝不被拉低！
-    let (img_noisy, cal_noisy) = render_synthetic_inner_quiet_panel(1.38, 8, true);
-    let noisy_buffs = SynthesisBuffReader
-        .read_calibrated(&img_noisy, &cal_noisy)
-        .expect("must read IQ 8 panel with unrelated uncertain slot");
-    assert_eq!(noisy_buffs.inner_quiet, 8);
-    assert!(noisy_buffs.unrecognized_slots >= 1);
-    assert!(
-        !noisy_buffs.is_high_confidence(),
-        "presence of unrecognized slot must still gate full-panel overwrite"
-    );
-    assert!(
-        noisy_buffs.has_confident_inner_quiet(),
-        "clean InnerQuiet 8 must remain confident for self-heal despite unrelated uncertain slot: {noisy_buffs:?}"
-    );
-    assert!(
-        noisy_buffs.confidence >= 0.65,
-        "clean InnerQuiet confidence must not be penalized by unrelated uncertain slot: {noisy_buffs:?}"
-    );
+        assert!(
+            noisy_buffs.has_confident_inner_quiet(),
+            "clean InnerQuiet 8 must remain confident for self-heal despite unrelated uncertain slot: {noisy_buffs:?}"
+        );
+        assert!(
+            noisy_buffs.confidence >= 0.65,
+            "clean InnerQuiet confidence must not be penalized by unrelated uncertain slot: {noisy_buffs:?}"
+        );
+    });
 }
 
 fn build_synthetic_hotbar(entries: &[(u32, u8, u8, u8, HotbarCommandType)]) -> Vec<u8> {

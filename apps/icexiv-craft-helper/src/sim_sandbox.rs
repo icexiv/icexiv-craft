@@ -1340,7 +1340,6 @@ impl SimSandbox {
             character_panel_open: false,
             last_character_stats: None,
             last_observation: None,
-            last_exp_bar: None,
         };
 
         if let Some(ref out) = self.last_solve {

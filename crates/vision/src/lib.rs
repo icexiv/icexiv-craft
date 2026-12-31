@@ -9,7 +9,6 @@ pub mod cosmic_windows;
 pub mod craft_log;
 pub mod digit_ocr;
 pub mod dispatch;
-pub mod exp_bar;
 pub mod font_bank;
 pub mod gcd_detector;
 pub mod icon_availability;
@@ -26,10 +25,12 @@ pub use buff_reader::{
     ObservedCraftingBuffs, SynthesisBuffReader, match_buff_name,
 };
 pub use calibration::{
-    AnchorPrior, CharacterWindowRois, ExpBarRois, NormalizedRect, ParameterWidgetRois,
-    SynthesisLayoutKind, SynthesisWindowRois, WindowCalibration,
+    AnchorPrior, CharacterWindowRois, NormalizedRect, ParameterWidgetRois, SynthesisLayoutKind,
+    SynthesisWindowRois, WindowCalibration,
 };
-pub use character_stats::{CharacterStatsReader, CharacterStatsReading};
+pub use character_stats::{
+    CharacterStatsReader, CharacterStatsReading, read_character_job_name, read_character_level,
+};
 pub use condition::{
     ALL_CONDITIONS, ConditionClassification, ConditionTextAnalysis, ConditionTextCandidate,
     ConditionTextHint, OrbClassification, OrbHsvStats, analyze_condition_text,
@@ -74,7 +75,6 @@ pub use dispatch::{
     detect_duty_action_charges_for_candidates, detect_duty_action_layout_mode,
     detect_duty_steady_hand_charges, duty_action_1_shortcut,
 };
-pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
 pub use font_bank::{
     FontBank, FontBankError, NativeFontLoadSummary, active_font_bank, init_native_font_bank,
     is_native_font_bank_loaded, load_native_font_bank_from_dir, offline_font_bank,

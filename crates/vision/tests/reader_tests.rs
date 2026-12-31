@@ -5,11 +5,11 @@ use ffprofile::{FfxivProfileSnapshot, GeometryCalibration};
 use image::{Rgba, RgbaImage};
 use vision::{
     BuffSlotLayout, CharacterStatsReader, ConditionTextHint, CraftingBuffKind, DigitReadMode,
-    ExpBarReader, ParameterWidgetRois, SynthesisBuffReader, SynthesisFrameReader,
-    SynthesisWindowRois, ValuePair, WindowCalibration, analyze_condition_text,
-    analyze_condition_text_without_templates, classify_condition_joint,
-    classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
-    observable_condition_mask, parse_condition_text, read_exp_text_row, read_fraction, read_uint,
+    ParameterWidgetRois, SynthesisBuffReader, SynthesisFrameReader, SynthesisWindowRois, ValuePair,
+    WindowCalibration, analyze_condition_text, analyze_condition_text_without_templates,
+    classify_condition_joint, classify_condition_joint_with_flag, classify_condition_orb,
+    fuse_condition_signals, observable_condition_mask, parse_condition_text,
+    read_character_job_name, read_character_level, read_fraction, read_uint,
     verify_condition_with_text,
 };
 
@@ -1262,48 +1262,25 @@ fn auto_relocation_recovers_shifted_synthesis_window_and_rejects_closed_frame() 
     }
 }
 
-/// 辅助函数：用仓库 CJK 字体渲染中文 + 清晰等宽笔画绘制 FF14 HUD 数字，构造 `_Exp` 下半行测试图
-fn render_synthetic_exp_row(text: &str, px_size: f32) -> Option<RgbaImage> {
-    use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let font_path = manifest_dir
-        .parent()?
-        .parent()?
-        .join("assets/HarmonyOS_Sans_SC_Regular.ttf");
-    let bytes = std::fs::read(font_path).ok()?;
-    let font = FontArc::try_from_vec(bytes).ok()?;
+/// 辅助函数：用 `vision::shared_cjk_font()` 渲染深灰面板上的中文与数字文本，构造角色面板 `N64`/`N65` 测试图
+fn render_synthetic_dark_panel_text(
+    text: &str,
+    px_size: f32,
+    width: u32,
+    height: u32,
+    fg: Rgba<u8>,
+) -> Option<RgbaImage> {
+    use ab_glyph::{Font, PxScale, ScaleFont, point};
+    let font = vision::shared_cjk_font()?;
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
-    let baseline = scaled.ascent().ceil() + 5.0;
+    let baseline = scaled.ascent().ceil() + 4.0;
 
-    let mut img = RgbaImage::from_pixel(320, 34, Rgba([52, 48, 44, 255]));
-    let fg = Rgba([248, 240, 224, 255]);
-    let digit_h = (px_size * 0.78).round() as u32;
-    let digit_w = (px_size * 0.62).round() as u32;
-    let digit_y = (baseline - digit_h as f32).round().max(2.0) as u32;
-    let mut pen_x = 3.0f32;
+    let mut img = RgbaImage::from_pixel(width, height, Rgba([44, 44, 48, 255]));
+    let mut pen_x = 4.0f32;
     for ch in text.chars() {
         if ch == ' ' {
             pen_x += px_size * 0.85;
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let cw = if ch == '1' {
-                (digit_w / 3).max(3)
-            } else {
-                digit_w
-            };
-            draw_stroke_glyph(
-                &mut img,
-                ch,
-                pen_x.round() as u32,
-                digit_y,
-                cw,
-                digit_h,
-                2,
-                fg,
-            );
-            pen_x += cw as f32 + 3.0;
             continue;
         }
         let gid = font.glyph_id(ch);
@@ -1341,106 +1318,77 @@ fn render_synthetic_exp_row(text: &str, px_size: f32) -> Option<RgbaImage> {
 }
 
 #[test]
-fn exp_bar_reader_recognizes_all_eight_doh_jobs_and_rejects_non_doh() {
+fn character_job_and_level_ocr_recognizes_all_eight_doh_jobs_and_rejects_non_doh() {
+    let white_fg = Rgba([245, 245, 245, 255]);
+    let gold_fg = Rgba([238, 224, 188, 255]);
+    let synced_blue_fg = Rgba([130, 212, 255, 255]);
+
     for (idx, job) in DoHJob::ALL.iter().enumerate() {
         let lvl = [1u8, 15, 50, 72, 86, 90, 96, 100][idx];
-        let text = format!("{} {}级  经验值 --/--", job.full_name_cn(), lvl);
-        let Some(img) = render_synthetic_exp_row(&text, 18.0) else {
+        let Some(job_img) =
+            render_synthetic_dark_panel_text(job.full_name_cn(), 24.0, 200, 44, white_fg)
+        else {
             return;
         };
-        let res = read_exp_text_row(&img);
         assert_eq!(
-            res.job,
+            read_character_job_name(&job_img),
             Some(*job),
-            "未能准确识别 {} (got {:?}, score={:.3}, second={:.3})",
-            job.full_name_cn(),
-            res.job,
-            res.job_score,
-            res.second_score
+            "角色窗未能识别生产职业 {}",
+            job.full_name_cn()
         );
+
+        let lvl_text = format!("{lvl}级");
+        let fg = if idx == 2 { synced_blue_fg } else { gold_fg };
+        let Some(lvl_img) = render_synthetic_dark_panel_text(&lvl_text, 18.0, 140, 32, fg) else {
+            return;
+        };
         assert_eq!(
-            res.level,
+            read_character_level(&lvl_img),
             Some(lvl),
-            "未能准确读出 {} 等级 {} (got {:?})",
-            job.full_name_cn(),
-            lvl,
-            res.level
+            "角色窗未能识别等级 {lvl_text}"
+        );
+    }
+
+    // 多缩放等级回归（100%/125%/150%/200% 缩放，对应 12px~24px）
+    for &(px, lvl) in &[(13.0f32, 100u8), (15.0, 86), (18.0, 50), (24.0, 99)] {
+        let lvl_text = format!("{lvl}级");
+        if let Some(lvl_img) = render_synthetic_dark_panel_text(&lvl_text, px, 160, 36, gold_fg) {
+            assert_eq!(
+                read_character_level(&lvl_img),
+                Some(lvl),
+                "多缩放 px={px} 未能识别 {lvl_text}"
+            );
+        }
+    }
+
+    // 左侧存在 2px 图标边缘渗入时，仍能正确识别右侧主词段职业名
+    if let Some(mut img) = render_synthetic_dark_panel_text("  炼金术士", 24.0, 220, 44, white_fg) {
+        for y in 8..34 {
+            img.put_pixel(0, y, Rgba([220, 200, 140, 255]));
+            img.put_pixel(1, y, Rgba([220, 200, 140, 255]));
+        }
+        assert_eq!(
+            read_character_job_name(&img),
+            Some(DoHJob::Alc),
+            "左侧图标边缘渗入不应干扰炼金术士识别"
         );
     }
 
     // 非生产职业（采集/战斗）必须返回 None，绝不误切生产职业
     for non_doh in [
-        "采矿工 100级",
-        "园艺工 100级",
-        "捕鱼人 100级",
-        "白魔法师 100级",
-        "暗黑骑士 100级",
-        "武士 100级",
+        "采矿工",
+        "园艺工",
+        "捕鱼人",
+        "白魔法师",
+        "暗黑骑士",
+        "武士",
     ] {
-        if let Some(img) = render_synthetic_exp_row(non_doh, 16.0) {
-            let res = read_exp_text_row(&img);
+        if let Some(img) = render_synthetic_dark_panel_text(non_doh, 24.0, 200, 44, white_fg) {
             assert_eq!(
-                res.job, None,
-                "非生产职业 '{non_doh}' 不应误识别为生产职业: got {:?} (score={:.3}, second={:.3})",
-                res.job, res.job_score, res.second_score
+                read_character_job_name(&img),
+                None,
+                "非生产职业 '{non_doh}' 不应误识别为生产职业"
             );
-        }
-    }
-}
-
-#[test]
-fn exp_bar_reader_real_frames_regression_100_percent_wvr_lv100() {
-    let reader = ExpBarReader::default();
-    let exp_cal_recorded = WindowCalibration {
-        origin_x: 633.1,
-        origin_y: 1259.6,
-        eff_scale: 1.35, // 0.9 * 1.5 (UiHighScale=1)
-        base_width: 486.0,
-        base_height: 44.0,
-    };
-
-    let local_snap = discover_local_config_dir().and_then(|cfg_dir| {
-        let chars = discover_local_character_ids(&cfg_dir)?;
-        let ch_id = pick_local_character_id(&chars)?;
-        FfxivProfileSnapshot::load(&cfg_dir, ch_id).ok()
-    });
-
-    for (name, path) in [
-        ("raw_frame.png", RAW_FRAME_1),
-        ("sturdy_frame.png", STURDY_FRAME),
-        ("diag_ffxiv.png", DIAG_FRAME),
-    ] {
-        let p = live_calib_frame(path);
-        if !p.is_file() {
-            eprintln!("跳过 _Exp 真帧回归：样本 {name} 不存在");
-            continue;
-        }
-        let img = image::open(&p).expect("open real frame").to_rgba8();
-        let res = reader.read_calibrated(&img, &exp_cal_recorded);
-        println!(
-            "[EXP-REAL {name}] job={:?} level={:?} score={:.3} (2nd={:.3}) lvl_conf={:.2} elapsed={:.2}ms",
-            res.job,
-            res.level,
-            res.job_score,
-            res.second_score,
-            res.level_confidence,
-            res.elapsed_ms
-        );
-        assert_eq!(
-            res.job,
-            Some(DoHJob::Wvr),
-            "{name} 必须识别为裁衣匠 (Wvr)，实际 {res:?}"
-        );
-        assert_eq!(
-            res.level,
-            Some(100),
-            "{name} 必须识别出等级 100，实际 {res:?}"
-        );
-
-        if let Some(ref snap) = local_snap {
-            let live_res = reader.read_frame(&img, snap, GeometryCalibration::default());
-            assert_eq!(live_res.job, Some(DoHJob::Wvr), "{name} via ADDON.DAT");
-            assert_eq!(live_res.level, Some(100), "{name} via ADDON.DAT");
         }
     }
 }
@@ -1480,6 +1428,8 @@ fn character_stats_reader_real_frames_regression() {
             res.window_open,
             "raw_frame.png 角色状态参数页已打开，必须返回 window_open=true"
         );
+        assert_eq!(res.job, Some(DoHJob::Wvr));
+        assert_eq!(res.level, Some(100));
         assert_eq!(res.craftsmanship, Some(5634));
         assert_eq!(res.control, Some(5629));
         assert_eq!(res.max_cp, Some(764));
@@ -1487,6 +1437,8 @@ fn character_stats_reader_real_frames_regression() {
         if let Some(ref snap) = local_snap {
             let live_res = reader.read_frame(&img_raw, snap, GeometryCalibration::default());
             assert!(live_res.window_open);
+            assert_eq!(live_res.job, Some(DoHJob::Wvr));
+            assert_eq!(live_res.level, Some(100));
             assert_eq!(live_res.craftsmanship, Some(5634));
             assert_eq!(live_res.control, Some(5629));
             assert_eq!(live_res.max_cp, Some(764));

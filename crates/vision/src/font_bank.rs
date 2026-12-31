@@ -32,7 +32,7 @@ pub enum DigitFontFamily {
     Condensed,
     /// `Meidinger` 宽方几何体（耐久 / 工次 / 优质率 / `_ParameterWidget` CP）
     Geometric,
-    /// `AXIS` 标准无衬线体（角色面板属性 / 经验条等级 / Buff 数值 / 常规）
+    /// `AXIS` 标准无衬线体（角色面板属性与等级 / Buff 数值 / 常规）
     Regular,
     /// 自动跨字族择优（向后兼容无字族旧 API）
     #[default]

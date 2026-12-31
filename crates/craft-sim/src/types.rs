@@ -84,7 +84,7 @@ impl DoHJob {
         }
     }
 
-    /// FF14 国服完整职业名（与 `_Exp` 经验条显示一致）
+    /// FF14 国服完整职业名（与国服官方 `ClassJob` / `Addon` EXD 文本一致）
     pub const fn full_name_cn(self) -> &'static str {
         match self {
             Self::Crp => "刻木匠",

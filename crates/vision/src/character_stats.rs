@@ -1,6 +1,7 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use craft_sim::DoHJob;
 use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
@@ -12,11 +13,17 @@ use crate::text_match::{
     best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
 };
 
-/// `Character`（角色「状态参数」页）单帧三围读取结果
+/// `Character`（角色「状态参数」页）单帧职业、等级与三围读取结果
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CharacterStatsReading {
     /// 是否确认角色窗口处于开启状态且位于「状态参数」页（生产职业三围可见）
     pub window_open: bool,
+    /// 从右侧角色区识别出的能工巧匠职业（非生产职业或区域不可见时为 `None`）
+    #[serde(default)]
+    pub job: Option<DoHJob>,
+    /// 从右侧角色区识别出的当前职业等级（`1..=100`）
+    #[serde(default)]
+    pub level: Option<u8>,
     /// 作业精度（如 `5634`）
     pub craftsmanship: Option<u16>,
     /// 加工精度（如 `5629`）
@@ -35,6 +42,8 @@ impl Default for CharacterStatsReading {
     fn default() -> Self {
         Self {
             window_open: false,
+            job: None,
+            level: None,
             craftsmanship: None,
             control: None,
             max_cp: None,
@@ -320,9 +329,20 @@ impl CharacterStatsReader {
             return None;
         }
 
+        // 6. 读取右侧角色预览上方的当前职业名（N65）与当前职业等级（N64：`1..=100级`）
+        let job = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.job_name, fw, fh))
+            .and_then(|crop| read_character_job_name(&crop));
+        let level = crop_rect(
+            frame,
+            cal.to_clamped_pixel_rect(self.rois.job_level, fw, fh),
+        )
+        .and_then(|crop| read_character_level(&crop));
+
         let confidence = ((craft_conf + ctrl_conf + cp_conf) / 3.0).clamp(0.0, 1.0);
         Some(CharacterStatsReading {
             window_open: true,
+            job,
+            level,
             craftsmanship: Some(craft_val as u16),
             control: Some(ctrl_val as u16),
             max_cp: Some(cp_val as u16),
@@ -435,6 +455,361 @@ impl CharacterStatsReader {
         }
         None
     }
+}
+
+struct JobNameTemplate {
+    job: DoHJob,
+    char_count: u8,
+    width: usize,
+    height: usize,
+    norm_pixels: Vec<f32>,
+}
+
+struct JobNameTemplateBank {
+    templates: Vec<JobNameTemplate>,
+}
+
+static JOB_NAME_TEMPLATE_BANK: OnceLock<Option<JobNameTemplateBank>> = OnceLock::new();
+
+fn get_job_name_template_bank() -> Option<&'static JobNameTemplateBank> {
+    JOB_NAME_TEMPLATE_BANK
+        .get_or_init(|| {
+            let font = shared_cjk_font()?;
+            let mut templates = Vec::with_capacity(DoHJob::ALL.len());
+            for job in DoHJob::ALL {
+                let label = job.full_name_cn();
+                let char_count = label.chars().count() as u8;
+                let target_h = 16usize;
+                let target_w = usize::from(char_count) * 16;
+                if let Some(norm_pixels) = rasterize_text_template(font, label, target_w, target_h)
+                {
+                    templates.push(JobNameTemplate {
+                        job,
+                        char_count,
+                        width: target_w,
+                        height: target_h,
+                        norm_pixels,
+                    });
+                }
+            }
+            (templates.len() == DoHJob::ALL.len()).then_some(JobNameTemplateBank { templates })
+        })
+        .as_ref()
+}
+
+/// 从裁剪后的角色面板右侧职业名区域（`character.uld` N65，如 `裁衣匠` / `炼金术士`）识别 8 个能工巧匠职业
+pub fn read_character_job_name(crop: &RgbaImage) -> Option<DoHJob> {
+    let bank = get_job_name_template_bank()?;
+    let (w, h) = crop.dimensions();
+    if w < 16 || h < 8 {
+        return None;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let mut lums = Vec::with_capacity(wu * hu);
+    for px in crop.pixels() {
+        lums.push(px[0].max(px[1]).max(px[2]));
+    }
+    let mut sorted = lums.clone();
+    sorted.sort_unstable();
+    let bg = f32::from(sorted[sorted.len() / 4]);
+    let peak = f32::from(sorted[(sorted.len() * 99) / 100]);
+    if peak - bg < 42.0 {
+        return None;
+    }
+
+    let denom = (peak - bg).max(1.0);
+    let mut fg_mask = vec![0u8; wu * hu];
+    let mut fg_val = vec![0.0f32; wu * hu];
+    for i in 0..(wu * hu) {
+        let v = ((f32::from(lums[i]) - bg) / denom).clamp(0.0, 1.0);
+        if v >= 0.34 {
+            fg_mask[i] = 1;
+            fg_val[i] = v;
+        }
+    }
+
+    let mut row_counts = vec![0usize; hu];
+    for y in 0..hu {
+        let mut cnt = 0usize;
+        for x in 0..wu {
+            if fg_mask[y * wu + x] != 0 {
+                cnt += 1;
+            }
+        }
+        row_counts[y] = cnt;
+    }
+    let (y0, y1) = find_dominant_row_band(&row_counts)?;
+    let line_h = (y1 - y0 + 1) as f32;
+    if line_h < 6.0 {
+        return None;
+    }
+
+    let mut col_counts = vec![0usize; wu];
+    for x in 0..wu {
+        let mut cnt = 0usize;
+        for y in y0..=y1 {
+            if fg_mask[y * wu + x] != 0 {
+                cnt += 1;
+            }
+        }
+        col_counts[x] = cnt;
+    }
+    let runs = extract_x_runs(&col_counts);
+    if runs.is_empty() {
+        return None;
+    }
+    let word_gap = (line_h * 0.55).round().max(4.0) as usize;
+    let tokens = group_runs_into_tokens(&runs, word_gap);
+    // 选取前景像素最多的主词段（防止左侧职业图标边缘 1~2px 意外渗入）
+    let main_tok = tokens.into_iter().max_by_key(|t| t.mass)?;
+
+    let mut ty0 = y1;
+    let mut ty1 = y0;
+    for y in y0..=y1 {
+        for x in main_tok.start..=main_tok.end {
+            if fg_mask[y * wu + x] != 0 {
+                ty0 = ty0.min(y);
+                ty1 = ty1.max(y);
+            }
+        }
+    }
+    if ty0 > ty1 || main_tok.start >= main_tok.end {
+        return None;
+    }
+    let bw = main_tok.end - main_tok.start + 1;
+    let bh = ty1 - ty0 + 1;
+    if bw < 12 || bh < 6 {
+        return None;
+    }
+    let aspect_ratio = bw as f32 / bh as f32;
+    if !(2.0..=5.5).contains(&aspect_ratio) {
+        return None;
+    }
+
+    let mut tight = vec![0.0f32; bw * bh];
+    for dy in 0..bh {
+        for dx in 0..bw {
+            let v = ((f32::from(lums[(ty0 + dy) * wu + (main_tok.start + dx)]) - bg) / denom)
+                .clamp(0.0, 1.0);
+            tight[dy * bw + dx] = if v >= 0.20 { v } else { 0.0 };
+        }
+    }
+
+    let mut resampled_3: Option<Vec<f32>> = None;
+    let mut resampled_4: Option<Vec<f32>> = None;
+    let mut scored: Vec<(DoHJob, f32)> = Vec::with_capacity(bank.templates.len());
+    for tmpl in &bank.templates {
+        let expected_ar = f32::from(tmpl.char_count) * 1.08;
+        let ar_diff = (aspect_ratio - expected_ar).abs();
+        if ar_diff > 1.20 {
+            continue;
+        }
+        let obs_vec = if tmpl.char_count == 3 {
+            resampled_3
+                .get_or_insert_with(|| resample_bilinear(&tight, bw, bh, tmpl.width, tmpl.height))
+        } else {
+            resampled_4
+                .get_or_insert_with(|| resample_bilinear(&tight, bw, bh, tmpl.width, tmpl.height))
+        };
+        let raw_zncc = best_shift_zncc(obs_vec, &tmpl.norm_pixels, tmpl.width, tmpl.height);
+        let ar_penalty = if ar_diff > 0.48 {
+            (ar_diff - 0.48) * 0.25
+        } else {
+            0.0
+        };
+        scored.push((tmpl.job, (raw_zncc - ar_penalty).clamp(-1.0, 1.0)));
+    }
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let &(best_job, best_score) = scored.first()?;
+    let second_score = scored.get(1).map(|&(_, s)| s).unwrap_or(0.0);
+    let margin = best_score - second_score;
+    (best_score >= 0.45 && margin >= 0.07).then_some(best_job)
+}
+
+/// 从裁剪后的角色面板右侧职业等级区域（`character.uld` N64，如 `100级` / `86级`）读出 `1..=100`
+pub fn read_character_level(crop: &RgbaImage) -> Option<u8> {
+    let (w, h) = crop.dimensions();
+    if w < 14 || h < 8 {
+        return None;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let mut lums = Vec::with_capacity(wu * hu);
+    for px in crop.pixels() {
+        lums.push(px[0].max(px[1]).max(px[2]));
+    }
+    let mut sorted = lums.clone();
+    sorted.sort_unstable();
+    let bg = f32::from(sorted[sorted.len() / 4]);
+    let peak = f32::from(sorted[(sorted.len() * 99) / 100]);
+    if peak - bg < 36.0 {
+        return None;
+    }
+
+    let thr = bg + (peak - bg) * 0.35;
+    let mut fg_mask = vec![0u8; wu * hu];
+    for i in 0..(wu * hu) {
+        if f32::from(lums[i]) >= thr {
+            fg_mask[i] = 1;
+        }
+    }
+
+    let mut row_counts = vec![0usize; hu];
+    for y in 0..hu {
+        let mut cnt = 0usize;
+        for x in 0..wu {
+            if fg_mask[y * wu + x] != 0 {
+                cnt += 1;
+            }
+        }
+        row_counts[y] = cnt;
+    }
+    let (y0, y1) = find_dominant_row_band(&row_counts)?;
+    let line_h = (y1 - y0 + 1) as f32;
+    if line_h < 6.0 {
+        return None;
+    }
+
+    let mut col_counts = vec![0usize; wu];
+    for x in 0..wu {
+        let mut cnt = 0usize;
+        for y in y0..=y1 {
+            if fg_mask[y * wu + x] != 0 {
+                cnt += 1;
+            }
+        }
+        col_counts[x] = cnt;
+    }
+    let runs = extract_x_runs(&col_counts);
+    if runs.is_empty() {
+        return None;
+    }
+    let word_gap = (line_h * 0.55).round().max(4.0) as usize;
+    let tokens = group_runs_into_tokens(&runs, word_gap);
+    // 等级同步时左侧可能出现同步图标，取右侧主词段 `<digits>级`
+    let lvl_tok = tokens
+        .iter()
+        .rev()
+        .find(|t| (t.end - t.start + 1) as f32 >= line_h * 1.10)
+        .or_else(|| tokens.last())?;
+
+    // 剥离末尾 `级` 字：单个汉字宽度约 `0.85..1.15 * line_h`，在 `[end-1.20h .. end-0.72h]` 找最小列谷底
+    let ji_est = (line_h * 0.98).round() as usize;
+    let search_lo = lvl_tok
+        .end
+        .saturating_sub((line_h * 1.20).ceil() as usize)
+        .max(lvl_tok.start + 2);
+    let search_hi = lvl_tok
+        .end
+        .saturating_sub((line_h * 0.72).floor() as usize)
+        .max(search_lo);
+    let target_cut = lvl_tok.end.saturating_sub(ji_est);
+
+    let mut best_cut: Option<(usize, usize, usize)> = None;
+    for (x, &cnt) in col_counts
+        .iter()
+        .enumerate()
+        .take(search_hi.min(col_counts.len().saturating_sub(1)) + 1)
+        .skip(search_lo)
+    {
+        let dist = x.abs_diff(target_cut);
+        let cand = (cnt, dist, x);
+        if best_cut.is_none_or(|b| cand < b) {
+            best_cut = Some(cand);
+        }
+    }
+    let cut_x = best_cut.map(|(_, _, x)| x).unwrap_or(target_cut);
+    if cut_x <= lvl_tok.start + 1 {
+        return None;
+    }
+
+    let pad_x = 3usize;
+    let pad_y = 3usize;
+    let cx0 = lvl_tok.start.saturating_sub(pad_x) as u32;
+    let cx1 = (cut_x + 1).min(wu) as u32;
+    let cy0 = y0.saturating_sub(pad_y) as u32;
+    let cy1 = (y1 + pad_y + 1).min(hu) as u32;
+    if cx1 <= cx0 + 3 || cy1 <= cy0 + 5 {
+        return None;
+    }
+
+    let sub = imageops::crop_imm(crop, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image();
+    let read = read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)?;
+    (1..=100).contains(&read.value).then_some(read.value as u8)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    mass: usize,
+}
+
+fn find_dominant_row_band(row_counts: &[usize]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut y = 0usize;
+    while y < row_counts.len() {
+        if row_counts[y] >= 3 {
+            let start = y;
+            let mut sum = 0usize;
+            while y < row_counts.len() && row_counts[y] >= 3 {
+                sum += row_counts[y];
+                y += 1;
+            }
+            let end = y - 1;
+            if end - start + 1 >= 6 && best.is_none_or(|(bs, _, _)| sum > bs) {
+                best = Some((sum, start, end));
+            }
+        } else {
+            y += 1;
+        }
+    }
+    best.map(|(_, s, e)| (s, e))
+}
+
+fn extract_x_runs(col_counts: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut x = 0usize;
+    while x < col_counts.len() {
+        if col_counts[x] > 0 {
+            let s = x;
+            let mut sum = 0usize;
+            while x < col_counts.len() && col_counts[x] > 0 {
+                sum += col_counts[x];
+                x += 1;
+            }
+            let e = x - 1;
+            if e - s + 1 >= 2 || sum >= 3 {
+                runs.push((s, e, sum));
+            }
+        } else {
+            x += 1;
+        }
+    }
+    runs
+}
+
+fn group_runs_into_tokens(runs: &[(usize, usize, usize)], word_gap: usize) -> Vec<TokenSpan> {
+    let mut tokens: Vec<TokenSpan> = Vec::new();
+    for &(s, e, mass) in runs {
+        if let Some(last) = tokens.last_mut()
+            && s.saturating_sub(last.end + 1) < word_gap
+        {
+            last.end = e;
+            last.mass += mass;
+            continue;
+        }
+        tokens.push(TokenSpan {
+            start: s,
+            end: e,
+            mass,
+        });
+    }
+    tokens
 }
 
 struct StatLabelTemplates {

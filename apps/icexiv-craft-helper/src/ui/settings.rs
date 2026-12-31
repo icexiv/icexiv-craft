@@ -790,11 +790,6 @@ fn render_virtual_hud_canvas(
                 egui::Color32::from_rgba_unmultiplied(174, 146, 242, (92.0 * alpha_scale) as u8),
                 egui::Color32::from_rgba_unmultiplied(198, 176, 248, (195.0 * alpha_scale) as u8),
             ),
-            VirtualHudElementKind::ExpBar => (
-                egui::Color32::from_rgba_unmultiplied(96, 148, 224, (18.0 * alpha_scale) as u8),
-                egui::Color32::from_rgba_unmultiplied(116, 166, 236, (72.0 * alpha_scale) as u8),
-                egui::Color32::from_rgba_unmultiplied(148, 184, 236, (165.0 * alpha_scale) as u8),
-            ),
             VirtualHudElementKind::DutyAction => (
                 egui::Color32::from_rgba_unmultiplied(234, 184, 72, (22.0 * alpha_scale) as u8),
                 egui::Color32::from_rgba_unmultiplied(234, 184, 72, (96.0 * alpha_scale) as u8),

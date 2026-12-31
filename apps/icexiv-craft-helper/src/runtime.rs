@@ -45,9 +45,8 @@ use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
     CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
-    DutySteadyHandObservationSource, ExpBarReader, ExpBarReading, HotbarGcdDetector,
-    HotbarGcdReading, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
-    IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
+    DutySteadyHandObservationSource, HotbarGcdDetector, HotbarGcdReading,
+    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
     RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
     SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
     SynthesisWindowRois, TextMatchResult, WksMissionBoardDebouncer, WksMissionBoardReader,
@@ -155,66 +154,12 @@ pub struct CastingTransitionDiag {
     pub missed_gcd_sync: bool,
 }
 
-/// 2-frame debouncer for `_Exp` DoH job and level auto-switching.
-#[derive(Debug, Default, Clone)]
-pub struct ExpJobLevelDebouncer {
-    pending_job: Option<DoHJob>,
-    job_streak: u8,
-    pending_level: Option<(DoHJob, u8)>,
-    level_streak: u8,
-}
-
-impl ExpJobLevelDebouncer {
-    pub fn reset(&mut self) {
-        self.pending_job = None;
-        self.job_streak = 0;
-        self.pending_level = None;
-        self.level_streak = 0;
-    }
-
-    pub fn observe(&mut self, reading: &ExpBarReading) -> Option<(DoHJob, Option<u8>)> {
-        let Some(job) = reading.job else {
-            self.pending_job = None;
-            self.job_streak = 0;
-            self.pending_level = None;
-            self.level_streak = 0;
-            return None;
-        };
-
-        if self.pending_job == Some(job) {
-            self.job_streak = self.job_streak.saturating_add(1);
-        } else {
-            self.pending_job = Some(job);
-            self.job_streak = 1;
-        }
-
-        let stable_level = match reading.level {
-            Some(lv) if (1..=100).contains(&lv) => {
-                if self.pending_level == Some((job, lv)) {
-                    self.level_streak = self.level_streak.saturating_add(1);
-                } else {
-                    self.pending_level = Some((job, lv));
-                    self.level_streak = 1;
-                }
-                (self.level_streak >= 2).then_some(lv)
-            }
-            _ => {
-                self.pending_level = None;
-                self.level_streak = 0;
-                None
-            }
-        };
-
-        (self.job_streak >= 2).then_some((job, stable_level))
-    }
-}
-
-/// 2-frame debouncer for background automatic `Character` (`C`) stats OCR synchronization.
+/// 2-frame debouncer for background automatic `Character` (`C`) job/level/stats OCR synchronization.
 #[derive(Debug, Default, Clone)]
 pub struct CharacterStatsDebouncer {
-    pending: Option<(DoHJob, u16, u16, u16)>,
+    pending: Option<(DoHJob, Option<u8>, u16, u16, u16)>,
     streak: u8,
-    last_emitted: Option<(DoHJob, u16, u16, u16)>,
+    last_emitted: Option<(DoHJob, Option<u8>, u16, u16, u16)>,
 }
 
 impl CharacterStatsDebouncer {
@@ -229,12 +174,13 @@ impl CharacterStatsDebouncer {
         self.last_emitted = None;
     }
 
-    /// Observe a single `CharacterStatsReading` for `(job, level)`.
+    /// Observe a single `CharacterStatsReading` using `(fallback_job, fallback_level)` when
+    /// the right-hand job/level region of the Character window is occluded or unavailable.
     /// Requires 2 consecutive identical valid readings passing level-aware sanity checks.
     pub fn observe(
         &mut self,
-        job: DoHJob,
-        level: u8,
+        fallback_job: DoHJob,
+        fallback_level: u8,
         reading: &CharacterStatsReading,
     ) -> Option<CharacterStatsSyncResult> {
         if !reading.window_open {
@@ -247,12 +193,15 @@ impl CharacterStatsDebouncer {
             self.reset_pending();
             return None;
         };
-        if validate_character_stats_for_level(level, craft, ctrl, cp).is_err() {
+        let effective_job = reading.job.unwrap_or(fallback_job);
+        let detected_level = reading.level.filter(|lv| (1..=100).contains(lv));
+        let sanity_level = detected_level.unwrap_or(fallback_level);
+        if validate_character_stats_for_level(sanity_level, craft, ctrl, cp).is_err() {
             self.reset_pending();
             return None;
         }
 
-        let key = (job, craft, ctrl, cp);
+        let key = (effective_job, detected_level, craft, ctrl, cp);
         if self.pending == Some(key) {
             self.streak = self.streak.saturating_add(1);
         } else {
@@ -263,6 +212,8 @@ impl CharacterStatsDebouncer {
         if self.streak >= 2 && self.last_emitted != Some(key) {
             self.last_emitted = Some(key);
             return Some(CharacterStatsSyncResult {
+                job: effective_job,
+                level: detected_level,
                 craftsmanship: craft,
                 control: ctrl,
                 max_cp: cp,
@@ -349,7 +300,6 @@ pub struct RuntimeSamplePayload {
     pub observation: SynthesisObservation,
     #[allow(dead_code)]
     pub condition_classification: Option<ConditionClassification>,
-    pub exp_bar: ExpBarReading,
     pub synthesis_window_rect: Option<PixelRect>,
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
@@ -1417,7 +1367,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1438,7 +1387,6 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_rois,
             buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             reloaded_snapshot,
             cfg,
@@ -1486,7 +1434,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1508,7 +1455,6 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_rois,
             buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             reloaded_snapshot,
             cfg,
@@ -1534,7 +1480,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1557,7 +1502,6 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_rois,
             buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             reloaded_snapshot,
             cfg,
@@ -1584,7 +1528,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1608,7 +1551,6 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_rois,
             buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             reloaded_snapshot,
             cfg,
@@ -1636,7 +1578,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1661,7 +1602,6 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_rois,
             buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             reloaded_snapshot,
             cfg,
@@ -1690,7 +1630,6 @@ impl LiveCopilotPipeline {
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         buff_panel_empty: Option<bool>,
-        exp_bar: ExpBarReading,
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
@@ -1801,7 +1740,6 @@ impl LiveCopilotPipeline {
                 target_is_foreground: true,
                 observation: suppressed_obs,
                 condition_classification,
-                exp_bar,
                 synthesis_window_rect: None,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
@@ -1942,7 +1880,6 @@ impl LiveCopilotPipeline {
                 target_is_foreground: true,
                 observation: obs,
                 condition_classification,
-                exp_bar,
                 synthesis_window_rect,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
@@ -2142,7 +2079,6 @@ impl LiveCopilotPipeline {
                         target_is_foreground: true,
                         observation: suppressed_obs,
                         condition_classification,
-                        exp_bar,
                         synthesis_window_rect: None,
                         synthesis_relocation_offset: (0.0, 0.0),
                         synthesis_rois,
@@ -2225,7 +2161,6 @@ impl LiveCopilotPipeline {
                 target_is_foreground: true,
                 observation: obs,
                 condition_classification,
-                exp_bar,
                 synthesis_window_rect,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
@@ -2549,7 +2484,6 @@ impl LiveCopilotPipeline {
                 target_is_foreground: true,
                 observation: raw_obs,
                 condition_classification,
-                exp_bar,
                 synthesis_window_rect,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
@@ -2750,7 +2684,6 @@ impl LiveCopilotPipeline {
                             frame_size,
                             obs,
                             condition_classification,
-                            exp_bar,
                             synthesis_window_rect,
                             synthesis_rois,
                             duty_steady_hand,
@@ -2777,7 +2710,6 @@ impl LiveCopilotPipeline {
                         frame_size,
                         obs,
                         condition_classification,
-                        exp_bar,
                         synthesis_window_rect,
                         synthesis_rois,
                         duty_steady_hand,
@@ -2857,7 +2789,6 @@ impl LiveCopilotPipeline {
                         frame_size,
                         obs,
                         condition_classification,
-                        exp_bar,
                         synthesis_window_rect,
                         synthesis_rois,
                         duty_steady_hand,
@@ -3594,7 +3525,6 @@ impl LiveCopilotPipeline {
             target_is_foreground: true,
             observation: obs,
             condition_classification,
-            exp_bar,
             synthesis_window_rect,
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
@@ -3641,7 +3571,6 @@ impl LiveCopilotPipeline {
         frame_size: (u32, u32),
         obs: SynthesisObservation,
         condition_classification: Option<ConditionClassification>,
-        exp_bar: ExpBarReading,
         synthesis_window_rect: Option<PixelRect>,
         synthesis_rois: SynthesisWindowRois,
         duty_steady_hand: Option<DutySteadyHandObservation>,
@@ -3659,7 +3588,6 @@ impl LiveCopilotPipeline {
             target_is_foreground: true,
             observation: obs,
             condition_classification,
-            exp_bar,
             synthesis_window_rect,
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
@@ -4444,14 +4372,15 @@ pub struct LiveProbeReport {
     pub frame_size: (u32, u32),
     pub capture_ms: f32,
     pub mean_luma: f64,
-    pub exp_bar: ExpBarReading,
     pub window_open: bool,
     pub read_ms: f32,
 }
 
-/// Result of automatic background Character window (`C`) OCR stats synchronization.
+/// Result of automatic background Character window (`C`) OCR job/level/stats synchronization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharacterStatsSyncResult {
+    pub job: DoHJob,
+    pub level: Option<u8>,
     pub craftsmanship: u16,
     pub control: u16,
     pub max_cp: u16,
@@ -4682,12 +4611,6 @@ impl LiveCraftRuntime {
             captured.buffer_to_game_scale,
             None,
         );
-        let exp_bar = ExpBarReader::default().read_frame_with_scale(
-            &captured.image,
-            snapshot,
-            calibration,
-            captured.buffer_to_game_scale,
-        );
 
         Ok(LiveProbeReport {
             backend: captured.backend_name.to_string(),
@@ -4696,7 +4619,6 @@ impl LiveCraftRuntime {
             frame_size: (w, h),
             capture_ms: captured.elapsed.as_secs_f32() * 1000.0,
             mean_luma,
-            exp_bar,
             window_open: read_out.observation.window_open,
             read_ms: read_out.elapsed_ms,
         })
@@ -4831,9 +4753,7 @@ fn run_worker_loop(
         default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
     capturer.set_stop_flag(Some(Arc::clone(&stop)));
     let mut reader = SynthesisFrameReader::default();
-    let exp_reader = ExpBarReader::default();
     let char_stats_reader = CharacterStatsReader::default();
-    let mut worker_exp_debouncer = ExpJobLevelDebouncer::default();
     let mut char_stats_debouncer = CharacterStatsDebouncer::default();
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
@@ -5216,33 +5136,17 @@ fn run_worker_loop(
             continue;
         };
 
-        // 4. Vision readers: Synthesis window + _Exp job/level + Hotbar GCD.
+        // 4. Vision readers: Synthesis window + Hotbar GCD (no per-frame `_Exp` OCR).
         reader.conditions_flag = pipeline.active_vision_conditions_flag(cfg.pinned_spec.as_ref());
-        let mut read_out = reader.read_frame_with_scale(
+        let read_out = reader.read_frame_with_scale(
             &captured.image,
             snap,
             cfg.calibration,
             buffer_to_game_scale,
             None,
         );
-        let exp_bar = exp_reader.read_frame_with_scale(
-            &captured.image,
-            snap,
-            cfg.calibration,
-            buffer_to_game_scale,
-        );
-        // Rule 4: Freeze `_Exp` automatic job/level switching while synthesis window is open.
-        let stable_exp = if read_out.observation.window_open {
-            worker_exp_debouncer.reset();
-            None
-        } else {
-            worker_exp_debouncer.observe(&exp_bar)
-        };
-        if let Some(lv) = exp_bar.level {
-            read_out.observation.crafter_level = Some(lv);
-        }
 
-        // 4b. Passive idle auto-sync for Character window (`C`) stats (~500ms throttled + 2-frame debounce).
+        // 4b. Passive idle auto-sync for Character window (`C`) job/level/stats (~500ms throttled + 2-frame debounce).
         if !read_out.observation.window_open {
             if last_char_stats_poll.elapsed() >= CHARACTER_STATS_POLL_INTERVAL {
                 last_char_stats_poll = Instant::now();
@@ -5254,24 +5158,14 @@ fn run_worker_loop(
                 );
                 character_panel_open = char_reading.window_open;
                 last_character_stats = char_reading.window_open.then(|| char_reading.clone());
-                let target_opt = if let Some((stable_job, stable_lv)) = stable_exp {
-                    Some((stable_job, stable_lv.unwrap_or(cfg.profile.level)))
-                } else if exp_bar.job.is_some_and(|j| j != cfg.job) {
-                    // `_Exp` detected a different DoH job that hasn't settled yet; wait before attributing stats.
-                    char_stats_debouncer.reset_pending();
-                    None
-                } else {
-                    Some((cfg.job, cfg.profile.level))
-                };
-                if let Some((target_job, target_level)) = target_opt
-                    && let Some(synced) =
-                        char_stats_debouncer.observe(target_job, target_level, &char_reading)
+                if let Some(synced) =
+                    char_stats_debouncer.observe(cfg.job, cfg.profile.level, &char_reading)
                 {
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
                         RuntimeUpdate::AutoSyncedCharacterStats {
-                            job: target_job,
+                            job: synced.job,
                             stats: synced,
                         },
                     );
@@ -5523,7 +5417,6 @@ fn run_worker_loop(
             read_out.synthesis_window_rect,
             read_out.effective_rois,
             read_out.buff_panel_empty,
-            exp_bar,
             dat_reloaded,
             None,
             &cfg,
@@ -6148,7 +6041,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -6179,7 +6071,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6211,7 +6102,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6241,7 +6131,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6274,7 +6163,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6309,7 +6197,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6367,7 +6254,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6439,7 +6325,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -6470,7 +6355,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6503,7 +6387,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6555,7 +6438,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6583,7 +6465,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6650,7 +6531,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -6683,7 +6563,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6752,7 +6631,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_c2,
@@ -6825,7 +6703,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -6859,7 +6736,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6888,7 +6764,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -6916,7 +6791,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6948,7 +6822,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -6993,7 +6866,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7033,7 +6905,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7061,7 +6932,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7137,7 +7007,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 c,
@@ -7290,7 +7159,6 @@ mod specialist_availability_tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         c,
@@ -7318,7 +7186,6 @@ mod specialist_availability_tests {
                             None,
                             SynthesisWindowRois::default(),
                             Some(false),
-                            ExpBarReading::default(),
                             false,
                             None,
                             c,
@@ -7348,7 +7215,6 @@ mod specialist_availability_tests {
                             None,
                             SynthesisWindowRois::default(),
                             Some(true),
-                            ExpBarReading::default(),
                             false,
                             None,
                             c,
@@ -7378,7 +7244,6 @@ mod specialist_availability_tests {
                         None,
                         SynthesisWindowRois::default(),
                         None,
-                        ExpBarReading::default(),
                         false,
                         None,
                         c,
@@ -7408,7 +7273,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7433,7 +7297,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7486,7 +7349,6 @@ mod specialist_availability_tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &cfg,
@@ -7511,7 +7373,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7558,7 +7419,6 @@ mod specialist_availability_tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &cfg,
@@ -7583,7 +7443,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -7642,7 +7501,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_job,
@@ -7683,7 +7541,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_reset,
@@ -7788,7 +7645,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_alc,
@@ -7822,7 +7678,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_alc,
@@ -7880,7 +7735,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_alc,
@@ -7949,7 +7803,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8014,7 +7867,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8040,7 +7892,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8110,7 +7961,6 @@ mod specialist_availability_tests {
                 None,
                 rois_normal,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8137,7 +7987,6 @@ mod specialist_availability_tests {
                 None,
                 rois_normal,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8241,7 +8090,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_alc,
@@ -8281,7 +8129,6 @@ mod specialist_availability_tests {
                     None,
                     rois_compact,
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_alc,
@@ -8312,7 +8159,6 @@ mod specialist_availability_tests {
                     None,
                     rois_compact,
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_alc,
@@ -8347,7 +8193,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_alc,
@@ -8426,7 +8271,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8466,7 +8310,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8508,7 +8351,6 @@ mod specialist_availability_tests {
                     None,
                     rois_compact,
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_crp,
@@ -8554,7 +8396,6 @@ mod specialist_availability_tests {
                     None,
                     rois_compact,
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_crp,
@@ -8582,7 +8423,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8608,7 +8448,6 @@ mod specialist_availability_tests {
                 None,
                 rois_compact,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_crp,
@@ -8707,7 +8546,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -8846,7 +8684,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -8984,7 +8821,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &low_cfg,
@@ -9104,7 +8940,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -9155,7 +8990,6 @@ mod specialist_availability_tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &cfg,
@@ -9195,7 +9029,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -9226,7 +9059,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -9280,7 +9112,6 @@ mod specialist_availability_tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -9383,7 +9214,6 @@ mod specialist_availability_tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,

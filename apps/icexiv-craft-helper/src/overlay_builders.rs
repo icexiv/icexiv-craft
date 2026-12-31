@@ -12,12 +12,12 @@ use overlay::{
 };
 use vision::{
     ActionDispatch, AnchorPrior, CharacterStatsReading, CharacterWindowRois, CraftLogReader,
-    CraftLogWindowKind, ExpBarReading, ExpBarRois, ParameterWidgetRois, SkillDispatchTable,
-    SynthesisObservation, SynthesisWindowRois, ValuePair, WKS_MISSION_HEADER_RIGHT_ROI,
-    WKS_MISSION_TITLE_ROI, WKS_NB_N22_DIFFICULTY_ROI, WKS_NB_N25_DURABILITY_ROI,
-    WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI, WKS_NB_N36_HELD_HQ_ROI,
-    WKS_NB_N36_HELD_NQ_ROI, WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_TITLE_ROI, WindowCalibration,
-    WksMissionBoardReader, resolve_hotbar_action,
+    CraftLogWindowKind, ParameterWidgetRois, SkillDispatchTable, SynthesisObservation,
+    SynthesisWindowRois, ValuePair, WKS_MISSION_HEADER_RIGHT_ROI, WKS_MISSION_TITLE_ROI,
+    WKS_NB_N22_DIFFICULTY_ROI, WKS_NB_N25_DURABILITY_ROI, WKS_NB_N30_MAX_QUALITY_ROI,
+    WKS_NB_N34_CRAFTABLE_ROI, WKS_NB_N36_HELD_HQ_ROI, WKS_NB_N36_HELD_NQ_ROI,
+    WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_TITLE_ROI, WindowCalibration, WksMissionBoardReader,
+    resolve_hotbar_action,
 };
 
 use crate::config::{HudDockSide, HudMode, ResolvedDockSide};
@@ -58,13 +58,6 @@ const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool, bool)] = &[
         "_ParameterWidget",
         "状态栏 (_ParameterWidget)",
         Color::rgb(176, 132, 255),
-        false,
-        true,
-    ),
-    (
-        "_Exp",
-        "经验条 (_Exp)",
-        Color::rgb(110, 178, 250),
         false,
         true,
     ),
@@ -143,7 +136,7 @@ pub fn build_addon_layout_scene_with_live_synthesis(
 }
 
 /// 构建 `ADDON.DAT` 布局调试场景，并严格按实时窗口打开状态过滤弹窗框：
-/// - 常驻 HUD 控件（热键栏 `_ActionBar*`、状态栏 `_ParameterWidget`、经验条 `_Exp`）保持绘制；
+/// - 常驻 HUD 控件（热键栏 `_ActionBar*`、状态栏 `_ParameterWidget`）保持绘制；
 /// - `Synthesis` 仅在 `visibility.synthesis_open == true` 时绘制；
 /// - `Character` 仅在 `visibility.character_panel_open == true` 时绘制；
 /// - `RecipeNote` / `WKSRecipeNotebook` 等未检测打开的弹窗默认隐藏，绝不常驻遮挡屏幕中央。
@@ -163,7 +156,7 @@ pub fn build_addon_layout_scene_with_visibility(
         AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
             .with_buffer_to_game_scale(buffer_to_game_scale);
 
-    // 1. 常驻 HUD 控件（状态栏 / 经验条）+ 当前实际已打开的弹窗（制作作业 / 角色面板）
+    // 1. 常驻 HUD 控件（状态栏）+ 当前实际已打开的弹窗（制作作业 / 角色面板）
     for &(addon_name, label, color, dashed, always_visible) in TRACKED_CRAFT_WINDOWS {
         let should_draw = (always_visible && snapshot.is_addon_hud_visible(addon_name))
             || (addon_name == "Synthesis" && visibility.synthesis_open)
@@ -631,14 +624,34 @@ pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
             }
         }
 
-        // 2. 角色面板 (`Character`) 打开并识别到三围时：绘制三围紧凑框与实时读数（作业 / 加工 / CP）
+        // 2. 角色面板 (`Character`) 打开并识别到职业/等级/三围时：绘制紧凑框与实时读数
         if input.character_panel_open
             && let Some(stats) = input.character_stats
-            && (stats.craftsmanship.is_some() || stats.control.is_some() || stats.max_cp.is_some())
+            && (stats.job.is_some()
+                || stats.level.is_some()
+                || stats.craftsmanship.is_some()
+                || stats.control.is_some()
+                || stats.max_cp.is_some())
             && let Some(entry) = snapshot.addon.get_by_name("Character")
         {
             let cal = character_window_calibration(&projector, entry, Some(stats));
             let rois = CharacterWindowRois::default();
+            if let Some(lv) = stats.level {
+                push_key_reading_box(
+                    &mut scene,
+                    cal.to_pixel_rect(rois.job_level),
+                    &format!("Lv.{lv}"),
+                    Color::AMBER,
+                );
+            }
+            if let Some(job) = stats.job {
+                push_key_reading_box_below(
+                    &mut scene,
+                    cal.to_pixel_rect(rois.job_name),
+                    job.full_name_cn(),
+                    Color::AMBER,
+                );
+            }
             if let Some(craft) = stats.craftsmanship {
                 push_key_reading_box(
                     &mut scene,
@@ -829,8 +842,7 @@ pub fn build_vision_roi_scene(
 
 /// 在 `LAYER_VISION_ROIS` 图层绘制辅助 OCR 窗口外框与纯调试 ROI：
 /// - 状态栏 (`_ParameterWidget`) 外框 + `ROI: CP条`（制作窗关闭时补画 `CP数值` 调试 ROI；制作窗打开时由 `LAYER_KEY_READINGS` 共享绘制）
-/// - 经验条 (`_Exp`) 外框 + 职业/等级 OCR ROI（常驻 HUD）
-/// - 角色面板 (`Character`) 外框 + 状态页角标 + `ROI: CP条`（未识别到具体三围数字时补画 `ROI: 作业精度/加工精度/制作力` 调试占位框；已识别到数字时由 `LAYER_KEY_READINGS` 共享绘制）
+/// - 角色面板 (`Character`) 外框 + 状态页角标 + `ROI: CP条`（未识别到具体职业/等级/三围时补画调试占位框；已识别到读数时由 `LAYER_KEY_READINGS` 共享绘制）
 #[allow(clippy::too_many_arguments)]
 pub fn build_auxiliary_vision_roi_scene(
     snapshot: &DatSnapshot,
@@ -839,7 +851,6 @@ pub fn build_auxiliary_vision_roi_scene(
     buffer_to_game_scale: f32,
     synthesis_open: bool,
     cp_reading: Option<ValuePair>,
-    exp_bar: Option<&ExpBarReading>,
     character_panel_open: bool,
     character_stats: Option<&CharacterStatsReading>,
 ) -> OverlayScene {
@@ -951,7 +962,7 @@ pub fn build_auxiliary_vision_roi_scene(
                 x: projected.x + 2.0,
                 y: (projected.y - 20.0).max(2.0),
                 text: format!(
-                    "角色面板 (Character) · 三围 OCR · scale {:.2}",
+                    "角色面板 (Character) · 职业/等级/三围 OCR · scale {:.2}",
                     cal.eff_scale
                 ),
                 text_color: Color::AMBER,
@@ -1001,6 +1012,24 @@ pub fn build_auxiliary_vision_roi_scene(
                 StrokeStyle::Solid,
             );
         }
+        if character_stats.and_then(|s| s.level).is_none() {
+            push_roi_box(
+                &mut scene,
+                cal.to_pixel_rect(rois.job_level),
+                "ROI: 等级",
+                Color::AMBER,
+                StrokeStyle::Solid,
+            );
+        }
+        if character_stats.and_then(|s| s.job).is_none() {
+            push_roi_box_below(
+                &mut scene,
+                cal.to_pixel_rect(rois.job_name),
+                "ROI: 职业",
+                Color::AMBER,
+                StrokeStyle::Solid,
+            );
+        }
         if character_stats.and_then(|s| s.control).is_none() {
             push_roi_box_below(
                 &mut scene,
@@ -1010,51 +1039,6 @@ pub fn build_auxiliary_vision_roi_scene(
                 StrokeStyle::Solid,
             );
         }
-    }
-
-    // 3. 经验条 (_Exp): 职业名 + 等级识别 ROI
-    if let Some(entry) = snapshot.addon.get_by_name("_Exp") {
-        let projected = projector.project_entry(entry);
-        let cal = WindowCalibration::from_prior(AnchorPrior {
-            projected_window: projected,
-            base_width: f32::from(entry.width.max(1)),
-            base_height: f32::from(entry.height.max(1)),
-        });
-        let rois = ExpBarRois::default();
-        let accent = Color::rgb(110, 178, 250);
-
-        scene.push(
-            LAYER_VISION_ROIS,
-            OverlayPrimitive::Rect {
-                space: CoordSpace::WindowFramePixel,
-                x: projected.x,
-                y: projected.y,
-                width: projected.width,
-                height: projected.height,
-                fill: Some(accent.with_alpha(14)),
-                stroke: Some((
-                    accent.with_alpha(220),
-                    1.6,
-                    StrokeStyle::Dashed {
-                        dash: 5.0,
-                        gap: 3.0,
-                    },
-                )),
-                radius: 3.0,
-            },
-        );
-        let exp_label = match exp_bar.and_then(|e| e.job.map(|j| (j, e.level))) {
-            Some((job, Some(lv))) => format!("经验条: {} Lv.{lv}", job.full_name_cn()),
-            Some((job, None)) => format!("经验条: {}", job.full_name_cn()),
-            None => "ROI: 职业/等级 (_Exp)".to_string(),
-        };
-        push_roi_box_below(
-            &mut scene,
-            cal.to_pixel_rect(rois.job_level_row),
-            &exp_label,
-            accent,
-            StrokeStyle::Solid,
-        );
     }
 
     scene
@@ -1458,7 +1442,6 @@ pub fn build_cosmic_windows_debug_scene(
 pub enum VirtualHudElementKind {
     Hotbar,
     ParameterWidget,
-    ExpBar,
     DutyAction,
     Character,
 }
@@ -1690,7 +1673,7 @@ pub fn resolve_hud_strip_placement(input: &HudPlacementInput<'_>) -> HudPlacemen
     }
 }
 
-/// 从 `ADDON.DAT` 快照收集已知可见 UI 障碍物矩形（可见热键栏、状态栏、经验条、任务指令、已打开的角色面板）
+/// 从 `ADDON.DAT` 快照收集已知可见 UI 障碍物矩形（可见热键栏、状态栏、任务指令、已打开的角色面板）
 pub fn collect_addon_hud_obstacles(
     snapshot: &DatSnapshot,
     frame_size: (u32, u32),
@@ -1760,15 +1743,6 @@ pub fn collect_virtual_hud_elements(
                 rect: projector.project_entry(entry),
             });
         }
-        if snap.is_hud_element_visible(HudElement::ExpBar)
-            && let Some(entry) = snap.addon.get_by_name("_Exp")
-        {
-            obstacles.push(VirtualHudObstacle {
-                label: "经验条".to_string(),
-                kind: VirtualHudElementKind::ExpBar,
-                rect: projector.project_entry(entry),
-            });
-        }
         if action_contents_visible && let Some(entry) = snap.addon.get_by_name("_ActionContents") {
             obstacles.push(VirtualHudObstacle {
                 label: "特殊技".to_string(),
@@ -1797,8 +1771,6 @@ pub fn collect_virtual_hud_elements(
     let hb_x = (vw - hb_w) * 0.5;
     let param_w = hb_w * 0.84;
     let param_h = (vh * 0.036).max(22.0 * s);
-    let exp_w = hb_w * 0.80;
-    let exp_h = (vh * 0.024).max(16.0 * s);
 
     let obstacles = vec![
         VirtualHudObstacle {
@@ -1815,11 +1787,6 @@ pub fn collect_virtual_hud_elements(
             label: "HB2".to_string(),
             kind: VirtualHudElementKind::Hotbar,
             rect: PixelRect::new(hb_x, vh * 0.87, hb_w, hb_h),
-        },
-        VirtualHudObstacle {
-            label: "经验条".to_string(),
-            kind: VirtualHudElementKind::ExpBar,
-            rect: PixelRect::new((vw - exp_w) * 0.5, vh * 0.945, exp_w, exp_h),
         },
     ];
     (synthesis_rect, obstacles, false)

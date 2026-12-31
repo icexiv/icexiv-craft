@@ -866,8 +866,8 @@ mod tests {
     use ffprofile::GeometryCalibration;
     use local_api::{LocalApiServer, http_get_raw};
     use vision::{
-        CharacterStatsReading, ExpBarReading, HotbarGcdReading, ObservedCraftingBuffs,
-        SynthesisObservation, SynthesisWindowRois, ValuePair,
+        CharacterStatsReading, HotbarGcdReading, ObservedCraftingBuffs, SynthesisObservation,
+        SynthesisWindowRois, ValuePair,
     };
 
     #[test]
@@ -1121,6 +1121,8 @@ mod tests {
         let mut debouncer = CharacterStatsDebouncer::default();
         let mk = |craft: u16, ctrl: u16, cp: u16| CharacterStatsReading {
             window_open: true,
+            job: None,
+            level: None,
             craftsmanship: Some(craft),
             control: Some(ctrl),
             max_cp: Some(cp),
@@ -1302,7 +1304,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -1357,7 +1358,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -1383,7 +1383,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -1409,7 +1408,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -1452,7 +1450,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -1831,11 +1828,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading {
-                    job: Some(DoHJob::Wvr),
-                    level: Some(100),
-                    ..Default::default()
-                },
                 false,
                 None,
                 &worker_cfg,
@@ -2203,7 +2195,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2242,7 +2233,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2266,7 +2256,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2297,7 +2286,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2448,7 +2436,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2482,7 +2469,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2513,7 +2499,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -2616,7 +2601,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -2655,7 +2639,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -3188,6 +3171,8 @@ mod tests {
         s.apply_auto_synced_character_stats(
             DoHJob::Wvr,
             CharacterStatsSyncResult {
+                job: DoHJob::Wvr,
+                level: Some(100),
                 craftsmanship: 5610,
                 control: 5590,
                 max_cp: 740,
@@ -3621,7 +3606,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 buff_empty,
-                ExpBarReading::default(),
                 false,
                 None,
                 cfg,
@@ -3994,7 +3978,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -4017,7 +4000,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -4040,7 +4022,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -4139,7 +4120,7 @@ mod tests {
             "frame must contain real non-black pixels"
         );
         println!(
-            "[LIVE PROBE] Single-frame OK: backend={} window={}({}) dims={}x{} capture={:.1}ms luma={:.1} exp={:?} window_open={} read={:.1}ms",
+            "[LIVE PROBE] Single-frame OK: backend={} window={}({}) dims={}x{} capture={:.1}ms luma={:.1} window_open={} read={:.1}ms",
             probe.backend,
             probe.window_native_id,
             probe.window_class,
@@ -4147,7 +4128,6 @@ mod tests {
             probe.frame_size.1,
             probe.capture_ms,
             probe.mean_luma,
-            probe.exp_bar,
             probe.window_open,
             probe.read_ms
         );
@@ -4799,7 +4779,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 true,
                 None,
                 &worker_cfg,
@@ -4922,7 +4901,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default().with_normal_hq_offset(),
                     Some(true),
-                    ExpBarReading::default(),
                     true,
                     None,
                     &worker_cfg,
@@ -5099,7 +5077,6 @@ mod tests {
             mk_entry_bytes("RecipeNote", 50.0, 48.0, 680, 560, 1.0),
             mk_entry_bytes("WKSRecipeNotebook", 50.0, 50.0, 660, 540, 1.0),
             mk_entry_bytes("_ParameterWidget", 50.0, 88.0, 512, 44, 1.0),
-            mk_entry_bytes("_Exp", 50.0, 95.0, 486, 44, 1.0),
         ];
         let mut raw_addon = vec![0u8; 0x70];
         raw_addon[16..20].copy_from_slice(b"ADDN");
@@ -5148,13 +5125,6 @@ mod tests {
         state.dat_snapshot = Some(snap);
         state.live.frame_size = Some((1626, 828));
         state.live.cp = ValuePair::new(580, 664);
-        state.live.last_exp_bar = Some(ExpBarReading {
-            job: Some(DoHJob::Wvr),
-            level: Some(100),
-            job_score: 0.96,
-            level_confidence: 0.95,
-            ..Default::default()
-        });
 
         // A. When Synthesis and Character are NOT open: hide all unopened popup frames & ROIs
         //    (Character / RecipeNote / WKSRecipeNotebook / Synthesis), keeping only persistent HUD widgets.
@@ -5216,13 +5186,13 @@ mod tests {
         assert!(
             closed_layout_labels
                 .iter()
-                .any(|t| t.contains("经验条 (_Exp)"))
+                .all(|t| !t.contains("_Exp") && !t.contains("经验条"))
         );
         assert!(closed_roi_labels.iter().any(|t| t.contains("CP 580/664")));
         assert!(
             closed_roi_labels
                 .iter()
-                .any(|t| t.contains("经验条: 裁衣匠 Lv.100"))
+                .all(|t| !t.contains("_Exp") && !t.contains("经验条"))
         );
 
         // B. When Synthesis and Character ARE detected open: draw both boxes & ROIs (still hiding RecipeNote/WKS).
@@ -5275,8 +5245,10 @@ mod tests {
             "missing _ParameterWidget layout box: {layout_labels:?}"
         );
         assert!(
-            layout_labels.iter().any(|t| t.contains("经验条 (_Exp)")),
-            "missing _Exp layout box: {layout_labels:?}"
+            layout_labels
+                .iter()
+                .all(|t| !t.contains("_Exp") && !t.contains("经验条")),
+            "_Exp must no longer appear in Debug Overlay layout: {layout_labels:?}"
         );
 
         let roi_labels: Vec<&str> = scene
@@ -5289,11 +5261,12 @@ mod tests {
             })
             .collect();
         for expected in [
+            "ROI: 职业",
+            "ROI: 等级",
             "ROI: 作业精度",
             "ROI: 加工精度",
             "ROI: 制作力",
             "CP 580/664",
-            "经验条: 裁衣匠 Lv.100",
         ] {
             assert!(
                 roi_labels.iter().any(|t| t.contains(expected)),
@@ -5560,7 +5533,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5585,7 +5557,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5611,7 +5582,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5654,8 +5624,8 @@ mod tests {
         use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction};
         use ffprofile::DutyActionLayoutMode;
         use vision::{
-            DutySteadyHandObservation, DutySteadyHandObservationSource, ExpBarReading,
-            HotbarGcdReading, SynthesisObservation, SynthesisWindowRois, ValuePair,
+            DutySteadyHandObservation, DutySteadyHandObservationSource, HotbarGcdReading,
+            SynthesisObservation, SynthesisWindowRois, ValuePair,
         };
 
         let prof = CrafterProfile {
@@ -5758,7 +5728,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5800,7 +5769,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -5846,7 +5814,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5875,7 +5842,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -5939,7 +5905,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_craft2,
@@ -5966,7 +5931,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg_craft2,
@@ -6010,7 +5974,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg_craft2,
@@ -6159,7 +6122,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -6249,7 +6211,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -6774,7 +6735,6 @@ mod tests {
                       cfg: &SharedWorkerConfig,
                       obs: SynthesisObservation,
                       gcd: Option<HotbarGcdReading>,
-                      exp: ExpBarReading,
                       ts_ms: u64| {
             pl.ingest_sample(
                 "mock",
@@ -6788,7 +6748,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                exp,
                 false,
                 None,
                 cfg,
@@ -6811,19 +6770,41 @@ mod tests {
             observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
             confidence: 0.99,
         };
-        let exp_crp = ExpBarReading {
-            job: Some(DoHJob::Crp),
-            level: Some(100),
-            ..Default::default()
+        let mk_crp_gearset_snap = || {
+            let mut gs = ffprofile::GearsetData {
+                current_gearset_index: 3,
+                has_unsaved_changes: false,
+                ..Default::default()
+            };
+            gs.entries[3].id = 3;
+            gs.entries[3].name = "刻木匠".to_string();
+            gs.entries[3].class_job_id = DoHJob::Crp.class_job_id();
+            gs.entries[3].flags = ffprofile::GEARSET_FLAG_EXISTS;
+            gs.entries[3].items[0].item_id = 49_148;
+            ffprofile::FfxivProfileSnapshot {
+                config_dir: PathBuf::new(),
+                character_id: "TEST_RULE4".to_string(),
+                character_dir: PathBuf::new(),
+                cfg: icexiv_data::dat::FfxivCfg::default(),
+                common: icexiv_data::dat::CommonDat::default(),
+                hotbar: icexiv_data::dat::HotbarData::default(),
+                keybind: icexiv_data::dat::KeybindData::default(),
+                addon: icexiv_data::dat::AddonData::default(),
+                control_mode: ffprofile::ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
+                gearset: Some(gs),
+                file_timestamps: Default::default(),
+                loaded_at: std::time::SystemTime::now(),
+            }
         };
 
-        // 1. Open s_1 -> Staging (0 DB writes) + Rule 4: `_Exp` showing CRP while window_open MUST NOT switch job!
+        // 1. Open s_1 -> Staging (0 DB writes) + Rule 4: synced `GEARSET.DAT` showing CRP while window_open MUST NOT switch job!
         let p_open = ingest(
             &mut pipeline,
             &worker_cfg,
             obs_s1.clone(),
             gcd_bright,
-            exp_crp.clone(),
             1_000,
         );
         assert_eq!(
@@ -6833,10 +6814,11 @@ mod tests {
         assert_eq!(p_open.casting_transition.gate_phase, TurnGatePhase::Settled);
         assert!(p_open.persist_ops.is_empty());
         state.apply_runtime_sample(p_open);
+        state.apply_dat_reloaded(mk_crp_gearset_snap());
         assert_eq!(
             state.config.selected_job,
             DoHJob::Wvr,
-            "_Exp must be frozen while craft window is open"
+            "GEARSET.DAT auto-switch must be frozen while craft window is open"
         );
         assert_eq!(
             state.live_points.len(),
@@ -6855,7 +6837,6 @@ mod tests {
             &worker_cfg,
             obs_jitter,
             gcd_bright,
-            exp_crp.clone(),
             1_220,
         );
         assert!(p_jit.persist_ops.is_empty());
@@ -6876,7 +6857,6 @@ mod tests {
             &worker_cfg,
             obs_s1.clone(),
             gcd_dim,
-            ExpBarReading::default(),
             1_500,
         );
         assert!(p_mis1.casting_transition.is_casting_transition);
@@ -6886,7 +6866,6 @@ mod tests {
             &worker_cfg,
             obs_s1.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             1_720,
         );
         assert!(p_mis2.casting_transition.is_casting_transition);
@@ -6900,7 +6879,6 @@ mod tests {
             &worker_cfg,
             obs_s1.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             1_940,
         );
         assert!(!p_mis3.casting_transition.is_casting_transition);
@@ -6927,7 +6905,6 @@ mod tests {
             &worker_cfg,
             obs_s1.clone(),
             gcd_dim,
-            ExpBarReading::default(),
             2_200,
         );
         let _ = ingest(
@@ -6935,7 +6912,6 @@ mod tests {
             &worker_cfg,
             obs_s1_qi.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             2_420,
         );
         let p_qi = ingest(
@@ -6943,7 +6919,6 @@ mod tests {
             &worker_cfg,
             obs_s1_qi,
             gcd_bright,
-            ExpBarReading::default(),
             2_640,
         );
         assert_eq!(p_qi.inferred_action, Some(ExpertAction::QuickInnovation));
@@ -6964,7 +6939,6 @@ mod tests {
             &worker_cfg,
             obs_s1.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             2_860,
         );
         assert_eq!(
@@ -7017,7 +6991,6 @@ mod tests {
             &worker_cfg,
             obs_s2.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             3_100,
         );
         assert!(
@@ -7029,7 +7002,6 @@ mod tests {
             &worker_cfg,
             obs_s2,
             gcd_bright,
-            ExpBarReading::default(),
             3_320,
         );
         assert!(p_m2.casting_transition.missed_gcd_sync);
@@ -7059,7 +7031,6 @@ mod tests {
             &worker_cfg,
             obs_s4.clone(),
             gcd_bright,
-            ExpBarReading::default(),
             3_600,
         );
         let p_jump = ingest(
@@ -7067,7 +7038,6 @@ mod tests {
             &worker_cfg,
             obs_s4,
             gcd_bright,
-            ExpBarReading::default(),
             3_820,
         );
         assert!(p_jump.casting_transition.missed_gcd_sync);
@@ -7128,26 +7098,23 @@ mod tests {
             (3, 2, None, None)
         );
 
-        // 8. Rule 4 recovery: once craft window closes, `_Exp` auto-job-switch immediately resumes!
+        // 8. Rule 4 recovery: once craft window closes, pending `GEARSET.DAT` auto-job-switch immediately resumes!
         let obs_closed = SynthesisObservation {
             window_open: false,
             ..Default::default()
         };
-        for i in 0..2u64 {
-            let pc = ingest(
-                &mut pipeline,
-                &worker_cfg,
-                obs_closed.clone(),
-                None,
-                exp_crp.clone(),
-                4_200 + i * 220,
-            );
-            state.apply_runtime_sample(pc);
-        }
+        let pc = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_closed,
+            None,
+            4_200,
+        );
+        state.apply_runtime_sample(pc);
         assert_eq!(
             state.config.selected_job,
             DoHJob::Crp,
-            "_Exp auto-switch must resume once craft window closes"
+            "GEARSET.DAT auto-switch must resume once craft window closes"
         );
 
         // 9. Honest Replay Step Detail UI + Sidebar complete vs incomplete badges (Light & Dark)
@@ -7838,8 +7805,6 @@ mod tests {
             "制作作业 (Synthesis)",
             "角色面板 (Character)",
             "状态栏 (_ParameterWidget)",
-            "经验条 (_Exp)",
-            "经验条: 裁衣匠 Lv.100",
             "锚点: 作业中止",
             "ROI: CP条",
             "ROI: HQ%",
@@ -7853,8 +7818,14 @@ mod tests {
                 "Debug overlay missing expected debug element '{expected_debug}': {debug_labels:?}"
             );
         }
+        assert!(
+            debug_labels
+                .iter()
+                .all(|t| !t.contains("_Exp") && !t.contains("经验条")),
+            "Debug overlay must NOT include removed _Exp elements: {debug_labels:?}"
+        );
 
-        // 3. Idle + Character panel open (pressing C outside crafting): Clean mode draws ONLY the 3-stat readings
+        // 3. Idle + Character panel open (pressing C outside crafting): Clean mode draws job, level, and 3-stat readings
         let mut char_only_state = render_audit::build_fix821_overlay_comparison_state();
         char_only_state.live.is_crafting = false;
         char_only_state.live.synthesis_window_rect = None;
@@ -7866,7 +7837,7 @@ mod tests {
             .build_live_overlay_scene()
             .filter_by_mask(clean_mask);
         let char_clean_labels = collect_labels(&char_clean_scene);
-        for expected in ["作业 5634", "加工 5629", "CP 764"] {
+        for expected in ["裁衣匠", "Lv.100", "作业 5634", "加工 5629", "CP 764"] {
             assert!(
                 char_clean_labels.contains(&expected),
                 "Idle Character-open Clean mode must show '{expected}': {char_clean_labels:?}"
@@ -8026,11 +7997,6 @@ mod tests {
             SynthesisLayoutKind::from_rois(&compact_rois, true),
             SynthesisLayoutKind::Collectable
         );
-        let exp_wvr = ExpBarReading {
-            job: Some(DoHJob::Wvr),
-            level: Some(100),
-            ..ExpBarReading::default()
-        };
 
         for (obs, ts) in [
             (&obs_s1, 1_000u64),
@@ -8050,7 +8016,6 @@ mod tests {
                     None,
                     compact_rois,
                     Some(true),
-                    exp_wvr.clone(),
                     false,
                     None,
                     &worker_cfg,
@@ -8155,11 +8120,6 @@ mod tests {
         ));
         coll_s2.quality = Some(ValuePair::new(1_000, spec_coll.max_quality));
         coll_s2.cp = Some(ValuePair::new(658, 664));
-        let exp_coll = ExpBarReading {
-            job: Some(true_coll_job),
-            level: Some(100),
-            ..ExpBarReading::default()
-        };
         for (obs, ts) in [
             (&coll_s1, 1_000u64),
             (&coll_s2, 3_500u64),
@@ -8178,7 +8138,6 @@ mod tests {
                     None,
                     compact_rois,
                     Some(true),
-                    exp_coll.clone(),
                     false,
                     None,
                     &coll_worker_cfg,
@@ -8381,13 +8340,6 @@ mod tests {
         state.live.capture_ms = Some(19.5);
         state.live.in_deterministic_kill_zone = true;
         state.live.expected_remaining_steps = Some(7.5);
-        let _ = state.exp_debouncer.observe(&ExpBarReading {
-            job: Some(DoHJob::Wvr),
-            level: Some(100),
-            job_score: 0.99,
-            level_confidence: 0.99,
-            ..Default::default()
-        });
         state.overlay_backend.set_enabled(true);
         state.overlay_backend.set_paused(false);
         assert!(state.overlay_backend.is_enabled());
@@ -8429,20 +8381,6 @@ mod tests {
         assert!(!state.live.in_deterministic_kill_zone);
         assert!(state.live.expected_remaining_steps.is_none());
         assert!(state.live.recommendations.is_empty());
-        // exp_debouncer was reset: a single observation must NOT immediately emit (needs 2 consecutive frames).
-        assert!(
-            state
-                .exp_debouncer
-                .observe(&ExpBarReading {
-                    job: Some(DoHJob::Wvr),
-                    level: Some(100),
-                    job_score: 0.99,
-                    level_confidence: 0.99,
-                    ..Default::default()
-                })
-                .is_none(),
-            "exp_debouncer must be reset on stop_monitoring"
-        );
 
         // Local API HTTP /v1/state must reflect idle & monitoring=false.
         let base_url = format!("http://{}", server.bound_addr());
@@ -8880,7 +8818,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -8907,7 +8844,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -8938,7 +8874,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -8986,7 +8921,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -12232,7 +12166,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12280,7 +12213,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12308,7 +12240,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12360,7 +12291,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12445,7 +12375,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12482,7 +12411,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -12579,7 +12507,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12614,7 +12541,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12641,7 +12567,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12674,7 +12599,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12772,7 +12696,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12800,7 +12723,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12822,7 +12744,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12852,7 +12773,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12874,7 +12794,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12905,7 +12824,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12939,7 +12857,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12963,7 +12880,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -12986,7 +12902,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13012,7 +12927,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13034,7 +12948,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13057,7 +12970,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13139,7 +13051,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13174,7 +13085,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13203,7 +13113,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13326,7 +13235,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13361,7 +13269,6 @@ mod tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &worker_cfg,
@@ -13461,7 +13368,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13512,7 +13418,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13538,7 +13443,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -13773,7 +13677,7 @@ mod tests {
             loaded_at: std::time::SystemTime::now(),
         };
 
-        // 1. Virtual HUD preview includes HB1/HB2/HB3, ParameterWidget, ExpBar, and excludes bar 8
+        // 1. Virtual HUD preview includes HB1/HB2/HB3, ParameterWidget, and excludes bar 8 & removed _Exp
         let (_, obstacles, loaded) = overlay_builders::collect_virtual_hud_elements(
             Some(&snap),
             (3840, 2160),
@@ -13802,9 +13706,9 @@ mod tests {
             "hidden HB8 must not appear: {labels:?}"
         );
         assert!(labels.contains(&"参数栏"));
-        assert!(labels.contains(&"经验条"));
+        assert!(!labels.contains(&"经验条"));
 
-        // Hiding CharaParamDisp & ExpDisp removes them from virtual preview
+        // Hiding CharaParamDisp removes 参数栏 from virtual preview
         snap.control0 = Some(ControlDat {
             hotbar_disp: Some(0b00_0000_0111),
             chara_param_disp: Some(false),
@@ -14040,7 +13944,7 @@ mod tests {
             for (label, setup, expected_needles) in [
                 ("auto-175", 0u8, vec!["超空间缝针", "自动识别", "1.75×"]),
                 ("auto-150", 1u8, vec!["卓越缝针", "自动识别", "1.50×"]),
-                ("unsynced", 2u8, vec!["套装未同步", "1.50×"]),
+                ("unsynced", 2u8, vec!["请保存当前套装", "1.50×"]),
                 (
                     "manual-override",
                     3u8,
@@ -14159,7 +14063,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14192,7 +14095,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -14236,7 +14138,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14320,7 +14221,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14399,7 +14299,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -14437,7 +14336,6 @@ mod tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(true),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &worker_cfg,
@@ -14486,7 +14384,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14511,7 +14408,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -14545,7 +14441,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14588,7 +14483,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14620,7 +14514,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -14664,7 +14557,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14690,7 +14582,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14717,7 +14608,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -14744,7 +14634,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -14769,7 +14658,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 None,
-                ExpBarReading::default(),
                 false,
                 None,
                 &worker_cfg,
@@ -15309,7 +15197,7 @@ mod tests {
         use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
         use state::AppState;
         use vision::{
-            ExpBarReading, ObservedCraftingBuffs, SynthesisObservation, SynthesisWindowRois,
+            ObservedCraftingBuffs, SynthesisObservation, SynthesisWindowRois,
             ValuePair,
         };
 
@@ -15379,7 +15267,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -15426,7 +15313,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     None,
-                    ExpBarReading::default(),
                     false,
                     None,
                     &worker_cfg,
@@ -15829,8 +15715,8 @@ mod tests {
         use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction};
         use ffprofile::DutyActionLayoutMode;
         use vision::{
-            DutySteadyHandObservation, DutySteadyHandObservationSource, ExpBarReading,
-            HotbarGcdReading, IconAvailabilityState, ObservedCraftingBuffs, SynthesisObservation,
+            DutySteadyHandObservation, DutySteadyHandObservationSource, HotbarGcdReading,
+            IconAvailabilityState, ObservedCraftingBuffs, SynthesisObservation,
             SynthesisWindowRois, ValuePair,
         };
 
@@ -15942,7 +15828,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -15976,7 +15861,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16014,7 +15898,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16051,7 +15934,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -16080,7 +15962,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16109,7 +15990,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16142,7 +16022,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -16172,7 +16051,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(false),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -16213,7 +16091,6 @@ mod tests {
                         None,
                         SynthesisWindowRois::default(),
                         Some(false),
-                        ExpBarReading::default(),
                         false,
                         None,
                         &cfg,
@@ -16249,7 +16126,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16745,7 +16621,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &pinned_cfg,
@@ -16885,7 +16760,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16922,7 +16796,6 @@ mod tests {
                     None,
                     SynthesisWindowRois::default(),
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -16949,7 +16822,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -16975,7 +16847,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17005,7 +16876,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17035,7 +16905,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17168,7 +17037,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 c,
@@ -17295,7 +17163,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(false),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17552,7 +17419,7 @@ mod tests {
         use craft_sim::{CraftCondition, CrafterProfile, DoHJob};
         use ffprofile::GeometryCalibration;
         use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
-        use vision::{ExpBarReading, SynthesisObservation, SynthesisWindowRois, ValuePair};
+        use vision::{SynthesisObservation, SynthesisWindowRois, ValuePair};
 
         let prof = CrafterProfile {
             level: 100,
@@ -17614,7 +17481,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17646,7 +17512,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17701,7 +17566,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -17743,7 +17607,6 @@ mod tests {
                 None,
                 SynthesisWindowRois::default(),
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -18228,8 +18091,8 @@ mod tests {
         use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
         use vision::{
             DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
-            ExpBarReading, IconAvailabilityState, SynthesisObservation, SynthesisWindowRois,
-            TextMatchCandidate, TextMatchResult, ValuePair,
+            IconAvailabilityState, SynthesisObservation, SynthesisWindowRois, TextMatchCandidate,
+            TextMatchResult, ValuePair,
         };
 
         let db = RecipeDatabase::embedded();
@@ -18466,7 +18329,6 @@ mod tests {
                 None,
                 test_rois,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -18506,7 +18368,6 @@ mod tests {
                 None,
                 test_rois,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -18552,7 +18413,6 @@ mod tests {
                     None,
                     test_rois,
                     Some(true),
-                    ExpBarReading::default(),
                     false,
                     None,
                     &cfg,
@@ -18604,7 +18464,6 @@ mod tests {
                 None,
                 test_rois,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -18630,7 +18489,6 @@ mod tests {
                 None,
                 test_rois,
                 Some(true),
-                ExpBarReading::default(),
                 false,
                 None,
                 &cfg,
@@ -18866,5 +18724,202 @@ mod tests {
                 .all(|t| !t.contains("探索任务") && !t.contains("宇宙笔记")),
             "Debug overlay must NOT draw cosmic boxes when experimental mode is OFF: {off_labels:?}"
         );
+    }
+
+    #[test]
+    fn gearset_dat_edge_triggered_job_auto_switch_respects_manual_override_combat_ignore_and_unsaved_hint()
+    {
+        use crate::state::GearsetUnsyncedReason;
+        use ffprofile::{GEARSET_FLAG_EXISTS, GEARSET_INDEX_NONE, GearsetData};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_gearset_autoswitch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cfg_dir = tmp_dir.join("ffxiv_cfg");
+        let char_id = "FFXIV_CHR0000000000000001";
+        let char_dir = cfg_dir.join(char_id);
+        std::fs::create_dir_all(&char_dir).expect("create temp char dir");
+        std::fs::write(
+            cfg_dir.join("FFXIV.cfg"),
+            "<FINAL FANTASY XIV Config File>\nScreenWidth\t1920\nScreenHeight\t1080\n",
+        )
+        .expect("write FFXIV.cfg");
+
+        let mk_snap_with_gearset = |idx: u8,
+                                    unsaved: bool,
+                                    entries: &[(u8, u8, u32, &str)]|
+         -> ffprofile::FfxivProfileSnapshot {
+            let mut gs = GearsetData {
+                current_gearset_index: idx,
+                has_unsaved_changes: unsaved,
+                ..Default::default()
+            };
+            for &(slot, cj, mh_id, name) in entries {
+                let e = &mut gs.entries[usize::from(slot)];
+                e.id = slot;
+                e.class_job_id = cj;
+                e.name = name.to_string();
+                e.flags = GEARSET_FLAG_EXISTS;
+                e.items[0].item_id = mh_id;
+            }
+            ffprofile::FfxivProfileSnapshot {
+                config_dir: cfg_dir.clone(),
+                character_id: char_id.to_string(),
+                character_dir: char_dir.clone(),
+                cfg: icexiv_data::dat::FfxivCfg {
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    ..Default::default()
+                },
+                common: icexiv_data::dat::CommonDat::default(),
+                hotbar: icexiv_data::dat::HotbarData::default(),
+                keybind: icexiv_data::dat::KeybindData::default(),
+                addon: icexiv_data::dat::AddonData::default(),
+                control_mode: ffprofile::ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
+                gearset: Some(gs),
+                file_timestamps: Default::default(),
+                loaded_at: std::time::SystemTime::now(),
+            }
+        };
+
+        let slots = [
+            (0u8, 24u8, 10_000u32, "白魔法师"),
+            (1u8, 16u8, 20_000u32, "采矿工"),
+            (2u8, DoHJob::Wvr.class_job_id(), 49_153u32, "裁衣匠"), // 1.75x
+            (3u8, DoHJob::Crp.class_job_id(), 38_715u32, "刻木匠"), // 1.50x
+        ];
+
+        let mut state = AppState::new_isolated(None);
+        state.config_path = tmp_dir.join("config.json");
+        state.config.selected_job = DoHJob::Bsm;
+
+        // 1. Startup / hot-reload with synced WVR (1.75x) -> switches to WVR + syncs 1.75x
+        state.apply_dat_reloaded(mk_snap_with_gearset(2, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(state.resolve_main_hand().effective_175);
+
+        // 2. Manual dropdown override -> subsequent unchanged reload MUST NOT overwrite it
+        state.update(Message::SelectJob(DoHJob::Alc));
+        assert_eq!(state.config.selected_job, DoHJob::Alc);
+        state.apply_dat_reloaded(mk_snap_with_gearset(2, false, &slots));
+        assert_eq!(
+            state.config.selected_job,
+            DoHJob::Alc,
+            "unchanged GEARSET.DAT reload must not override manual job selection"
+        );
+
+        // 3. Switching to combat (WHM) or gatherer (MIN) gearsets is ignored, preserving Alc
+        state.apply_dat_reloaded(mk_snap_with_gearset(0, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Alc);
+        state.apply_dat_reloaded(mk_snap_with_gearset(1, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Alc);
+
+        // 4. Switching back to WVR (slot 2) triggers a fresh edge -> switches to WVR + 1.75x
+        state.apply_dat_reloaded(mk_snap_with_gearset(2, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(state.resolve_main_hand().effective_175);
+
+        // 5. Switching to CRP (slot 3, 1.50x) switches job + drops multiplier to 1.50x
+        state.apply_dat_reloaded(mk_snap_with_gearset(3, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        assert!(!state.resolve_main_hand().effective_175);
+
+        // 6. Unsaved changes (`has_unsaved_changes = true`) keeps current job & shows clear prompt
+        state.apply_dat_reloaded(mk_snap_with_gearset(2, true, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        let mh_unsaved = state.resolve_main_hand();
+        assert_eq!(
+            mh_unsaved.gearset_unsynced,
+            Some(GearsetUnsyncedReason::UnsavedChanges)
+        );
+        assert_eq!(
+            mh_unsaved.gearset_unsynced.unwrap().sidebar_label_cn(),
+            "请保存当前套装"
+        );
+
+        // 7. No active saved gearset (`0xFF`) keeps current job & shows clear prompt
+        state.apply_dat_reloaded(mk_snap_with_gearset(GEARSET_INDEX_NONE, false, &slots));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        let mh_none = state.resolve_main_hand();
+        assert_eq!(
+            mh_none.gearset_unsynced,
+            Some(GearsetUnsyncedReason::NoActiveGearset)
+        );
+        assert_eq!(
+            mh_none.gearset_unsynced.unwrap().sidebar_label_cn(),
+            "未保存套装"
+        );
+
+        // 8. Rule 4 freeze while crafting: reload does not switch while `is_crafting == true`
+        state.live.is_crafting = true;
+        state.apply_dat_reloaded(mk_snap_with_gearset(2, false, &slots));
+        assert_eq!(
+            state.config.selected_job,
+            DoHJob::Crp,
+            "must remain frozen while synthesis window is open"
+        );
+        // Once crafting ends, edge fires immediately on next closed check
+        state.live.is_crafting = false;
+        assert!(state.sync_job_from_gearset_if_changed(false));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn character_panel_full_calibration_syncs_job_level_and_three_stats() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_char_full_calib_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let mut debouncer = CharacterStatsDebouncer::default();
+        let reading = CharacterStatsReading {
+            window_open: true,
+            job: Some(DoHJob::Ltw),
+            level: Some(62),
+            craftsmanship: Some(820),
+            control: Some(760),
+            max_cp: Some(410),
+            confidence: 0.96,
+            relocation_offset: (0.0, 0.0),
+            elapsed_ms: 2.5,
+        };
+
+        // Even though fallback job/level is WVR Lv.100, OCR'd Lv.62 governs level-aware sanity
+        // and requires 2 consecutive identical frames before emitting.
+        assert!(debouncer.observe(DoHJob::Wvr, 100, &reading).is_none());
+        let synced = debouncer
+            .observe(DoHJob::Wvr, 100, &reading)
+            .expect("2 identical frames must emit full job/level/stats calibration");
+        assert_eq!(synced.job, DoHJob::Ltw);
+        assert_eq!(synced.level, Some(62));
+        assert_eq!(synced.craftsmanship, 820);
+        assert_eq!(synced.control, 760);
+        assert_eq!(synced.max_cp, 410);
+
+        let mut state = AppState::new_isolated(None);
+        state.config_path = tmp_dir.join("config.json");
+        state.config.selected_job = DoHJob::Wvr;
+        state.apply_auto_synced_character_stats(synced.job, synced);
+
+        assert_eq!(state.config.selected_job, DoHJob::Ltw);
+        let ltw = state.config.crafter_profiles.get(DoHJob::Ltw);
+        assert_eq!(ltw.level, 62);
+        assert_eq!(ltw.craftsmanship, 820);
+        assert_eq!(ltw.control, 760);
+        assert_eq!(ltw.cp, 410);
+        assert_eq!(state.stats_level_input, "62");
+        assert!(state.config.synced_jobs.contains(&DoHJob::Ltw));
+        let status = state.stats_sync_status.as_deref().unwrap_or("");
+        assert!(
+            status.contains("制革匠") && status.contains("Lv.62") && status.contains("820"),
+            "unexpected full calibration status: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1667,7 +1667,7 @@ fn render_sidebar_profile_summary(
     let stats_tip = state
         .stats_sync_status
         .as_deref()
-        .unwrap_or("游戏中按 C 打开角色属性页可自动同步，或点「修正」手动设置");
+        .unwrap_or("游戏中按 C 打开角色「状态参数」页可自动同步职业、等级与三围，或点「修正」手动设置");
     let (stats_rect, stats_resp) =
         ui.allocate_exact_size(egui::vec2(nav_w, 14.0), egui::Sense::hover());
     if ui.is_rect_visible(stats_rect) {
@@ -1806,14 +1806,14 @@ fn render_sidebar_profile_summary(
                 name_galley,
                 p.text,
             );
-        } else if mh.gearset_unsynced.is_some() {
+        } else if let Some(reason) = mh.gearset_unsynced {
             let dot_c = egui::pos2(mh_rect.min.x + 3.5, mh_cy);
             ui.painter().circle_filled(dot_c, 3.0, p.winrate);
             let text_left = dot_c.x + 6.5;
             let max_text_w = (left_limit - text_left).max(16.0);
             let unsync_galley = layout_truncated_single_line(
                 ui,
-                "套装未同步",
+                reason.sidebar_label_cn(),
                 egui::FontId::proportional(10.4),
                 p.winrate,
                 max_text_w,
@@ -2441,27 +2441,26 @@ fn render_profile_editor_modal(
                                                 },
                                             )
                                         }
-                                    } else if mh.gearset_unsynced.is_some() {
+                                    } else if let Some(reason) = mh.gearset_unsynced {
                                         if mh.manual_override.is_manual() {
                                             (
                                                 format!(
-                                                    "套装未同步 · 已手动覆盖为 {}",
+                                                    "{} · 已手动覆盖为 {}",
+                                                    reason.sidebar_label_cn(),
                                                     mh.multiplier_label()
                                                 ),
                                                 p.winrate,
                                             )
                                         } else if mh.in_craft_detected_175 {
                                             (
-                                                "套装未同步 · 局内检测 1.75×（卓越/宇宙肝武）"
-                                                    .to_string(),
+                                                format!(
+                                                    "{} · 局内检测 1.75×（卓越/宇宙肝武）",
+                                                    reason.sidebar_label_cn()
+                                                ),
                                                 p.progress,
                                             )
                                         } else {
-                                            (
-                                                "套装未同步（更新游戏套装后自动识别，或在此手动覆盖）"
-                                                    .to_string(),
-                                                p.winrate,
-                                            )
+                                            (reason.modal_hint_cn().to_string(), p.winrate)
                                         }
                                     } else if mh.manual_override.is_manual() {
                                         (

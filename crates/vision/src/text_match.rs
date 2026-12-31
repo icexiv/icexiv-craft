@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::NormalizedRect;
 
 /// 暗底面板文字提取的默认水平字块合并最大间距倍率（相对行高 `line_h`），
-/// 保持状态/Buff/经验条等既有调用方行为完全不变。
+/// 保持状态/Buff/角色面板等既有调用方行为完全不变。
 pub const DEFAULT_TEXT_INTER_GAP_RATIO: f32 = 0.95;
 
 /// `Synthesis` 顶部 N47 配方标题的水平字块合并最大间距倍率（相对行高 `line_h`）：

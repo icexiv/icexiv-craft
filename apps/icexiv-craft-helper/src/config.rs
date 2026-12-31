@@ -699,7 +699,7 @@ pub struct AppConfig {
         deserialize_with = "deserialize_selected_job_or_default"
     )]
     pub selected_job: DoHJob,
-    /// Per-job auto-synced crafter stats (updated silently by background OCR / ExpBar).
+    /// Per-job auto-synced crafter stats (updated silently by background Character `C` OCR).
     pub crafter_profiles: CrafterProfileSet,
     /// Jobs whose stats have been auto-synced at least once via in-game Character OCR.
     #[serde(default, deserialize_with = "deserialize_doh_job_set_or_empty")]

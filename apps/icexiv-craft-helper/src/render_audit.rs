@@ -739,7 +739,7 @@ pub fn render_gearset_mainhand_audit_suite(out_dir: &Path) -> Result<Vec<PathBuf
         img_150.save(&p_150).map_err(|e| e.to_string())?;
         written.push(p_150);
 
-        // 3. Unsynced gearset (`has_unsaved_changes = true` -> explicit「套装未同步」)
+        // 3. Unsynced gearset (`has_unsaved_changes = true` -> explicit「请保存当前套装」)
         let mut s_unsynced = AppState::audit_live_state(dark, false);
         s_unsynced.overlay_enabled = false;
         s_unsynced.auto_splendorous_jobs.clear();
@@ -813,9 +813,8 @@ pub fn render_gearset_mainhand_audit_suite(out_dir: &Path) -> Result<Vec<PathBuf
 
 /// Headless render of Debug Overlay (`1626×828` Windows 11 windowed client frame) verifying:
 /// - `Synthesis` live-followed box after in-game drag + Normal HQ ROIs
-/// - `Character` outer frame + 作业精度/加工精度/制作力/CP条/状态页角标 ROIs
+/// - `Character` outer frame + 职业/等级/作业精度/加工精度/制作力/CP条/状态页角标 ROIs
 /// - `_ParameterWidget` outer frame + CP条/CP数值 ROIs
-/// - `_Exp` outer frame + 职业/等级 ROI
 /// - Expert Copilot HUD Card on TopRight
 fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
     let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
@@ -836,7 +835,6 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
         mk_entry("Synthesis", 50.0, 42.0, 476, 379, 1.0),
         mk_entry("Character", 22.0, 46.0, 736, 622, 0.85),
         mk_entry("_ParameterWidget", 50.0, 86.0, 512, 44, 1.0),
-        mk_entry("_Exp", 50.0, 95.0, 486, 44, 1.0),
     ];
     let mut raw_addon = vec![0u8; 0x70];
     raw_addon[16..20].copy_from_slice(b"ADDN");
@@ -907,13 +905,6 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
         observed_buffs: None,
         confidence: 0.98,
     });
-    state.live.last_exp_bar = Some(vision::ExpBarReading {
-        job: Some(craft_sim::DoHJob::Wvr),
-        level: Some(100),
-        job_score: 0.97,
-        level_confidence: 0.96,
-        ..Default::default()
-    });
 
     let scene = state.build_live_overlay_scene();
     let renderer = match crate::theme::overlay_cjk_font_bytes() {
@@ -948,7 +939,7 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
 /// - TopRight: compact HUD card with long estimate line (`满品100% · 均品10500 · 完工100% · CP+0 耐-5 · 剩14步`)
 ///   cleanly on 1 line (zero orphan「步」wrap or bottom border collision)
 /// - TopLeft: full HUD card with the exact same long estimate line + sparkline
-/// - Center/Bottom: Debug Overlay with Synthesis open, `_ParameterWidget`/`_Exp` persistent HUD visible,
+/// - Center/Bottom: Debug Overlay with Synthesis open, `_ParameterWidget` persistent HUD visible,
 ///   and unopened `Character`/`RecipeNote`/`WKSRecipeNotebook` completely hidden (clutter-free!)
 pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
     let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
@@ -971,7 +962,6 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
         mk_entry("RecipeNote", 50.0, 48.0, 680, 560, 1.0),
         mk_entry("WKSRecipeNotebook", 50.0, 50.0, 660, 540, 1.0),
         mk_entry("_ParameterWidget", 56.0, 86.0, 512, 44, 1.0),
-        mk_entry("_Exp", 50.0, 95.0, 486, 44, 1.0),
     ];
     let mut raw_addon = vec![0u8; 0x70];
     raw_addon[16..20].copy_from_slice(b"ADDN");
@@ -1041,13 +1031,6 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
             crafter_level: Some(100),
             observed_buffs: None,
             confidence: 0.98,
-        });
-        s.live.last_exp_bar = Some(vision::ExpBarReading {
-            job: Some(craft_sim::DoHJob::Wvr),
-            level: Some(100),
-            job_score: 0.97,
-            level_confidence: 0.96,
-            ..Default::default()
         });
         if let Some(top1) = s.live.recommendations.first_mut() {
             top1.name_cn = "高速制作".to_string();
@@ -1179,7 +1162,6 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
         mk_entry("Synthesis", 50.0, 38.0, 476, 379, 1.0),
         mk_entry("_ActionContents", 50.0, 74.0, 180, 120, 1.3),
         mk_entry("_ParameterWidget", 50.0, 88.0, 512, 44, 1.0),
-        mk_entry("_Exp", 50.0, 96.0, 486, 44, 1.0),
     ];
     let mut raw_addon = vec![0u8; 0x70];
     raw_addon[16..20].copy_from_slice(b"ADDN");
@@ -1261,13 +1243,6 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
             crafter_level: Some(100),
             observed_buffs: None,
             confidence: 0.98,
-        });
-        s.live.last_exp_bar = Some(vision::ExpBarReading {
-            job: Some(craft_sim::DoHJob::Wvr),
-            level: Some(100),
-            job_score: 0.97,
-            level_confidence: 0.96,
-            ..Default::default()
         });
         if let Some(top1) = s.live.recommendations.first_mut() {
             top1.action = craft_sim::ExpertAction::StellarSteadyHand;
@@ -1667,10 +1642,9 @@ fn render_overlay_hud_qa_composite() -> RgbaImage {
 /// Construct the shared rich scenario used for Clean vs Debug overlay verification & comparison renders
 /// (`1600×900` frame):
 /// - `Synthesis` open (`#1`, `进展 0/5622`, `品质 0/14204`, `耐久 35/35`, `高品质`)
-/// - `Character` open with recognized 3-stats (`作业 5634`, `加工 5629`, `CP 764`)
+/// - `Character` open with recognized job/level/3-stats (`裁衣匠 Lv.100`, `作业 5634`, `加工 5629`, `CP 764`)
 /// - `_ParameterWidget` (`CP 664/664`)
 /// - `_ActionContents` (`特殊1 · 1/2`)
-/// - `_Exp` (`裁衣匠 Lv.100`)
 /// - Visible hotbars (`_ActionBar`, `_ActionBar01`, `_ActionBar02`) with Top-1 skill highlight
 /// - TopRight Recommendation HUD Card
 pub fn build_fix821_overlay_comparison_state() -> AppState {
@@ -1704,7 +1678,6 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
         mk_entry("_ActionBar", 52.0, 81.0, 624, 72, 0.85, 0x0100, 1),
         mk_entry("_ActionBar01", 52.0, 88.5, 624, 72, 0.85, 0x0100, 1),
         mk_entry("_ActionBar02", 84.5, 74.0, 331, 121, 0.85, 0x0201, 1),
-        mk_entry("_Exp", 52.0, 96.0, 486, 44, 1.0, 0, 1),
     ];
 
     let mut raw_addon = vec![0u8; 0x70];
@@ -1784,6 +1757,8 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
     state.live.character_panel_open = true;
     state.live.last_character_stats = Some(vision::CharacterStatsReading {
         window_open: true,
+        job: Some(craft_sim::DoHJob::Wvr),
+        level: Some(100),
         craftsmanship: Some(5634),
         control: Some(5629),
         max_cp: Some(764),
@@ -1802,13 +1777,6 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
         crafter_level: Some(100),
         observed_buffs: None,
         confidence: 0.98,
-    });
-    state.live.last_exp_bar = Some(vision::ExpBarReading {
-        job: Some(craft_sim::DoHJob::Wvr),
-        level: Some(100),
-        job_score: 0.97,
-        level_confidence: 0.96,
-        ..Default::default()
     });
     if let Some(top1) = state.live.recommendations.first_mut() {
         top1.action = craft_sim::ExpertAction::MuscleMemory;
@@ -1880,7 +1848,6 @@ pub fn render_fix821_overlay_comparison_pair(
                 "_ActionBar",
                 "_ActionBar01",
                 "_ActionBar02",
-                "_Exp",
             ] {
                 if let Some(r) = proj.project_addon(name) {
                     draw_subtle_panel(&mut canvas, r);
@@ -1963,7 +1930,6 @@ pub fn render_fix825_qa_suite(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
                 "_ActionBar",
                 "_ActionBar01",
                 "_ActionBar02",
-                "_Exp",
             ] {
                 if let Some(r) = proj.project_addon(name) {
                     draw_subtle_panel(&mut canvas, r);

@@ -254,24 +254,7 @@ impl Default for ParameterWidgetRois {
     }
 }
 
-/// FF14 `_Exp`（经验条）控件的标准归一化 ROI 集合（基准尺寸 486×44，经实机像素标定）
-///
-/// 下半行为职业名 + 等级 + 经验值文本（例如 `裁衣匠 100级  经验值 --/--`）。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ExpBarRois {
-    /// 下半行左侧「职业名 + 等级」文本区（兼容 3 字职业名如 `裁衣匠` 与 4 字 `炼金术士`）
-    pub job_level_row: NormalizedRect,
-}
-
-impl Default for ExpBarRois {
-    fn default() -> Self {
-        Self {
-            job_level_row: NormalizedRect::new(0.0, 0.50, 0.36, 0.45),
-        }
-    }
-}
-
-/// FF14 `Character`（角色窗口）在「状态参数」页的标准归一化 ROI 集合（基准尺寸 736×622，经实机像素标定）
+/// FF14 `Character`（角色窗口）在「状态参数」页的标准归一化 ROI 集合（基准尺寸 736×622，经实机与 `character.uld` 标定）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CharacterWindowRois {
     /// 左侧状态参数面板暗灰主体区（用于判断角色窗口是否开启）
@@ -290,6 +273,24 @@ pub struct CharacterWindowRois {
     pub craftsmanship: NormalizedRect,
     /// 「加工精度」数值区（如 `5629`）
     pub control: NormalizedRect,
+    /// 右侧角色预览上方当前职业等级区（`character.uld` N64，如 `100级`）
+    #[serde(default = "default_character_job_level_roi")]
+    pub job_level: NormalizedRect,
+    /// 右侧角色预览上方当前职业名区（`character.uld` N65，如 `裁衣匠` / `炼金术士`）
+    #[serde(default = "default_character_job_name_roi")]
+    pub job_name: NormalizedRect,
+}
+
+const fn default_character_job_level_roi() -> NormalizedRect {
+    // 严格对应 `character.uld` N64 逻辑区 (452, 118, 200×20) / (736×622)，
+    // 避开上方套装栏 N11 (y<=110) 与下方职业图标 N67 (y>=137)
+    NormalizedRect::new(0.610, 0.186, 0.145, 0.034)
+}
+
+const fn default_character_job_name_roi() -> NormalizedRect {
+    // 严格对应 `character.uld` N65 逻辑区 (481, 141, 157×28) / (736×622)，
+    // 避开左侧 28×28 职业图标 N67 (x=450..478)
+    NormalizedRect::new(0.651, 0.222, 0.225, 0.054)
 }
 
 impl Default for CharacterWindowRois {
@@ -303,6 +304,8 @@ impl Default for CharacterWindowRois {
             control_label: NormalizedRect::new(0.275, 0.570, 0.085, 0.030),
             craftsmanship: NormalizedRect::new(0.450, 0.538, 0.086, 0.029),
             control: NormalizedRect::new(0.450, 0.570, 0.086, 0.029),
+            job_level: default_character_job_level_roi(),
+            job_name: default_character_job_name_roi(),
         }
     }
 }

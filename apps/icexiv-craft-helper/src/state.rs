@@ -56,7 +56,7 @@ use updater::{
     UpdaterConfig, UpdaterError, apply_staged_with_config, current_platform_key, spawn_relaunch,
 };
 use vision::{
-    ActionDispatch, CharacterStatsReading, ExpBarReading, SkillDispatchTable, SynthesisObservation,
+    ActionDispatch, CharacterStatsReading, SkillDispatchTable, SynthesisObservation,
     SynthesisWindowRois, ValuePair, WindowCalibration,
 };
 
@@ -79,8 +79,8 @@ use crate::overlay_builders::{
     collect_addon_hud_obstacles,
 };
 use crate::runtime::{
-    CosmicWindowsDebugSnapshot, ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload,
-    RuntimeUpdate, SharedWorkerConfig,
+    CosmicWindowsDebugSnapshot, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate,
+    SharedWorkerConfig,
 };
 use crate::sim_sandbox::{
     SimFrameOutput, SimRecipeKind, SimSandbox, SimScene, populate_sim_history_db,
@@ -381,7 +381,6 @@ pub struct LiveCraftView {
     pub character_panel_open: bool,
     pub last_character_stats: Option<CharacterStatsReading>,
     pub last_observation: Option<SynthesisObservation>,
-    pub last_exp_bar: Option<ExpBarReading>,
 }
 
 impl LiveCraftView {
@@ -445,7 +444,6 @@ impl LiveCraftView {
             character_panel_open: false,
             last_character_stats: None,
             last_observation: None,
-            last_exp_bar: None,
         }
     }
 
@@ -816,29 +814,51 @@ pub enum GearsetUnsyncedReason {
 }
 
 impl GearsetUnsyncedReason {
+    /// Concise fixed-width sidebar label (fits cleanly at min sidebar width without layout jitter).
+    pub const fn sidebar_label_cn(self) -> &'static str {
+        match self {
+            Self::UnsavedChanges => "请保存当前套装",
+            Self::NoActiveGearset => "未保存套装",
+            Self::EquipMismatch => "请重新保存套装",
+            Self::JobMismatch { .. } => "套装职业不符",
+        }
+    }
+
+    /// Plain, restrained guidance shown inside the correction modal.
+    pub fn modal_hint_cn(self) -> &'static str {
+        match self {
+            Self::UnsavedChanges => "当前装备有未保存改动，请在游戏内保存当前套装后自动识别",
+            Self::NoActiveGearset => "当前未保存或未启用套装，请在游戏内保存生产套装后自动识别",
+            Self::EquipMismatch => "当前套装装备状态异常，请在游戏内检查并重新保存套装",
+            Self::JobMismatch { .. } => "当前激活套装与所选职业不同，切换生产套装后自动识别",
+        }
+    }
+
     pub fn detail_cn(self, active_job: DoHJob) -> String {
         match self {
             Self::UnsavedChanges => {
-                "当前装备有未保存变更，请在游戏内点击「更新套装」以恢复自动识别".to_string()
+                "当前装备有未保存改动，请在游戏「角色」窗口点击更新套装，以自动切换职业并识别主手倍率"
+                    .to_string()
             }
             Self::NoActiveGearset => {
-                "当前未选中已保存套装，请在游戏内切换或保存生产套装".to_string()
+                "当前未启用已保存的套装，请在游戏「角色」窗口保存生产套装，以自动切换职业并识别主手倍率"
+                    .to_string()
             }
             Self::EquipMismatch => {
-                "当前套装存在装备不完整标记，请在游戏内检查并更新套装".to_string()
+                "当前套装存在装备不完整标记，请在游戏内检查并重新保存套装".to_string()
             }
             Self::JobMismatch {
                 gearset_class_job_id,
             } => {
                 if let Some(other) = DoHJob::from_class_job_id(gearset_class_job_id) {
                     format!(
-                        "游戏当前激活套装为「{}」，与当前选中职业「{}」不一致",
+                        "游戏当前激活套装为「{}」，与当前选中职业「{}」不同；切换套装或按 C 打开角色窗可重新同步",
                         other.full_name_cn(),
                         active_job.full_name_cn()
                     )
                 } else {
                     format!(
-                        "游戏当前激活套装不是「{}」，切换生产套装后自动识别主手",
+                        "游戏当前处于非生产职业套装，暂保留「{}」；切换生产套装后自动同步",
                         active_job.full_name_cn()
                     )
                 }
@@ -1121,7 +1141,6 @@ pub struct AppState {
     pub auto_splendorous_jobs: HashSet<DoHJob>,
     // Live pipeline state & chart/replay
     pub reset_seq: u64,
-    pub exp_debouncer: ExpJobLevelDebouncer,
     pub last_chart_step_key: Option<(u16, u32, u32)>,
     pub chart_mode: ChartSourceMode,
     pub live_points: Vec<ChartPoint>,
@@ -1165,8 +1184,9 @@ pub struct AppState {
     pub confirm_clear_chart_at: Option<Instant>,
     // OS system dark-mode state reported by egui/winit
     pub detected_system_dark: Option<bool>,
-    // Last job seen on `_Exp` bar so manual job changes are not immediately overwritten
-    pub last_auto_detected_job: Option<DoHJob>,
+    // Last synced `(current_gearset_index, class_job_id)` edge seen in `GEARSET.DAT` so manual
+    // job dropdown overrides are preserved until the active gearset actually changes.
+    pub last_synced_gearset_edge: Option<(u8, u8)>,
     pub telemetry: TelemetryManager,
     pub cached_telemetry_status: TelemetryClientStatus,
     pub telemetry_status_refreshed_at: Instant,
@@ -1450,7 +1470,6 @@ impl AppState {
             activated_sqpack_dir: None,
             scroll_to_ffxiv_paths: false,
             reset_seq: 0,
-            exp_debouncer: ExpJobLevelDebouncer::default(),
             last_chart_step_key: None,
             chart_mode: ChartSourceMode::Live,
             live_points: Vec::new(),
@@ -1488,7 +1507,7 @@ impl AppState {
             pending_retention_change: None,
             confirm_clear_chart_at: None,
             detected_system_dark: None,
-            last_auto_detected_job: None,
+            last_synced_gearset_edge: None,
             telemetry,
             cached_telemetry_status,
             telemetry_status_refreshed_at,
@@ -1720,6 +1739,41 @@ impl AppState {
 
     pub fn resolve_main_hand(&self) -> MainHandResolution {
         self.resolve_main_hand_for_job(self.config.selected_job)
+    }
+
+    /// Edge-triggered DoH job auto-switch from synced `GEARSET.DAT` (`class_job_id 8..=15`).
+    ///
+    /// - Frozen while `synthesis_window_open == true` (does not consume the edge, so it fires
+    ///   immediately once the craft window closes).
+    /// - Ignores combat / DoL gearsets while still advancing the edge so switching back to a DoH
+    ///   gearset later re-triggers cleanly.
+    /// - Never overwrites a manual dropdown choice until `GEARSET.DAT` transitions to a new
+    ///   `(current_gearset_index, class_job_id)` state.
+    pub fn sync_job_from_gearset_if_changed(&mut self, synthesis_window_open: bool) -> bool {
+        if synthesis_window_open {
+            return false;
+        }
+        let cur_edge = self
+            .dat_snapshot
+            .as_ref()
+            .and_then(|s| s.gearset.as_ref())
+            .and_then(|gs| {
+                gs.synced_active_gearset()
+                    .map(|e| (gs.current_gearset_index, e.class_job_id))
+            });
+        if cur_edge == self.last_synced_gearset_edge {
+            return false;
+        }
+        self.last_synced_gearset_edge = cur_edge;
+        if let Some((_, cj_id)) = cur_edge
+            && let Some(doh_job) = DoHJob::from_class_job_id(cj_id)
+            && self.config.selected_job != doh_job
+        {
+            self.config.selected_job = doh_job;
+            self.stats_validation_error = None;
+            return true;
+        }
+        false
     }
 
     /// Synchronize the active job's baseline `splendorous_good_bonus` from synced `GEARSET.DAT`.
@@ -2100,8 +2154,6 @@ impl AppState {
         self.live.character_panel_open = false;
         self.live.last_character_stats = None;
         self.live.last_observation = None;
-        self.live.last_exp_bar = None;
-        self.exp_debouncer.reset();
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
 
         // Pause overlay host immediately WITHOUT mutating `self.config.overlay_enabled`
@@ -2587,7 +2639,7 @@ impl AppState {
         }
     }
 
-    /// Poll background worker updates, `_Exp` auto job/level switching, async network tasks,
+    /// Poll background worker updates, `GEARSET.DAT` hot-reloads, async network tasks,
     /// and telemetry callbacks. Must be called from `eframe::App::update`.
     pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
         if !self.wake_ctx_attached {
@@ -2702,17 +2754,29 @@ impl AppState {
         }
     }
 
-    /// Apply 2-frame debounced background Character (`C`) OCR stats to the target job's
+    /// Apply 2-frame debounced background Character (`C`) OCR job/level/stats to the target job's
     /// independent auto-synced profile slot (never overwrites an active manual override).
     pub fn apply_auto_synced_character_stats(
         &mut self,
         job: DoHJob,
         res: crate::runtime::CharacterStatsSyncResult,
     ) {
+        let mut job_switched = false;
+        if !self.live.is_crafting && self.config.selected_job != job {
+            self.config.selected_job = job;
+            self.stats_validation_error = None;
+            job_switched = true;
+        }
+
         let prof = self.config.crafter_profiles.get_mut(job);
-        let changed = prof.craftsmanship != res.craftsmanship
+        let level_changed = res.level.is_some_and(|lv| prof.level != lv);
+        let stats_changed = prof.craftsmanship != res.craftsmanship
             || prof.control != res.control
             || prof.cp != res.max_cp;
+        let changed = level_changed || stats_changed;
+        if let Some(lv) = res.level {
+            prof.level = lv;
+        }
         prof.craftsmanship = res.craftsmanship;
         prof.control = res.control;
         prof.cp = res.max_cp;
@@ -2728,17 +2792,31 @@ impl AppState {
         ));
         self.stats_sync_flash_at = Some((job, Instant::now()));
 
-        if !self.is_manual_stats_override() {
-            if self.config.selected_job == job {
+        if job_switched {
+            self.sync_gearset_main_hand_state();
+            self.rebuild_dat_diagnostics();
+            self.refresh_recommendation_keybinds();
+            self.sync_live_overlay_if_enabled();
+            self.sync_local_api_health_and_bindings();
+        }
+
+        if self.config.selected_job == job {
+            if !self.is_manual_stats_override() {
                 self.sync_stats_inputs_from_profile();
-                self.live.cp.max = u32::from(res.max_cp);
-            }
-            if changed {
-                self.solver_rev = self.solver_rev.wrapping_add(1);
-                self.push_worker_config();
+                let eff = self.effective_profile();
+                self.live.cp.max = u32::from(eff.cp);
+                if !self.live.is_crafting {
+                    self.live.cp.current = u32::from(eff.cp);
+                }
+            } else if job_switched {
+                self.sync_stats_inputs_from_profile();
             }
         }
-        if changed || newly_synced {
+        if job_switched || (changed && !self.is_manual_stats_override()) {
+            self.solver_rev = self.solver_rev.wrapping_add(1);
+            self.push_worker_config();
+        }
+        if job_switched || changed || newly_synced {
             self.persist_config();
         }
     }
@@ -2746,9 +2824,18 @@ impl AppState {
     /// Apply an event-driven `.DAT` / `FFXIV.cfg` hot-reload pushed by the background watcher.
     ///
     /// Does NOT bump `dat_snapshot_rev` (the worker already holds the updated snapshot and active
-    /// watcher on the same directories); refreshes diagnostics, active recommendation keybinds,
-    /// overlay scene, and local API bindings immediately.
+    /// watcher on the same directories); performs edge-triggered DoH job auto-switching from
+    /// synced `GEARSET.DAT` when not crafting, syncs MainHand multiplier, and refreshes
+    /// diagnostics, active recommendation keybinds, overlay scene, and local API bindings.
     pub fn apply_dat_reloaded(&mut self, snap: FfxivProfileSnapshot) {
+        self.apply_dat_reloaded_with_craft_open(snap, self.live.is_crafting);
+    }
+
+    fn apply_dat_reloaded_with_craft_open(
+        &mut self,
+        snap: FfxivProfileSnapshot,
+        synthesis_window_open: bool,
+    ) {
         if let Some(ref current) = self.dat_snapshot
             && (current.config_dir != snap.config_dir || current.character_id != snap.character_id)
         {
@@ -2756,10 +2843,22 @@ impl AppState {
         }
         self.dat_snapshot = Some(snap);
         self.dat_load_error = None;
+        let job_changed = self.sync_job_from_gearset_if_changed(synthesis_window_open);
         let multiplier_changed = self.sync_gearset_main_hand_state();
+        if job_changed {
+            if !self.is_manual_stats_override() {
+                self.sync_stats_inputs_from_profile();
+            }
+            let eff = self.effective_profile();
+            self.live.cp.max = u32::from(eff.cp);
+            if !synthesis_window_open {
+                self.live.cp.current = u32::from(eff.cp);
+            }
+            self.persist_config();
+        }
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
-        if multiplier_changed {
+        if job_changed || multiplier_changed {
             self.solver_rev = self.solver_rev.wrapping_add(1);
             self.push_worker_config();
         }
@@ -2821,7 +2920,6 @@ impl AppState {
         self.live.last_character_stats = payload.character_stats_reading;
         self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
         self.live.last_observation = Some(payload.observation.clone());
-        self.live.last_exp_bar = Some(payload.exp_bar.clone());
         if self.effective_overlay_active() {
             self.overlay_backend
                 .set_frame_size_hint(Some(payload.frame_size));
@@ -2839,45 +2937,28 @@ impl AppState {
         if payload.dat_reloaded
             && let Some(reloaded) = payload.reloaded_snapshot
         {
-            self.apply_dat_reloaded(reloaded);
+            self.apply_dat_reloaded_with_craft_open(reloaded, payload.observation.window_open);
         } else if prev_frame_size != Some(payload.frame_size) && self.dat_snapshot.is_some() {
             // 首次连接或游戏分辨率变化时刷新档案状态摘要，使分辨率显示与实测抓帧一致
             self.rebuild_dat_diagnostics();
         }
 
-        // Rule 4: Freeze `_Exp` automatic job/level switching while synthesis window is open;
-        // resume immediately once the craft window closes (manual job dropdown always works).
-        if payload.observation.window_open {
-            self.exp_debouncer.reset();
-        } else if let Some((detected_job, detected_level)) =
-            self.exp_debouncer.observe(&payload.exp_bar)
-        {
-            let mut changed = false;
-            if self.last_auto_detected_job != Some(detected_job) {
-                self.last_auto_detected_job = Some(detected_job);
-                if self.config.selected_job != detected_job {
-                    self.config.selected_job = detected_job;
-                    changed = true;
-                }
+        // Rule 4 recovery: if a synced `GEARSET.DAT` edge arrived while synthesis window was open,
+        // apply it immediately once the craft window closes.
+        if !payload.observation.window_open && self.sync_job_from_gearset_if_changed(false) {
+            self.sync_gearset_main_hand_state();
+            if !self.is_manual_stats_override() {
+                self.sync_stats_inputs_from_profile();
             }
-            if let Some(lv) = detected_level {
-                let prof = self.config.crafter_profiles.get_mut(detected_job);
-                if prof.level != lv {
-                    prof.level = lv;
-                    if self.config.selected_job == detected_job {
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                self.sync_gearset_main_hand_state();
-                if !self.is_manual_stats_override() {
-                    self.sync_stats_inputs_from_profile();
-                }
-                self.rebuild_dat_diagnostics();
-                self.persist_config();
-                self.push_worker_config();
-            }
+            let eff = self.effective_profile();
+            self.live.cp.max = u32::from(eff.cp);
+            self.live.cp.current = u32::from(eff.cp);
+            self.rebuild_dat_diagnostics();
+            self.refresh_recommendation_keybinds();
+            self.solver_rev = self.solver_rev.wrapping_add(1);
+            self.persist_config();
+            self.push_worker_config();
+            self.sync_local_api_health_and_bindings();
         }
 
         // Propagate tracker's first Good-orb 1.75x auto-detection signal to AppState & future solves.
@@ -3564,7 +3645,21 @@ impl AppState {
         self.dat_snapshot = Some(snap);
         self.dat_load_error = None;
         self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
+        self.last_synced_gearset_edge = None;
+        let job_changed = self.sync_job_from_gearset_if_changed(self.live.is_crafting);
         self.sync_gearset_main_hand_state();
+        if job_changed {
+            if !self.is_manual_stats_override() {
+                self.sync_stats_inputs_from_profile();
+            }
+            let eff = self.effective_profile();
+            self.live.cp.max = u32::from(eff.cp);
+            if !self.live.is_crafting {
+                self.live.cp.current = u32::from(eff.cp);
+            }
+            self.solver_rev = self.solver_rev.wrapping_add(1);
+            self.persist_config();
+        }
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
         self.push_worker_config();
@@ -4204,7 +4299,6 @@ impl AppState {
                     self.live.buffer_to_game_scale,
                     synthesis_open,
                     cp_reading,
-                    self.live.last_exp_bar.as_ref(),
                     self.live.character_panel_open,
                     self.live.last_character_stats.as_ref(),
                 ));
@@ -7170,7 +7264,6 @@ impl AppState {
             character_panel_open: false,
             last_character_stats: None,
             last_observation: None,
-            last_exp_bar: None,
         };
         s.live_points = audit_waterway_curve();
         s.config.chart_show_durability = false;

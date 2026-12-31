@@ -45,9 +45,10 @@ pub use cosmic_windows::{
     WKS_MISSION_ULD_DEFAULT_X_PCT, WKS_MISSION_ULD_DEFAULT_Y_PCT, WKS_NB_N22_DIFFICULTY_ROI,
     WKS_NB_N25_DURABILITY_ROI, WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI,
     WKS_NB_N36_HELD_HQ_ROI, WKS_NB_N36_HELD_NQ_ROI, WKS_NB_N43_MAT1_OWNED_HQ_ROI,
-    WKS_NB_N43_MAT1_OWNED_NQ_ROI, WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_N53_DIVIDER_X_LOGICAL,
-    WksMissionBoardDebouncer, WksMissionBoardDetection, WksMissionBoardReader,
-    WksRecipeNotebookReader, WksRecipeNotebookReading,
+    WKS_NB_N43_MAT1_OWNED_NQ_ROI, WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_N51_DIVIDER_Y_LOGICAL,
+    WKS_NB_N53_DIVIDER_X_LOGICAL, WKS_NB_TITLE_ROI, WksMissionBoardDebouncer,
+    WksMissionBoardDetection, WksMissionBoardReader, WksRecipeNotebookReader,
+    WksRecipeNotebookReading,
 };
 pub use craft_log::{
     CRAFT_LOG_CRAFTABLE_LABEL_MIN_ZNCC, CRAFT_LOG_MIN_TITLE_BAR_HEIGHT_PX,

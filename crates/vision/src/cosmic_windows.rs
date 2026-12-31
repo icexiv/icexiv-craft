@@ -86,28 +86,38 @@ const WKS_MISSION_NEGATIVE_TITLES: &[&str] = &[
 // `N15` (right-pane recipe info container) sits at runtime `abs = (348, 40)` (shifted `-20` px
 // from raw ULD `y = 60` via `TL 105`). On Expert recipes (`TL 108/109`), only `N18` (icon) and
 // `N19` (recipe name) move `+11` px down; `N20..N36` stay fixed at the coordinates below.
-// `N43` (`素材 1`) is outside `N15` and uses exact raw ULD coordinates (`y_m = 202`).
+// All ROIs are calibrated to `< 0.5` logical px against real CN 7.55 DX11 captures aligned to the
+// exact `N53` (`x = 340`) / `N51` (`y = 36`) `WindowA_Line` structural cross.
 
-/// `N53` vertical structural divider between left list and right pane (`x = 340`, `y = 42..380`).
+/// `N51` horizontal title-bar structural divider (`y = 36`, `x = 10..728`).
+pub const WKS_NB_N51_DIVIDER_Y_LOGICAL: f32 = 36.0;
+/// `N53` vertical structural divider between left list and right pane (`x = 340`, `y = 36..387`).
 pub const WKS_NB_N53_DIVIDER_X_LOGICAL: f32 = 340.0;
-/// `N22` Difficulty / Max Progress (`Axis 12pt Right`, runtime `abs = (442, 98, 64×16)`).
-pub const WKS_NB_N22_DIFFICULTY_ROI: (f32, f32, f32, f32) = (438.0, 95.0, 72.0, 21.0);
-/// `N25` Durability (`Axis 12pt Right`, runtime `abs = (442, 114, 64×16)`).
-pub const WKS_NB_N25_DURABILITY_ROI: (f32, f32, f32, f32) = (438.0, 112.0, 72.0, 21.0);
-/// `N30` Max Quality (`Axis 12pt Right`, runtime `abs = (634, 114, 76×16)`).
-pub const WKS_NB_N30_MAX_QUALITY_ROI: (f32, f32, f32, f32) = (630.0, 112.0, 84.0, 21.0);
-/// `N34` Craftable Count (`可制作数量`, `Axis 12pt Right`, runtime `abs = (434, 140, 72×20)`).
-pub const WKS_NB_N34_CRAFTABLE_ROI: (f32, f32, f32, f32) = (432.0, 138.0, 78.0, 22.0);
-/// `N36` Held Count Row 1 (NQ count, `Axis 12pt TopRight`, runtime `abs = (634, 142, 76×15)`).
-pub const WKS_NB_N36_HELD_NQ_ROI: (f32, f32, f32, f32) = (632.0, 140.0, 80.0, 16.0);
-/// `N36` Held Count Row 2 (optional `\ue03c` HQ / `\ue03d` Collectable count, `+14px` pitch).
-pub const WKS_NB_N36_HELD_HQ_ROI: (f32, f32, f32, f32) = (632.0, 155.0, 80.0, 17.0);
-/// `N43 N4` Material 1 Required per Craft (`Miedinger 20pt TopRight`, raw ULD `(346, 215, 44×24)`).
-pub const WKS_NB_N43_MAT1_REQ_ROI: (f32, f32, f32, f32) = (344.0, 213.0, 48.0, 28.0);
-/// `N43 N12` Material 1 Owned NQ (`Axis 12pt Center`, raw ULD `(447, 236, 42×21)`).
-pub const WKS_NB_N43_MAT1_OWNED_NQ_ROI: (f32, f32, f32, f32) = (445.0, 234.0, 46.0, 23.0);
-/// `N43 N15` Material 1 Owned HQ (`Axis 12pt Center`, raw ULD `(495, 236, 42×21)`).
-pub const WKS_NB_N43_MAT1_OWNED_HQ_ROI: (f32, f32, f32, f32) = (493.0, 234.0, 46.0, 23.0);
+/// `Comp 1012 N3` title text `"宇宙制作笔记"` (measured ink `x = 12.4..94.8`, `y = 13.2..26.7`).
+pub const WKS_NB_TITLE_ROI: (f32, f32, f32, f32) = (9.0, 8.0, 96.0, 23.0);
+/// `N22` Difficulty / Max Progress (`Axis 12pt Right`, measured ink `x = 467..505`, `y = 99.7..110.1`).
+pub const WKS_NB_N22_DIFFICULTY_ROI: (f32, f32, f32, f32) = (458.0, 97.5, 52.0, 15.0);
+/// `N25` Durability (`Axis 12pt Right`, measured ink `x = 490..505`, `y = 116.0..126.1`).
+pub const WKS_NB_N25_DURABILITY_ROI: (f32, f32, f32, f32) = (478.0, 114.0, 32.0, 14.5);
+/// `N30` Max Quality (`Axis 12pt Right`, measured ink `x = 671..709`, `y = 116.0..125.9`, strictly
+/// below the `N31` horizontal divider bright ridge at `y = 112.7`).
+pub const WKS_NB_N30_MAX_QUALITY_ROI: (f32, f32, f32, f32) = (662.0, 114.0, 52.0, 14.5);
+/// `N34` Craftable Count (`可制作数量`, `Axis 12pt Right`, measured ink `x = 498..505`, `y = 144.0..153.4`).
+pub const WKS_NB_N34_CRAFTABLE_ROI: (f32, f32, f32, f32) = (478.0, 141.5, 32.0, 15.0);
+/// `N36` Held Count Row 1 (NQ count, `Axis 12pt TopRight`, measured ink `x = 702..709`, `y = 144.0..154.1`).
+pub const WKS_NB_N36_HELD_NQ_ROI: (f32, f32, f32, f32) = (672.0, 141.5, 42.0, 14.5);
+/// `N36` Held Count Row 2 (optional `\ue03c` HQ / `\ue03d` Collectable count, measured ink
+/// `x = 690..709`, `y = 156.6..168.8`, flush below Row 1 with zero overlap).
+pub const WKS_NB_N36_HELD_HQ_ROI: (f32, f32, f32, f32) = (672.0, 156.0, 42.0, 15.5);
+/// `N43 N4` Material 1 Required per Craft (`Miedinger 20pt TopRight`, measured ink `x = 376..384`
+/// for `1`, `y = 207.3..221.5`; covers up to 2 digits while staying strictly left of `N5` at `x = 392`).
+pub const WKS_NB_N43_MAT1_REQ_ROI: (f32, f32, f32, f32) = (354.0, 204.5, 36.0, 20.0);
+/// `N43 N12` Material 1 Owned NQ (`Axis 12pt Center`, measured ink `x = 464..470`, `y = 230.0..239.5`,
+/// strictly below `N43 N19` horizontal divider ridge at `y = 226.7`).
+pub const WKS_NB_N43_MAT1_OWNED_NQ_ROI: (f32, f32, f32, f32) = (448.0, 227.5, 40.0, 14.5);
+/// `N43 N15` Material 1 Owned HQ (`Axis 12pt Center`, measured ink `x = 512..519`, `y = 230.0..239.7`,
+/// strictly below `N43 N19` horizontal divider ridge at `y = 226.7`).
+pub const WKS_NB_N43_MAT1_OWNED_HQ_ROI: (f32, f32, f32, f32) = (496.0, 227.5, 40.0, 14.5);
 
 /// Positive detection output for `WKSMission` (mission board).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -519,7 +529,19 @@ impl WksRecipeNotebookReader {
         if eff_scale < 0.45 {
             return None;
         }
-        let n53_ok = verify_n53_vertical_divider(frame, origin_x, origin_y, eff_scale);
+        // Snap `(origin_x, origin_y)` onto the exact `WindowA_Line` `N53` (`x = 340`) and
+        // `N51` (`y = 36`) structural divider cross (within ±6 logical px) so both OCR crops
+        // and Debug Overlay boxes align to `< 0.5` logical px even when `ADDON.DAT` drifts by ±2..4px.
+        let (snapped_x, snapped_y, n53_snapped) =
+            snap_origin_to_n53_n51_dividers(frame, origin_x, origin_y, eff_scale);
+        let (fw, fh) = frame.dimensions();
+        let snapped_rect =
+            PixelRect::new(snapped_x, snapped_y, rect.width, rect.height).clamp_to_frame(fw, fh);
+        let n53_ok =
+            n53_snapped || verify_n53_vertical_divider(frame, snapped_x, snapped_y, eff_scale);
+        let origin_x = snapped_x;
+        let origin_y = snapped_y;
+        let rect = snapped_rect;
 
         // 1. Cross-check recipe fingerprint (`N22` difficulty, `N25` durability, `N30` max quality).
         //    These sit well below `N19/N28`, staying clean even during the post-accept blue splash!
@@ -739,6 +761,145 @@ fn read_n36_row2_hq_or_collectable(
     read_uint_with_family(&roi, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
         .filter(|r| r.confidence >= 0.50)
         .map(|r| r.value)
+}
+
+/// Snap `(origin_x, origin_y)` onto the exact `WindowA_Line` groove-ridge pair of `N53`
+/// (`x = 340.0` logical) and `N51` (`y = 36.0` logical) within `±6.0` logical px.
+///
+/// On real DX11 `WindowA` frames (`DarkPanel` / `ClassicBlue`), `WindowA_Line` renders a crisp
+/// dark groove (`ΔL <= -12`) at exact `x = 340` / `y = 36` immediately followed `~1.3` logical px
+/// right/below by a bright bevel ridge (`ΔL >= +14`). When a frame does not contain that bevel
+/// pair (e.g. minimal synthetic test frames), the corresponding axis stays unchanged.
+fn snap_origin_to_n53_n51_dividers(
+    frame: &RgbaImage,
+    origin_x: f32,
+    origin_y: f32,
+    eff_scale: f32,
+) -> (f32, f32, bool) {
+    let (fw, fh) = frame.dimensions();
+    if fw < 16 || fh < 16 {
+        return (origin_x, origin_y, false);
+    }
+
+    let ridge_min = (0.8 * eff_scale).round().max(1.0) as usize;
+    let ridge_max = (2.3 * eff_scale).round().max(ridge_min as f32 + 1.0) as usize;
+    let search_half = 6.0 * eff_scale;
+
+    // 1. Vertical divider `N53` (`x = 340.0`, clean span `y = 80..240`, clear of `N51`/`N52`).
+    let mut snapped_x = origin_x;
+    let mut n53_snapped = false;
+    let vy0 = (origin_y + 80.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
+    let vy1 = (origin_y + 240.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
+    if vy1.saturating_sub(vy0) >= 24 {
+        let nominal_x = origin_x + WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
+        let bx0 = (nominal_x - search_half)
+            .floor()
+            .clamp(0.0, (fw - 1) as f32) as u32;
+        let bx1 = (nominal_x + search_half + ridge_max as f32)
+            .ceil()
+            .clamp(0.0, (fw - 1) as f32) as u32;
+        if bx1 > bx0 + ridge_min as u32 {
+            let n_cols = (bx1 - bx0 + 1) as usize;
+            let span_f = (vy1 - vy0) as f32;
+            let mut col_means = Vec::with_capacity(n_cols);
+            for x in bx0..=bx1 {
+                let mut sum = 0.0f32;
+                for y in vy0..vy1 {
+                    let px = frame.get_pixel(x, y);
+                    sum += pixel_lum(px[0], px[1], px[2]);
+                }
+                col_means.push(sum / span_f);
+            }
+            let mut sorted = col_means.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let bg_lum = sorted[sorted.len() / 2];
+
+            let mut best: Option<(usize, f32)> = None;
+            for i in 0..n_cols {
+                let dark_drop = bg_lum - col_means[i];
+                if dark_drop < 10.0 {
+                    continue;
+                }
+                let mut best_ridge = 0.0f32;
+                for d in ridge_min..=ridge_max {
+                    if i + d < n_cols {
+                        best_ridge = best_ridge.max(col_means[i + d] - bg_lum);
+                    }
+                }
+                if best_ridge >= 12.0 {
+                    let score = dark_drop + best_ridge;
+                    if best.is_none_or(|(_, bs)| score > bs) {
+                        best = Some((i, score));
+                    }
+                }
+            }
+            if let Some((best_i, _)) = best {
+                let dark_x = (bx0 as usize + best_i) as f32;
+                snapped_x = dark_x - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
+                n53_snapped = true;
+            }
+        }
+    }
+
+    // 2. Horizontal divider `N51` (`y = 36.0`, clean span `x = 120..330`, right of title & left of `N53`).
+    let mut snapped_y = origin_y;
+    let hx0 = (snapped_x + 120.0 * eff_scale)
+        .round()
+        .clamp(0.0, fw as f32) as u32;
+    let hx1 = (snapped_x + 330.0 * eff_scale)
+        .round()
+        .clamp(0.0, fw as f32) as u32;
+    if hx1.saturating_sub(hx0) >= 24 {
+        let nominal_y = origin_y + WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
+        let by0 = (nominal_y - search_half)
+            .floor()
+            .clamp(0.0, (fh - 1) as f32) as u32;
+        let by1 = (nominal_y + search_half + ridge_max as f32)
+            .ceil()
+            .clamp(0.0, (fh - 1) as f32) as u32;
+        if by1 > by0 + ridge_min as u32 {
+            let n_rows = (by1 - by0 + 1) as usize;
+            let span_f = (hx1 - hx0) as f32;
+            let mut row_means = Vec::with_capacity(n_rows);
+            for y in by0..=by1 {
+                let mut sum = 0.0f32;
+                for x in hx0..hx1 {
+                    let px = frame.get_pixel(x, y);
+                    sum += pixel_lum(px[0], px[1], px[2]);
+                }
+                row_means.push(sum / span_f);
+            }
+            let mut sorted = row_means.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let bg_lum = sorted[sorted.len() / 2];
+
+            let mut best: Option<(usize, f32)> = None;
+            for i in 0..n_rows {
+                let dark_drop = bg_lum - row_means[i];
+                if dark_drop < 10.0 {
+                    continue;
+                }
+                let mut best_ridge = 0.0f32;
+                for d in ridge_min..=ridge_max {
+                    if i + d < n_rows {
+                        best_ridge = best_ridge.max(row_means[i + d] - bg_lum);
+                    }
+                }
+                if best_ridge >= 12.0 {
+                    let score = dark_drop + best_ridge;
+                    if best.is_none_or(|(_, bs)| score > bs) {
+                        best = Some((i, score));
+                    }
+                }
+            }
+            if let Some((best_i, _)) = best {
+                let dark_y = (by0 as usize + best_i) as f32;
+                snapped_y = dark_y - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
+            }
+        }
+    }
+
+    (snapped_x, snapped_y, n53_snapped)
 }
 
 fn verify_n53_vertical_divider(
@@ -1167,38 +1328,62 @@ mod tests {
 
     #[test]
     fn wks_recipe_notebook_reader_parses_tl105_rois_and_material_consistency() {
-        let mut frame = RgbaImage::from_pixel(900, 520, image::Rgba([48, 48, 48, 255]));
-        let ox = 40.0f32;
-        let oy = 30.0f32;
+        // Render at 1.5x scale (1107x625.5 px window, matching real DX11 1.5x where offline
+        // Regular/Geometric glyphs match exact native pixel proportions).
+        let sc = 1.5f32;
+        let mut frame = RgbaImage::from_pixel(1280, 720, image::Rgba([48, 48, 48, 255]));
+        let ox = 60.0f32;
+        let oy = 40.0f32;
 
-        // Paint N53 vertical divider at x = ox + 340
-        let div_x = (ox + WKS_NB_N53_DIVIDER_X_LOGICAL) as u32;
-        for y in (oy as u32 + 40)..(oy as u32 + 300) {
-            frame.put_pixel(div_x, y, image::Rgba([115, 115, 115, 255]));
+        // Paint WindowA_Line groove + bright ridge for N53 (x = 340) and N51 (y = 36)
+        let div_x = (ox + WKS_NB_N53_DIVIDER_X_LOGICAL * sc).round() as u32;
+        for y in ((oy + 40.0 * sc) as u32)..((oy + 300.0 * sc) as u32) {
+            frame.put_pixel(div_x, y, image::Rgba([22, 22, 22, 255]));
+            frame.put_pixel(div_x + 2, y, image::Rgba([112, 112, 112, 255]));
+        }
+        let div_y = (oy + WKS_NB_N51_DIVIDER_Y_LOGICAL * sc).round() as u32;
+        for x in ((ox + 20.0 * sc) as u32)..((ox + 700.0 * sc) as u32) {
+            frame.put_pixel(x, div_y, image::Rgba([22, 22, 22, 255]));
+            frame.put_pixel(x, div_y + 2, image::Rgba([112, 112, 112, 255]));
         }
 
-        // Paint N22 difficulty = 9700, N25 durability = 70, N30 max_quality = 17300
+        // Paint N31 bright divider ridge at y = 112.7 (must NOT bleed into N30 max_quality ROI)
+        let n31_dark = (oy + 111.0 * sc).round() as u32;
+        let n31_bright = (oy + 112.7 * sc).round() as u32;
+        for x in ((ox + 622.0 * sc) as u32)..((ox + 714.0 * sc) as u32) {
+            frame.put_pixel(x, n31_dark, image::Rgba([20, 20, 20, 255]));
+            frame.put_pixel(x, n31_bright, image::Rgba([108, 108, 108, 255]));
+        }
+        // Paint N43 N19 bright divider ridge at y = 226.7 (must NOT bleed into N43 N12/N15 ROIs)
+        let n19_dark = (oy + 225.0 * sc).round() as u32;
+        let n19_bright = (oy + 226.7 * sc).round() as u32;
+        for x in ((ox + 446.0 * sc) as u32)..((ox + 540.0 * sc) as u32) {
+            frame.put_pixel(x, n19_dark, image::Rgba([22, 22, 22, 255]));
+            frame.put_pixel(x, n19_bright, image::Rgba([108, 108, 108, 255]));
+        }
+
+        // Paint N22 difficulty = 12300, N25 durability = 60, N30 max_quality = 2500
         paint_offline_digits(
             &mut frame,
-            (ox + 504.0) as i32,
-            (oy + 98.0) as i32,
-            "9700",
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 100.0 * sc).round() as i32,
+            "12300",
             DigitFontFamily::Regular,
             [238, 225, 197, 255],
         );
         paint_offline_digits(
             &mut frame,
-            (ox + 504.0) as i32,
-            (oy + 114.0) as i32,
-            "70",
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 116.0 * sc).round() as i32,
+            "60",
             DigitFontFamily::Regular,
             [238, 225, 197, 255],
         );
         paint_offline_digits(
             &mut frame,
-            (ox + 706.0) as i32,
-            (oy + 114.0) as i32,
-            "17300",
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 116.0 * sc).round() as i32,
+            "2500",
             DigitFontFamily::Regular,
             [185, 185, 185, 255],
         );
@@ -1206,30 +1391,30 @@ mod tests {
         // Paint N34 craftable = 2, N36 held row1 NQ = 0, row2 HQ icon + "1"
         paint_offline_digits(
             &mut frame,
-            (ox + 504.0) as i32,
-            (oy + 141.0) as i32,
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 144.0 * sc).round() as i32,
             "2",
             DigitFontFamily::Regular,
             [212, 212, 212, 255],
         );
         paint_offline_digits(
             &mut frame,
-            (ox + 706.0) as i32,
-            (oy + 141.0) as i32,
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 144.0 * sc).round() as i32,
             "0",
             DigitFontFamily::Regular,
             [212, 212, 212, 255],
         );
-        // Leading 10x10 collectable/HQ glyph at x=678..688, followed by digit "1" at right
-        for py in (oy as u32 + 158)..(oy as u32 + 168) {
-            for px in (ox as u32 + 676)..(ox as u32 + 686) {
+        // Leading ~10 logical px collectable/HQ glyph at x=686..696, followed by digit "1" at right
+        for py in ((oy + 158.0 * sc) as u32)..((oy + 168.0 * sc) as u32) {
+            for px in ((ox + 684.0 * sc) as u32)..((ox + 694.0 * sc) as u32) {
                 frame.put_pixel(px, py, image::Rgba([220, 220, 220, 255]));
             }
         }
         paint_offline_digits(
             &mut frame,
-            (ox + 706.0) as i32,
-            (oy + 156.0) as i32,
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 158.0 * sc).round() as i32,
             "1",
             DigitFontFamily::Regular,
             [212, 212, 212, 255],
@@ -1238,36 +1423,58 @@ mod tests {
         // Paint N43 material 1: N4 req = 1, N12 owned NQ = 2, N15 owned HQ = 0
         paint_offline_digits(
             &mut frame,
-            (ox + 388.0) as i32,
-            (oy + 216.0) as i32,
+            (ox + 384.0 * sc).round() as i32,
+            (oy + 207.5 * sc).round() as i32,
             "1",
             DigitFontFamily::Geometric,
             [211, 238, 233, 255],
         );
         paint_offline_digits(
             &mut frame,
-            (ox + 480.0) as i32,
-            (oy + 236.0) as i32,
+            (ox + 471.0 * sc).round() as i32,
+            (oy + 230.0 * sc).round() as i32,
             "2",
             DigitFontFamily::Regular,
             [170, 170, 170, 255],
         );
         paint_offline_digits(
             &mut frame,
-            (ox + 528.0) as i32,
-            (oy + 236.0) as i32,
+            (ox + 519.0 * sc).round() as i32,
+            (oy + 230.0 * sc).round() as i32,
             "0",
             DigitFontFamily::Regular,
             [170, 170, 170, 255],
         );
 
-        let rect = PixelRect::new(ox, oy, WKS_RECIPE_NOTEBOOK_BASE_WIDTH, 417.0);
-        let reading = WksRecipeNotebookReader::read_at_origin(&frame, rect, ox, oy, 1.0, 0.90)
-            .expect("synthetic WKSRecipeNotebook reading");
+        // Feed a (-2.0, -2.0) logical drifted prior origin (matching ADDON.DAT drift in real DX11 captures)
+        // and verify N53/N51 divider snap locks back to exact (ox, oy) and reads every field cleanly!
+        let drifted_x = ox - 2.0 * sc;
+        let drifted_y = oy - 2.0 * sc;
+        let drifted_rect = PixelRect::new(
+            drifted_x,
+            drifted_y,
+            WKS_RECIPE_NOTEBOOK_BASE_WIDTH * sc,
+            417.0 * sc,
+        );
+        let reading = WksRecipeNotebookReader::read_at_origin(
+            &frame,
+            drifted_rect,
+            drifted_x,
+            drifted_y,
+            sc,
+            0.90,
+        )
+        .expect("synthetic WKSRecipeNotebook reading with divider snap");
         assert!(reading.n53_divider_verified);
-        assert_eq!(reading.difficulty, 9700);
-        assert_eq!(reading.durability, 70);
-        assert_eq!(reading.max_quality, 17300);
+        assert!(
+            (reading.rect.x - ox).abs() <= 0.75 && (reading.rect.y - oy).abs() <= 0.75,
+            "expected snapped origin ({ox}, {oy}), got ({}, {})",
+            reading.rect.x,
+            reading.rect.y
+        );
+        assert_eq!(reading.difficulty, 12300);
+        assert_eq!(reading.durability, 60);
+        assert_eq!(reading.max_quality, 2500);
         assert_eq!(reading.craftable_count, 2);
         assert_eq!(reading.held_nq, 0);
         assert_eq!(reading.held_hq_or_collectable, 1);
@@ -1275,5 +1482,48 @@ mod tests {
         assert_eq!(reading.material_owned_nq, Some(2));
         assert_eq!(reading.material_owned_hq, Some(0));
         assert!(reading.material_self_consistent);
+    }
+
+    #[test]
+    fn wks_recipe_notebook_rois_are_strictly_disjoint_and_exclude_dividers() {
+        let overlaps = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| -> bool {
+            let x_ov = a.0 < b.0 + b.2 && b.0 < a.0 + a.2;
+            let y_ov = a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+            x_ov && y_ov
+        };
+        let all = [
+            ("title", WKS_NB_TITLE_ROI),
+            ("n22_diff", WKS_NB_N22_DIFFICULTY_ROI),
+            ("n25_dur", WKS_NB_N25_DURABILITY_ROI),
+            ("n30_maxq", WKS_NB_N30_MAX_QUALITY_ROI),
+            ("n34_craft", WKS_NB_N34_CRAFTABLE_ROI),
+            ("n36_nq", WKS_NB_N36_HELD_NQ_ROI),
+            ("n36_hq", WKS_NB_N36_HELD_HQ_ROI),
+            ("n43_req", WKS_NB_N43_MAT1_REQ_ROI),
+            ("n43_own_nq", WKS_NB_N43_MAT1_OWNED_NQ_ROI),
+            ("n43_own_hq", WKS_NB_N43_MAT1_OWNED_HQ_ROI),
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert!(
+                    !overlaps(all[i].1, all[j].1),
+                    "WKSRecipeNotebook ROIs {} {:?} and {} {:?} overlap",
+                    all[i].0,
+                    all[i].1,
+                    all[j].0,
+                    all[j].1
+                );
+            }
+        }
+        // Title stays strictly above N51 (y = 36)
+        assert!(WKS_NB_TITLE_ROI.1 + WKS_NB_TITLE_ROI.3 <= WKS_NB_N51_DIVIDER_Y_LOGICAL - 4.0);
+        // N30 max_quality stays strictly below N31 bright ridge (y = 112.7)
+        assert!(WKS_NB_N30_MAX_QUALITY_ROI.1 >= 113.5);
+        // N43 N4 req stays strictly right of N53 (x = 340) and strictly left of N5 icon (x = 392)
+        assert!(WKS_NB_N43_MAT1_REQ_ROI.0 >= WKS_NB_N53_DIVIDER_X_LOGICAL + 8.0);
+        assert!(WKS_NB_N43_MAT1_REQ_ROI.0 + WKS_NB_N43_MAT1_REQ_ROI.2 <= 391.5);
+        // N43 owned counts stay strictly below N43 N19 divider ridge (y = 226.7)
+        assert!(WKS_NB_N43_MAT1_OWNED_NQ_ROI.1 >= 227.0);
+        assert!(WKS_NB_N43_MAT1_OWNED_HQ_ROI.1 >= 227.0);
     }
 }

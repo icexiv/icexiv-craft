@@ -133,7 +133,7 @@ impl CraftLogWindowKind {
     pub const fn title_roi_logical(self) -> (f32, f32, f32, f32) {
         match self {
             Self::RecipeNote => (10.0, 5.0, 110.0, 32.0),
-            Self::WKSRecipeNotebook => (10.0, 5.0, 155.0, 32.0),
+            Self::WKSRecipeNotebook => crate::cosmic_windows::WKS_NB_TITLE_ROI,
         }
     }
 
@@ -1193,15 +1193,25 @@ mod tests {
         }
 
         if let Some(title) = title_override {
-            let tx = rect.x + 14.0 * eff_scale;
-            let ty = rect.y + 9.0 * eff_scale;
+            let (tx, ty, title_px) = match kind {
+                CraftLogWindowKind::RecipeNote => (
+                    rect.x + 14.0 * eff_scale,
+                    rect.y + 9.0 * eff_scale,
+                    19.0 * eff_scale,
+                ),
+                CraftLogWindowKind::WKSRecipeNotebook => (
+                    rect.x + 12.5 * eff_scale,
+                    rect.y + 12.5 * eff_scale,
+                    15.0 * eff_scale,
+                ),
+            };
             draw_text(
                 frame,
                 font,
                 title,
                 tx,
                 ty,
-                19.0 * eff_scale,
+                title_px,
                 Rgba([242, 238, 228, 255]),
             );
         }

@@ -3186,9 +3186,19 @@ impl LiveCopilotPipeline {
         }
 
         // 4.5. Sync experimental Cosmic Mission state machine before solving (zero cost when OFF).
+        //      Never emit `CraftOpened` / `NonCosmicCraftOpened` / `CraftDutyUsed` on terminal or
+        //      still-closing `SessionPhase::Finalized` frames: after `Finalize` fires `CraftFinished`
+        //      and resets `cosmic_craft_opened_announced`, the dying `Synthesis` window can linger
+        //      on screen for ~250ms and would otherwise emit a phantom `CraftOpened(is_opening_step1=false)`
+        //      overwriting a just-`Completed` mission with `FallbackSingleCraft(MidCraftJoin)`.
+        let is_terminal_or_stale_finalized = is_terminal_state
+            || is_terminal_obs
+            || (self.session_machine.phase() == SessionPhase::Finalized
+                && !craft_step_restarted
+                && !session_reset_this_frame);
         let cosmic_directive = if cfg.experimental_cosmic_mission_mode {
             let db = RecipeDatabase::global();
-            if self.recipe_initialized {
+            if self.recipe_initialized && !is_terminal_or_stale_finalized {
                 let spec_ref = self.tracker.spec();
                 let st_ref = self.tracker.state();
                 let is_opening_step1 = st_ref.step <= 1 && st_ref.progress == 0;
@@ -9304,5 +9314,194 @@ mod specialist_availability_tests {
             recovered_gcd_driven,
             "next craft must automatically recover GcdDriven after prior-craft watchdog demotion"
         );
+    }
+
+    /// Regression test for the 17:01:46 live bug:
+    /// After a Cosmic mission's final craft hits terminal completion (`1600/1600` Gold ->
+    /// `SessionPhase::Finalized` -> `CosmicMissionState::Completed`), the dying `Synthesis`
+    /// window can linger on screen for ~250ms before closing. Those lingering `Finalized`/terminal
+    /// frames MUST NOT emit a phantom `CraftOpened(is_opening_step1=false)` that overwrites
+    /// `CosmicMissionState::Completed` with `FallbackSingleCraft(MidCraftJoin)`.
+    #[test]
+    fn cosmic_completed_mission_lingering_finalized_frames_do_not_trigger_mid_craft_fallback() {
+        let db = RecipeDatabase::global();
+        let mission_id = 1524u16; // 重现加工强化建材 (2 crates, Gold = 1600, WVR 统一规格的强化纤维)
+        let recipe_id = 38125u32;
+        let mission = db
+            .cosmic_mission(mission_id)
+            .expect("embedded Cosmic mission 1524 must exist");
+        assert_eq!(mission.gold_score, 1600);
+        assert_eq!(mission.supply_count, 2);
+
+        let (mut spec, mut cfg) = specialist_test_cfg();
+        spec.recipe_id = Some(recipe_id);
+        spec.name_cn = "统一规格的强化纤维".to_string();
+        spec.max_progress = 12300;
+        spec.max_quality = 2500;
+        spec.max_durability = 60;
+        spec.max_cp = 758;
+        spec.job_level = 100;
+        spec.recipe_level = 701;
+
+        cfg.job = DoHJob::Wvr;
+        cfg.experimental_cosmic_mission_mode = true;
+        cfg.pinned_spec = Some(spec.clone());
+
+        let mk_obs = |step: u16, dur: u32, prog: u32, qual: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, u32::from(spec.max_durability))),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(qual, spec.max_quality)),
+            cp: Some(ValuePair::new(600, u32::from(spec.max_cp))),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let mk_closed = || SynthesisObservation {
+            window_open: false,
+            step: None,
+            durability: None,
+            progress: None,
+            quality: None,
+            cp: None,
+            condition: None,
+            crafter_level: None,
+            observed_buffs: None,
+            confidence: 0.0,
+        };
+
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        // 1. Arm via WKSMission board open (2f) -> close (2f)
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Wvr, 1_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Wvr, 1_200);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Wvr, 1_400);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Wvr, 1_600);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            craft_session::CosmicMissionState::ArmedFromMissionBoard {
+                board_open: false,
+                ..
+            }
+        ));
+
+        let send_frame = |pl: &mut LiveCopilotPipeline, obs: SynthesisObservation, ts: u64| {
+            pl.ingest_sample(
+                "mock",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                ts,
+                None,
+            )
+            .expect("ingest sample")
+        };
+
+        let run_full_hq_craft =
+            |pl: &mut LiveCopilotPipeline, t0: u64| -> (RuntimeSamplePayload, u64) {
+                let mut t = t0;
+                // Step 1 opening
+                send_frame(pl, mk_obs(1, 60, 0, 0), t);
+                t += 300;
+                // Realistic multi-step HQ completion (each progress step <= +2100)
+                for (step, dur, prog, qual) in [
+                    (2u16, 55u32, 2100u32, 0u32),
+                    (3, 50, 4200, 0),
+                    (4, 45, 6300, 0),
+                    (5, 40, 8400, 0),
+                    (6, 35, 10500, 0),
+                    (7, 25, 10500, 2500),
+                ] {
+                    send_frame(pl, mk_obs(step, dur, prog, qual), t);
+                    t += 300;
+                    send_frame(pl, mk_obs(step, dur, prog, qual), t);
+                    t += 300;
+                }
+                // Terminal step 8: 2f step settle -> pending_terminal + 1f confirm -> Finalized
+                send_frame(pl, mk_obs(8, 15, 12300, 2500), t);
+                t += 300;
+                send_frame(pl, mk_obs(8, 15, 12300, 2500), t);
+                t += 300;
+                let done = send_frame(pl, mk_obs(8, 15, 12300, 2500), t);
+                t += 300;
+                (done, t)
+            };
+
+        // 2. Run Craft #1 to Finalized + 3 lingering closing frames
+        let (p_c1_done, mut ts) = run_full_hq_craft(&mut pl, 2_000);
+        assert_eq!(p_c1_done.session_snapshot.phase, SessionPhase::Finalized);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            craft_session::CosmicMissionState::Active(m)
+                if m.mission_id == mission_id && m.crafts.len() == 1 && m.active_craft.is_none()
+        ));
+        // Linger 3 closing frames while Synthesis is still fading out: active_craft MUST stay None!
+        for _ in 0..3 {
+            send_frame(&mut pl, mk_obs(8, 15, 12300, 2500), ts);
+            ts += 250;
+            assert!(
+                matches!(
+                    pl.cosmic_mission_machine().state(),
+                    craft_session::CosmicMissionState::Active(m) if m.active_craft.is_none()
+                ),
+                "lingering Finalized frame after Craft #1 must not emit phantom CraftOpened"
+            );
+        }
+        // Close window (2f -> Idle)
+        send_frame(&mut pl, mk_closed(), ts);
+        ts += 250;
+        send_frame(&mut pl, mk_closed(), ts);
+        ts += 300;
+
+        // 3. Run Craft #2 to Finalized -> Mission Completed 1600/1600 Gold!
+        let (p_c2_done, mut ts) = run_full_hq_craft(&mut pl, ts);
+        assert_eq!(p_c2_done.session_snapshot.phase, SessionPhase::Finalized);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            craft_session::CosmicMissionState::Completed(c)
+                if c.mission_id == mission_id
+                    && c.estimated_score == 1600
+                    && c.star_tier == craft_session::CosmicStarTier::Gold
+                    && c.crafts.len() == 2
+        ));
+
+        // 4. Linger 3 closing Finalized frames (including a fade-out noisy frame with lower progress):
+        //    MUST STAY Completed (Gold 1600/1600) and NEVER flip to FallbackSingleCraft(MidCraftJoin)!
+        for (i, obs) in [
+            mk_obs(8, 15, 12300, 2500),
+            mk_obs(8, 15, 12300, 2500),
+            mk_obs(8, 15, 9000, 2500),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = send_frame(&mut pl, obs, ts);
+            ts += 250;
+            assert!(
+                matches!(
+                    p.cosmic_mission_snapshot.state,
+                    craft_session::CosmicMissionState::Completed(ref c)
+                        if c.mission_id == mission_id
+                            && c.estimated_score == 1600
+                            && c.star_tier == craft_session::CosmicStarTier::Gold
+                            && c.crafts.len() == 2
+                ),
+                "lingering Finalized closing frame #{i} must preserve Completed Gold state, got {:?}",
+                p.cosmic_mission_snapshot.state
+            );
+        }
     }
 }

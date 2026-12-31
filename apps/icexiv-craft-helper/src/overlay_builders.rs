@@ -15,8 +15,9 @@ use vision::{
     CraftLogWindowKind, ExpBarReading, ExpBarRois, ParameterWidgetRois, SkillDispatchTable,
     SynthesisObservation, SynthesisWindowRois, ValuePair, WKS_MISSION_HEADER_RIGHT_ROI,
     WKS_MISSION_TITLE_ROI, WKS_NB_N22_DIFFICULTY_ROI, WKS_NB_N25_DURABILITY_ROI,
-    WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI, WKS_NB_N36_HELD_NQ_ROI,
-    WKS_NB_N43_MAT1_REQ_ROI, WindowCalibration, WksMissionBoardReader, resolve_hotbar_action,
+    WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI, WKS_NB_N36_HELD_HQ_ROI,
+    WKS_NB_N36_HELD_NQ_ROI, WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_TITLE_ROI, WindowCalibration,
+    WksMissionBoardReader, resolve_hotbar_action,
 };
 
 use crate::config::{HudDockSide, HudMode, ResolvedDockSide};
@@ -1074,19 +1075,28 @@ fn cosmic_logical_sub_rect(
     )
 }
 
-fn push_cosmic_debug_roi_box(
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CosmicDebugLabelPos {
+    Above,
+    Below,
+    /// Place label horizontally to the left of the ROI box (`approx_w` estimated label width in px).
+    Left {
+        approx_w: f32,
+    },
+    /// Place label horizontally to the right of the ROI box.
+    Right,
+    /// Draw only the ROI rectangle (e.g. when paired with an adjacent stacked row sharing one label).
+    None,
+}
+
+fn push_cosmic_debug_roi_box_positioned(
     scene: &mut OverlayScene,
     rect: PixelRect,
-    label: &str,
+    label: Option<&str>,
     color: Color,
     style: StrokeStyle,
-    label_below: bool,
+    pos: CosmicDebugLabelPos,
 ) {
-    let label_y = if label_below {
-        rect.y + rect.height + 2.0
-    } else {
-        (rect.y - 16.5).max(2.0)
-    };
     scene.push(
         LAYER_VISION_ROIS,
         OverlayPrimitive::Rect {
@@ -1101,18 +1111,52 @@ fn push_cosmic_debug_roi_box(
             radius: 2.0,
         },
     );
+    let Some(label_text) = label else {
+        return;
+    };
+    let (label_x, label_y) = match pos {
+        CosmicDebugLabelPos::Above => (rect.x, (rect.y - 16.5).max(2.0)),
+        CosmicDebugLabelPos::Below => (rect.x, rect.y + rect.height + 2.0),
+        CosmicDebugLabelPos::Left { approx_w } => {
+            ((rect.x - approx_w - 5.0).max(2.0), (rect.y - 0.5).max(2.0))
+        }
+        CosmicDebugLabelPos::Right => (rect.x + rect.width + 6.0, (rect.y + 1.5).max(2.0)),
+        CosmicDebugLabelPos::None => return,
+    };
     scene.push(
         LAYER_VISION_ROIS,
         OverlayPrimitive::Label {
             space: CoordSpace::WindowFramePixel,
-            x: rect.x,
+            x: label_x,
             y: label_y,
-            text: label.to_string(),
+            text: label_text.to_string(),
             text_color: color,
             bg_color: Color::LABEL_BG,
             font_size: 10.5,
             padding: (3.5, 1.5),
             radius: 2.5,
+        },
+    );
+}
+
+fn push_cosmic_debug_roi_box(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    style: StrokeStyle,
+    label_below: bool,
+) {
+    push_cosmic_debug_roi_box_positioned(
+        scene,
+        rect,
+        Some(label),
+        color,
+        style,
+        if label_below {
+            CosmicDebugLabelPos::Below
+        } else {
+            CosmicDebugLabelPos::Above
         },
     );
 }
@@ -1308,81 +1352,100 @@ pub fn build_cosmic_windows_debug_scene(
                 gap: 3.0,
             }
         };
-        push_cosmic_debug_roi_box(
+        push_cosmic_debug_roi_box_positioned(
             &mut scene,
-            cosmic_logical_sub_rect(rect.x, rect.y, scale, (6.0, 4.0, 210.0, 32.0)),
-            "标题: 宇宙制作笔记",
+            cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_TITLE_ROI),
+            Some("标题: 宇宙制作笔记"),
             color,
             sub_style,
-            true,
+            CosmicDebugLabelPos::Right,
         );
         if let Some(nb) = nb_reading {
-            push_cosmic_debug_roi_box(
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N22_DIFFICULTY_ROI),
-                &format!("进展 {}", nb.difficulty),
+                Some(&format!("进展 {}", nb.difficulty)),
                 Color::GREEN,
                 StrokeStyle::Solid,
-                false,
+                CosmicDebugLabelPos::Above,
             );
-            push_cosmic_debug_roi_box(
+            let dur_lbl = format!("耐久 {}", nb.durability);
+            let dur_w = 26.0 + (nb.durability.to_string().len() as f32) * 5.8;
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N25_DURABILITY_ROI),
-                &format!("耐久 {}", nb.durability),
+                Some(&dur_lbl),
                 Color::CYAN,
                 StrokeStyle::Solid,
-                true,
+                CosmicDebugLabelPos::Left { approx_w: dur_w },
             );
-            push_cosmic_debug_roi_box(
+            let qual_lbl = format!("品质 {}", nb.max_quality);
+            let qual_w = 26.0 + (nb.max_quality.to_string().len() as f32) * 5.8;
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N30_MAX_QUALITY_ROI),
-                &format!("品质 {}", nb.max_quality),
+                Some(&qual_lbl),
                 Color::VIOLET,
                 StrokeStyle::Solid,
-                false,
+                CosmicDebugLabelPos::Left { approx_w: qual_w },
             );
-            push_cosmic_debug_roi_box(
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N34_CRAFTABLE_ROI),
-                &format!("可做 {}", nb.craftable_count),
+                Some(&format!("可做 {}", nb.craftable_count)),
                 Color::AMBER,
                 StrokeStyle::Solid,
-                true,
+                CosmicDebugLabelPos::Below,
             );
-            push_cosmic_debug_roi_box(
+            let held_col = Color::rgb(206, 168, 255);
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N36_HELD_NQ_ROI),
-                &format!("持有 {}/{}", nb.held_nq, nb.held_hq_or_collectable),
-                Color::rgb(206, 168, 255),
+                None,
+                held_col,
                 StrokeStyle::Solid,
-                true,
+                CosmicDebugLabelPos::None,
+            );
+            push_cosmic_debug_roi_box_positioned(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N36_HELD_HQ_ROI),
+                Some(&format!(
+                    "持有 {}/{}",
+                    nb.held_nq, nb.held_hq_or_collectable
+                )),
+                held_col,
+                StrokeStyle::Dashed {
+                    dash: 4.0,
+                    gap: 2.5,
+                },
+                CosmicDebugLabelPos::Below,
             );
             let req_lbl = nb
                 .material_req_per_craft
                 .map(|r| format!("单耗 {r}"))
                 .unwrap_or_else(|| "ROI: 单耗".to_string());
-            push_cosmic_debug_roi_box(
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N43_MAT1_REQ_ROI),
-                &req_lbl,
+                Some(&req_lbl),
                 color,
                 StrokeStyle::Dashed {
                     dash: 4.0,
                     gap: 3.0,
                 },
-                true,
+                CosmicDebugLabelPos::Below,
             );
         } else {
-            push_cosmic_debug_roi_box(
+            push_cosmic_debug_roi_box_positioned(
                 &mut scene,
                 cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N34_CRAFTABLE_ROI),
-                "ROI: 可制作数量",
+                Some("ROI: 可制作数量"),
                 color,
                 StrokeStyle::Dashed {
                     dash: 4.0,
                     gap: 3.0,
                 },
-                true,
+                CosmicDebugLabelPos::Below,
             );
         }
     }
@@ -2645,5 +2708,158 @@ fn condition_color(cond: CraftCondition) -> Color {
         CraftCondition::Primed => Color::VIOLET,
         CraftCondition::GoodOmen => Color::rgb(255, 166, 102),
         CraftCondition::Robust => Color::rgb(96, 232, 255),
+    }
+}
+
+#[cfg(test)]
+mod cosmic_debug_overlay_tests {
+    use super::*;
+    use vision::{
+        WKS_RECIPE_NOTEBOOK_BASE_HEIGHT, WKS_RECIPE_NOTEBOOK_BASE_WIDTH, WksRecipeNotebookReading,
+    };
+
+    #[test]
+    fn wks_recipe_notebook_debug_overlay_draws_exact_rois_with_non_overlapping_labels() {
+        let sc = 1.5f32;
+        let ox = 120.0f32;
+        let oy = 80.0f32;
+        let nb_rect = PixelRect::new(
+            ox,
+            oy,
+            WKS_RECIPE_NOTEBOOK_BASE_WIDTH * sc,
+            WKS_RECIPE_NOTEBOOK_BASE_HEIGHT * sc,
+        );
+        let reading = WksRecipeNotebookReading {
+            rect: nb_rect,
+            eff_scale: sc,
+            title_score: 0.92,
+            n53_divider_verified: true,
+            difficulty: 12300,
+            durability: 60,
+            max_quality: 2500,
+            craftable_count: 2,
+            held_nq: 0,
+            held_hq_or_collectable: 0,
+            material_req_per_craft: Some(1),
+            material_owned_nq: Some(2),
+            material_owned_hq: Some(0),
+            material_self_consistent: true,
+        };
+        let debug_snap = CosmicWindowsDebugSnapshot {
+            mission_board_rect: None,
+            mission_board_scale: 1.0,
+            mission_board_detection: None,
+            mission_board_confirmed_open: false,
+            notebook_rect: Some(nb_rect),
+            notebook_scale: sc,
+            notebook_reading: Some(reading),
+            notebook_resolution_tag: Some("重现加工强化建材".to_string()),
+        };
+
+        let scene = build_cosmic_windows_debug_scene(
+            None,
+            (1920, 1080),
+            &CalibrationOffset::default(),
+            1.0,
+            Some(&debug_snap),
+        );
+
+        let mut rects: Vec<PixelRect> = Vec::new();
+        let mut labels: Vec<(String, f32, f32, f32)> = Vec::new();
+        for item in &scene.items {
+            match &item.primitive {
+                OverlayPrimitive::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => rects.push(PixelRect::new(*x, *y, *width, *height)),
+                OverlayPrimitive::Label {
+                    x,
+                    y,
+                    text,
+                    font_size,
+                    ..
+                } => labels.push((text.clone(), *x, *y, *font_size)),
+                _ => {}
+            }
+        }
+
+        // Outer frame + 8 exact sub-ROIs (title, N22, N25, N30, N34, N36 NQ, N36 HQ, N43 N4)
+        assert_eq!(
+            rects.len(),
+            9,
+            "expected outer + 8 sub-ROI rects, got {}",
+            rects.len()
+        );
+
+        let has_roi = |roi: (f32, f32, f32, f32)| -> bool {
+            let exp = cosmic_logical_sub_rect(ox, oy, sc, roi);
+            rects.iter().any(|r| {
+                (r.x - exp.x).abs() < 0.25
+                    && (r.y - exp.y).abs() < 0.25
+                    && (r.width - exp.width).abs() < 0.25
+                    && (r.height - exp.height).abs() < 0.25
+            })
+        };
+        assert!(has_roi(WKS_NB_TITLE_ROI), "missing exact title ROI");
+        assert!(has_roi(WKS_NB_N22_DIFFICULTY_ROI), "missing exact N22 ROI");
+        assert!(has_roi(WKS_NB_N25_DURABILITY_ROI), "missing exact N25 ROI");
+        assert!(has_roi(WKS_NB_N30_MAX_QUALITY_ROI), "missing exact N30 ROI");
+        assert!(has_roi(WKS_NB_N34_CRAFTABLE_ROI), "missing exact N34 ROI");
+        assert!(has_roi(WKS_NB_N36_HELD_NQ_ROI), "missing exact N36 NQ ROI");
+        assert!(has_roi(WKS_NB_N36_HELD_HQ_ROI), "missing exact N36 HQ ROI");
+        assert!(has_roi(WKS_NB_N43_MAT1_REQ_ROI), "missing exact N43 N4 ROI");
+
+        // Verify key label placements clear neighboring boxes:
+        let find_lbl = |prefix: &str| {
+            labels
+                .iter()
+                .find(|(t, _, _, _)| t.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing label starting with {prefix}"))
+                .clone()
+        };
+        let (_, title_lx, title_ly, _) = find_lbl("标题:");
+        let title_box = cosmic_logical_sub_rect(ox, oy, sc, WKS_NB_TITLE_ROI);
+        assert!(
+            title_lx > title_box.x + title_box.width,
+            "title label must sit to the right of title ROI, not over category header"
+        );
+        assert!(
+            title_ly < oy + 34.0 * sc,
+            "title label must remain inside the title bar above N51"
+        );
+
+        let (_, dur_lx, dur_ly, _) = find_lbl("耐久 ");
+        let dur_box = cosmic_logical_sub_rect(ox, oy, sc, WKS_NB_N25_DURABILITY_ROI);
+        let craft_box = cosmic_logical_sub_rect(ox, oy, sc, WKS_NB_N34_CRAFTABLE_ROI);
+        assert!(
+            dur_lx < dur_box.x,
+            "durability label must sit left of N25 box so it never collides with craftable box"
+        );
+        assert!(
+            dur_ly + 14.0 < craft_box.y,
+            "durability label must not touch craftable box top edge"
+        );
+
+        let (_, qual_lx, qual_ly, _) = find_lbl("品质 ");
+        let qual_box = cosmic_logical_sub_rect(ox, oy, sc, WKS_NB_N30_MAX_QUALITY_ROI);
+        assert!(
+            qual_lx < qual_box.x,
+            "max-quality label must sit left of N30 box so it never overlaps N28 initial quality"
+        );
+        assert!(
+            (qual_ly - qual_box.y).abs() <= 2.0,
+            "max-quality label must align vertically with N30 row"
+        );
+
+        let (_, held_lx, held_ly, _) = find_lbl("持有 ");
+        let held_hq_box = cosmic_logical_sub_rect(ox, oy, sc, WKS_NB_N36_HELD_HQ_ROI);
+        assert!(
+            held_ly >= held_hq_box.y + held_hq_box.height,
+            "held label must sit strictly below N36 Row 2 HQ/Collectable box"
+        );
+        assert!((held_lx - held_hq_box.x).abs() < 0.5);
     }
 }

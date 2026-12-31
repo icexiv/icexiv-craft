@@ -1910,6 +1910,8 @@ pub struct ExpertHudSnapshot {
     pub show_hud_card: bool,
     /// 是否渲染推荐技能热键栏高亮框（`LAYER_HOTBAR_HIGHLIGHT`）
     pub show_hotbar_highlight: bool,
+    /// 是否在热键栏高亮中额外渲染备选（Top-2）蓝色虚线框（默认开启）
+    pub show_secondary_hotbar_highlight: bool,
     /// 非制作待机时是否自动隐藏 HUD 条
     pub hide_when_idle: bool,
     /// 兼容旧配置字段（横条式 HUD 本身已高度紧凑）
@@ -2024,7 +2026,8 @@ pub fn build_expert_copilot_scene_with_placement(
             );
         }
 
-        if let Some(top2) = hud.recommendations.get(1)
+        if hud.show_secondary_hotbar_highlight
+            && let Some(top2) = hud.recommendations.get(1)
             && let Some(rect2) = top2.hotbar_slot_rect
         {
             let distinct = top1

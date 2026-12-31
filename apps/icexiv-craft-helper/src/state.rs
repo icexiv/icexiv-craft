@@ -982,6 +982,7 @@ pub enum Message {
     #[allow(dead_code)]
     SetOverlayCompactMode(bool),
     SetOverlayShowSparkline(bool),
+    SetOverlayShowSecondaryHighlight(bool),
     SetHudMode(HudMode),
     SetHudDockSide(HudDockSide),
     SetHudFreeAnchor([f32; 2]),
@@ -4148,6 +4149,7 @@ impl AppState {
             show_hud_card: self.config.overlay_layers.craft_hud
                 && self.config.hud_mode != HudMode::Hidden,
             show_hotbar_highlight: self.config.overlay_layers.hotbar_highlight,
+            show_secondary_hotbar_highlight: self.config.overlay_show_secondary_highlight,
             hide_when_idle: self.config.overlay_hide_when_idle,
             compact_mode: self.config.overlay_compact_mode,
             show_sparkline: self.config.overlay_show_sparkline,
@@ -4336,12 +4338,22 @@ impl AppState {
 
         // 2. 共享关键识别框与实时读数层（简洁模式默认开启，与调试模式完全共用，零重复实现）
         if layers.key_readings {
-            let duty_action_recommended = self.live.recommendations.iter().take(2).any(|r| {
-                matches!(
-                    r.action,
-                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
-                )
-            });
+            let duty_rec_count = if self.config.overlay_show_secondary_highlight {
+                2
+            } else {
+                1
+            };
+            let duty_action_recommended = self
+                .live
+                .recommendations
+                .iter()
+                .take(duty_rec_count)
+                .any(|r| {
+                    matches!(
+                        r.action,
+                        ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+                    )
+                });
             scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
                 snapshot: self.dat_snapshot.as_ref(),
                 frame_size,
@@ -4567,6 +4579,11 @@ impl AppState {
             }
             Message::SetOverlayShowSparkline(show) => {
                 self.config.overlay_show_sparkline = show;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayShowSecondaryHighlight(show) => {
+                self.config.overlay_show_secondary_highlight = show;
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }

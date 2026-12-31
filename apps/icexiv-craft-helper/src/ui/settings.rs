@@ -287,6 +287,20 @@ fn overlay_player_card(
             }
             if toggle_switch(
                 ui,
+                "overlay_show_secondary_highlight",
+                state.config.overlay_show_secondary_highlight,
+                "备选技能蓝框",
+                p,
+            )
+            .on_hover_text("开启热键栏高亮时，用蓝色虚线框标出第 2 推荐技能；关闭后仅保留主推荐框")
+            .clicked()
+            {
+                actions.push(Message::SetOverlayShowSecondaryHighlight(
+                    !state.config.overlay_show_secondary_highlight,
+                ));
+            }
+            if toggle_switch(
+                ui,
                 "overlay_layer_key_readings",
                 layers.key_readings,
                 "关键识别读数",

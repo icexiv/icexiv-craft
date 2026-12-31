@@ -656,6 +656,13 @@ pub struct AppConfig {
     pub overlay_compact_mode: bool,
     #[serde(default = "default_true")]
     pub overlay_show_sparkline: bool,
+    /// Whether to draw the dashed blue secondary (Top-2 alternative) highlight box on the hotbar
+    /// when hotbar highlight is enabled (default `true`).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
+    pub overlay_show_secondary_highlight: bool,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub hud_mode: HudMode,
     #[serde(default, deserialize_with = "deserialize_or_default")]
@@ -769,6 +776,7 @@ impl Default for AppConfig {
             overlay_hide_when_idle: true,
             overlay_compact_mode: false,
             overlay_show_sparkline: true,
+            overlay_show_secondary_highlight: true,
             hud_mode: HudMode::DockSynthesis,
             hud_dock_side: HudDockSide::Auto,
             hud_free_anchor: default_hud_free_anchor(),

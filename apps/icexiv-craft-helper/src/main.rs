@@ -18924,4 +18924,355 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn secondary_hotbar_highlight_config_defaults_and_legacy_deserialization() {
+        use config::{AppConfig, ConfigLoadOrigin};
+
+        // 1. Default is enabled (true)
+        let def = AppConfig::default();
+        assert!(
+            def.overlay_show_secondary_highlight,
+            "overlay_show_secondary_highlight must default to true"
+        );
+
+        // 2. Legacy JSON omitting the field deserializes as true
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "overlay_enabled": true,
+            "overlay_show_sparkline": true
+        }"#;
+        let parsed_legacy: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy config json should parse");
+        assert!(
+            parsed_legacy.overlay_show_secondary_highlight,
+            "legacy config missing overlay_show_secondary_highlight must default to true"
+        );
+
+        // 3. Explicit null falls back safely to true
+        let null_json = r#"{"overlay_show_secondary_highlight": null}"#;
+        let parsed_null: AppConfig =
+            serde_json::from_str(null_json).expect("null field should fall back to true");
+        assert!(parsed_null.overlay_show_secondary_highlight);
+
+        // 4. Temp-file roundtrip: legacy load -> default true; save false -> reload false
+        let temp_dir = std::env::temp_dir().join(format!(
+            "icexiv-secondary-hl-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let cfg_path = temp_dir.join("config.json");
+
+        std::fs::write(&cfg_path, legacy_json).expect("write legacy config");
+        let (loaded_legacy, origin, warn) = AppConfig::load_from_with_status(&cfg_path);
+        assert_eq!(origin, ConfigLoadOrigin::Loaded);
+        assert!(warn.is_none());
+        assert!(loaded_legacy.overlay_show_secondary_highlight);
+
+        let mut disabled = loaded_legacy;
+        disabled.overlay_show_secondary_highlight = false;
+        disabled.save_to(&cfg_path).expect("save disabled config");
+
+        let (reloaded, origin2, warn2) = AppConfig::load_from_with_status(&cfg_path);
+        assert_eq!(origin2, ConfigLoadOrigin::Loaded);
+        assert!(warn2.is_none());
+        assert!(
+            !reloaded.overlay_show_secondary_highlight,
+            "persisted overlay_show_secondary_highlight=false must reload as false"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn secondary_hotbar_highlight_toggle_suppresses_blue_box_and_keeps_primary_gold() {
+        use config::OverlayPresetMode;
+        use overlay::{Color, OverlayPrimitive, StrokeStyle};
+        use overlay_builders::{
+            LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS, build_expert_copilot_scene,
+        };
+        use state::Message;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "icexiv-secondary-hl-scene-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let mut state = render_audit::build_fix821_overlay_comparison_state();
+        state.config_path = temp_dir.join("config.json");
+
+        let top1_rect = state
+            .live
+            .recommendations
+            .first()
+            .and_then(|r| r.hotbar_slot_rect)
+            .expect("precondition: top-1 hotbar_slot_rect");
+        let top2_rect = state
+            .live
+            .recommendations
+            .get(1)
+            .and_then(|r| r.hotbar_slot_rect)
+            .expect("precondition: top-2 hotbar_slot_rect");
+        assert!(
+            (top1_rect.x - top2_rect.x).abs() > 4.0 || (top1_rect.y - top2_rect.y).abs() > 4.0,
+            "precondition: top-1 and top-2 slots must be distinct"
+        );
+
+        // 1. Default ON: emits Top-1 outer+inner solid rects, Top-1 label, AND Top-2 cyan dashed rect
+        assert!(state.config.overlay_show_secondary_highlight);
+        let scene_on = build_expert_copilot_scene(&state.build_overlay_hud_snapshot());
+        let hl_items_on: Vec<_> = scene_on
+            .items
+            .iter()
+            .filter(|item| item.layer == LAYER_HOTBAR_HIGHLIGHT)
+            .collect();
+        let dashed_cyan_on = hl_items_on
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((col, _, StrokeStyle::Dashed { .. })),
+                        ..
+                    } if col.r == Color::CYAN.r && col.g == Color::CYAN.g && col.b == Color::CYAN.b
+                )
+            })
+            .count();
+        let solid_rects_on = hl_items_on
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((_, _, StrokeStyle::Solid)),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let labels_on = hl_items_on
+            .iter()
+            .filter(|item| matches!(item.primitive, OverlayPrimitive::Label { .. }))
+            .count();
+        assert_eq!(
+            dashed_cyan_on, 1,
+            "default ON must emit 1 cyan dashed top-2 rect"
+        );
+        assert_eq!(
+            solid_rects_on, 2,
+            "default ON must emit 2 solid top-1 rects (outer+inner)"
+        );
+        assert_eq!(labels_on, 1, "default ON must emit 1 top-1 label");
+
+        // 2. Toggle OFF via Message: suppresses cyan dashed rect while keeping Top-1 gold frame & label
+        state.update(Message::SetOverlayShowSecondaryHighlight(false));
+        assert!(!state.config.overlay_show_secondary_highlight);
+
+        // Switching presets must preserve user's secondary-highlight preference
+        state.update(Message::SetOverlayPreset(OverlayPresetMode::Clean));
+        assert!(!state.config.overlay_show_secondary_highlight);
+        state.update(Message::SetOverlayPreset(OverlayPresetMode::Debug));
+        assert!(!state.config.overlay_show_secondary_highlight);
+
+        let scene_off = build_expert_copilot_scene(&state.build_overlay_hud_snapshot());
+        let hl_items_off: Vec<_> = scene_off
+            .items
+            .iter()
+            .filter(|item| item.layer == LAYER_HOTBAR_HIGHLIGHT)
+            .collect();
+        let dashed_off = hl_items_off
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((_, _, StrokeStyle::Dashed { .. })),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let solid_rects_off = hl_items_off
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((_, _, StrokeStyle::Solid)),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let labels_off = hl_items_off
+            .iter()
+            .filter(|item| matches!(item.primitive, OverlayPrimitive::Label { .. }))
+            .count();
+        assert_eq!(
+            dashed_off, 0,
+            "when overlay_show_secondary_highlight is false, zero dashed top-2 boxes may be emitted"
+        );
+        assert_eq!(
+            solid_rects_off, 2,
+            "disabling secondary highlight must preserve primary Top-1 outer+inner solid frames"
+        );
+        assert_eq!(
+            labels_off, 1,
+            "disabling secondary highlight must preserve primary Top-1 label"
+        );
+
+        if let Ok(audit_dir) = std::env::var("ICEXIV_SECONDARY_HL_AUDIT_DIR") {
+            let dir = std::path::PathBuf::from(audit_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let (w, h) = (1600u32, 900u32);
+            let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
+            let renderer = match theme::overlay_cjk_font_bytes() {
+                Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+                None => overlay::OverlayRenderer::new_with_system_fonts(),
+            };
+            let mask = config::OverlayLayerFlags::from_preset(OverlayPresetMode::Clean).to_mask();
+            for (fname, scene) in [
+                ("overlay-secondary-on.png", &scene_on),
+                ("overlay-secondary-off.png", &scene_off),
+            ] {
+                let rendered = renderer.render_to_size(scene, mask, &viewport, (w, h));
+                let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([18, 22, 30, 255]));
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * w + x) * 4) as usize;
+                        let sr = f32::from(rendered.rgba_premul[idx]);
+                        let sg = f32::from(rendered.rgba_premul[idx + 1]);
+                        let sb = f32::from(rendered.rgba_premul[idx + 2]);
+                        let sa = f32::from(rendered.rgba_premul[idx + 3]) / 255.0;
+                        let dst = canvas.get_pixel_mut(x, y);
+                        dst[0] = (sr + f32::from(dst[0]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[1] = (sg + f32::from(dst[1]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[2] = (sb + f32::from(dst[2]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+                canvas
+                    .save(dir.join(fname))
+                    .expect("save overlay secondary comparison png");
+            }
+        }
+
+        // 3. Duty action Top-2 accent in LAYER_KEY_READINGS also respects secondary highlight toggle
+        if let Some(top2) = state.live.recommendations.get_mut(1) {
+            top2.action = craft_sim::ExpertAction::StellarSteadyHand;
+        }
+        let duty_label_color = |s: &state::AppState| -> Color {
+            s.build_live_overlay_scene()
+                .items
+                .into_iter()
+                .find_map(|item| {
+                    if item.layer == LAYER_KEY_READINGS
+                        && let OverlayPrimitive::Label {
+                            text, text_color, ..
+                        } = item.primitive
+                        && text.contains("特殊1")
+                    {
+                        return Some(text_color);
+                    }
+                    None
+                })
+                .expect("特殊1 label must exist in LAYER_KEY_READINGS")
+        };
+        let col_off = duty_label_color(&state);
+        assert_ne!(
+            (col_off.r, col_off.g, col_off.b),
+            (Color::AMBER.r, Color::AMBER.g, Color::AMBER.b),
+            "when secondary highlight is OFF and StellarSteadyHand is only Top-2, 特殊1 should stay muted"
+        );
+        state.update(Message::SetOverlayShowSecondaryHighlight(true));
+        let col_on = duty_label_color(&state);
+        assert_eq!(
+            (col_on.r, col_on.g, col_on.b),
+            (Color::AMBER.r, Color::AMBER.g, Color::AMBER.b),
+            "when secondary highlight is ON and StellarSteadyHand is Top-2, 特殊1 uses amber accent"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn settings_overlay_secondary_highlight_headless_layout_and_click() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "icexiv-secondary-hl-ui-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        for (dark, w, h) in [
+            (false, 1180u32, 960u32),
+            (true, 1180u32, 960u32),
+            (false, 800u32, 640u32),
+        ] {
+            let mut s = state::AppState::audit_settings_state(dark);
+            s.config_path = temp_dir.join(format!("config-{dark}-{w}.json"));
+            s.overlay_enabled = true;
+            let (img, out) = render_audit::render_state_to_image(&mut s, w, h);
+            if let Ok(audit_dir) = std::env::var("ICEXIV_SECONDARY_HL_AUDIT_DIR") {
+                let dir = std::path::PathBuf::from(audit_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let theme_slug = if dark { "dark" } else { "light" };
+                img.save(dir.join(format!("settings-overlay-{theme_slug}-{w}x{h}.png")))
+                    .expect("save settings overlay audit png");
+            }
+            let texts = render_audit::collect_text_shapes(&out);
+
+            let sec_label = texts
+                .iter()
+                .find(|t| t.text == "备选技能蓝框")
+                .unwrap_or_else(|| panic!("备选技能蓝框 missing at dark={dark} {w}x{h}"));
+            assert!(
+                sec_label.rect.min.x >= 0.0
+                    && sec_label.rect.max.x <= w as f32
+                    && sec_label.rect.min.y >= 0.0
+                    && sec_label.rect.max.y <= h as f32,
+                "备选技能蓝框 rect {:?} out of bounds {w}x{h}",
+                sec_label.rect
+            );
+
+            // Check no text overlap with any sibling text shape
+            for other in &texts {
+                if std::ptr::eq(sec_label, other) {
+                    continue;
+                }
+                let inter = sec_label.rect.intersect(other.rect);
+                assert!(
+                    !inter.is_positive() || inter.width() <= 0.5 || inter.height() <= 0.5,
+                    "备选技能蓝框 ({:?}) overlaps '{}' ({:?}) at dark={dark} {w}x{h}",
+                    sec_label.rect,
+                    other.text,
+                    other.rect
+                );
+            }
+        }
+
+        // Verify clicking the toggle flips config from true -> false
+        let mut clickable = state::AppState::audit_settings_state(false);
+        clickable.config_path = temp_dir.join("config-click.json");
+        clickable.overlay_enabled = true;
+        assert!(clickable.config.overlay_show_secondary_highlight);
+        let (_, out_before) = render_audit::render_state_to_image(&mut clickable, 1180, 960);
+        let target_pos = render_audit::collect_text_shapes(&out_before)
+            .into_iter()
+            .find(|t| t.text == "备选技能蓝框")
+            .expect("备选技能蓝框 text")
+            .rect
+            .center();
+        let _ =
+            render_audit::render_state_with_click_to_image(&mut clickable, 1180, 960, target_pos);
+        assert!(
+            !clickable.config.overlay_show_secondary_highlight,
+            "clicking 备选技能蓝框 toggle must turn overlay_show_secondary_highlight off"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

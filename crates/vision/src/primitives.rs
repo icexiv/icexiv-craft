@@ -1771,7 +1771,12 @@ mod tests {
                 [10, 10, 12],
                 Some([82, 86, 94]),
             ),
-            ("T7_ClearPink_Magenta", [255, 178, 230], [180, 60, 150], None),
+            (
+                "T7_ClearPink_Magenta",
+                [255, 178, 230],
+                [180, 60, 150],
+                None,
+            ),
         ];
         for &(name, bg, line1, line2) in themes {
             let mut img = RgbaImage::from_pixel(40, 120, Rgba([bg[0], bg[1], bg[2], 255]));
@@ -1826,7 +1831,11 @@ mod tests {
         let mut step_only = RgbaImage::new(40, 120);
         for y in 0..120 {
             for x in 0..40 {
-                let col = if x < 20 { [20u8, 20, 20] } else { [235u8, 235, 235] };
+                let col = if x < 20 {
+                    [20u8, 20, 20]
+                } else {
+                    [235u8, 235, 235]
+                };
                 step_only.put_pixel(x, y, Rgba([col[0], col[1], col[2], 255]));
             }
         }

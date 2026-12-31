@@ -597,9 +597,8 @@ fn eval_notebook_sample(
                 );
             }
         } else {
-            debug_detail = format!(
-                "wks_nb_read=None (craftlog_detected={craftlog_detected}, det={cl_det:?})"
-            );
+            debug_detail =
+                format!("wks_nb_read=None (craftlog_detected={craftlog_detected}, det={cl_det:?})");
         }
     }
 
@@ -662,11 +661,8 @@ fn eval_character_sample(
         && res.craftsmanship == gt.craftsmanship
         && res.control == gt.control
         && res.max_cp == gt.max_cp;
-    let job_exact = res.window_open
-        && res
-            .job
-            .map(|j| j.full_name_cn().to_string())
-            == gt.job_name_cn;
+    let job_exact =
+        res.window_open && res.job.map(|j| j.full_name_cn().to_string()) == gt.job_name_cn;
     let level_exact = res.window_open && res.level == gt.level;
 
     let mut relocate_tested = false;
@@ -1270,19 +1266,28 @@ fn main() -> Result<()> {
         let mut shown_ext = 0usize;
         for o in &nb_outcomes {
             if !o.debug_detail.is_empty() && shown_ext < 25 {
-                eprintln!("[MISS:WKS_NB] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                eprintln!(
+                    "[MISS:WKS_NB] {} T{}: {}",
+                    o.sample_id, o.theme_id, o.debug_detail
+                );
                 shown_ext += 1;
             }
         }
         for o in &char_outcomes {
             if !o.debug_detail.is_empty() && shown_ext < 50 {
-                eprintln!("[MISS:CHAR] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                eprintln!(
+                    "[MISS:CHAR] {} T{}: {}",
+                    o.sample_id, o.theme_id, o.debug_detail
+                );
                 shown_ext += 1;
             }
         }
         for o in &mission_outcomes {
             if !o.debug_detail.is_empty() && shown_ext < 75 {
-                eprintln!("[MISS:MISSION] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                eprintln!(
+                    "[MISS:MISSION] {} T{}: {}",
+                    o.sample_id, o.theme_id, o.debug_detail
+                );
                 shown_ext += 1;
             }
         }

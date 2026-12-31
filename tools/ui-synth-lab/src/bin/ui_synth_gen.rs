@@ -821,13 +821,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         {
             let p = CharacterParams::negative_page(page, theme, 1.5);
             char_tasks.push(CharacterTask {
-                sample_id: format!(
-                    "{}_char_{}_{}_{}",
-                    theme.code(),
-                    page.slug(),
-                    ni,
-                    bg.slug()
-                ),
+                sample_id: format!("{}_char_{}_{}_{}", theme.code(), page.slug(), ni, bg.slug()),
                 params: p,
                 bg,
                 frame_w: fw15,

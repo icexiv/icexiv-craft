@@ -873,8 +873,7 @@ fn snap_origin_to_n53_n51_dividers(
         let nominal_y = origin_y + WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
         let by0 = (nominal_y - search_half).floor().clamp(0.0, max_y) as u32;
         let by1 = (nominal_y + search_half).ceil().clamp(0.0, max_y) as u32;
-        if let Some(line) =
-            detect_structural_line_1d(frame, hx0, hx1, by0, by1, half_k, 12.0, 0.55)
+        if let Some(line) = detect_structural_line_1d(frame, hx0, hx1, by0, by1, half_k, 12.0, 0.55)
         {
             snapped_y = line.y as f32 - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
         }

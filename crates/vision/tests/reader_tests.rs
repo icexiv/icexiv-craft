@@ -2556,7 +2556,8 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
 
     // 1. FF14 大字工次单字 `1`、双字 `11`、单字 `7`、双字 `77`、`17`、`71`
     let img_1 = render_ascii_bitmap(FF14_STEP_ONE, fg_light, dark_bg, 6);
-    let (v1, c1) = read_uint(&img_1, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 step 1");
+    let (v1, c1) =
+        read_uint(&img_1, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 step 1");
     assert_eq!(
         v1, 1,
         "FF14 大字工次 `1` 绝不能误读为 7 (got {v1}, conf={c1:.3})"
@@ -2564,26 +2565,31 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
     assert!(c1 >= 0.80, "FF14 大字 `1` 置信度应高: {c1:.3}");
 
     let img_11 = render_ascii_sequence(&[FF14_STEP_ONE, FF14_STEP_ONE], 4, fg_light, dark_bg, 6);
-    let (v11, c11) = read_uint(&img_11, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 step 11");
+    let (v11, c11) = read_uint(&img_11, DigitReadMode::Panel(TextPolarity::AutoBlind))
+        .expect("read FF14 step 11");
     assert_eq!(
         v11, 11,
         "FF14 大字工次 `11` 绝不能误读为 77 (got {v11}, conf={c11:.3})"
     );
 
     let img_7 = render_ascii_bitmap(FF14_SEVEN, fg_light, dark_bg, 6);
-    let (v7, _) = read_uint(&img_7, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 7");
+    let (v7, _) =
+        read_uint(&img_7, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 7");
     assert_eq!(v7, 7, "真实 `7` 必须保持识别为 7");
 
     let img_77 = render_ascii_sequence(&[FF14_SEVEN, FF14_SEVEN], 4, fg_light, dark_bg, 6);
-    let (v77, _) = read_uint(&img_77, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 77");
+    let (v77, _) =
+        read_uint(&img_77, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 77");
     assert_eq!(v77, 77, "真实 `77` 必须保持识别为 77");
 
     let img_17 = render_ascii_sequence(&[FF14_STEP_ONE, FF14_SEVEN], 4, fg_light, dark_bg, 6);
-    let (v17, _) = read_uint(&img_17, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 17");
+    let (v17, _) =
+        read_uint(&img_17, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 17");
     assert_eq!(v17, 17, "混合串 `17` 必须精确识别");
 
     let img_71 = render_ascii_sequence(&[FF14_SEVEN, FF14_STEP_ONE], 4, fg_light, dark_bg, 6);
-    let (v71, _) = read_uint(&img_71, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 71");
+    let (v71, _) =
+        read_uint(&img_71, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 71");
     assert_eq!(v71, 71, "混合串 `71` 必须精确识别");
 
     // 2. 合成常规多缩放测试：`1`, `11`, `7`, `77`, `764`, `7242`, `17`
@@ -2647,8 +2653,11 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
         let split_x = (step_crop.width() * 44) / 100;
         let real_step_one =
             image::imageops::crop_imm(&step_crop, 0, 0, split_x, step_crop.height()).to_image();
-        let (v_one, c_one) =
-            read_uint(&real_step_one, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read real cropped step 1");
+        let (v_one, c_one) = read_uint(
+            &real_step_one,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
+        )
+        .expect("read real cropped step 1");
         assert_eq!(
             v_one, 1,
             "真实 FF14 截图扣出的单字工次 `1` 必须识别为 1 (got {v_one}, conf={c_one:.3})"
@@ -2666,8 +2675,8 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
             (real_step_one.width() + 4) as i64,
             0,
         );
-        let (v_11, _) =
-            read_uint(&real_step_11, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read real cropped step 11");
+        let (v_11, _) = read_uint(&real_step_11, DigitReadMode::Panel(TextPolarity::AutoBlind))
+            .expect("read real cropped step 11");
         assert_eq!(v_11, 11, "真实 FF14 截图拼出的 `11` 必须识别为 11");
     }
 

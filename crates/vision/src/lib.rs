@@ -125,8 +125,6 @@ pub use reader::{
     DEFAULT_RELOCATE_COOLDOWN, FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks,
     measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
 };
-#[allow(deprecated)]
-pub use text_match::{extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap};
 pub use text_match::{
     BitmapTextFont, CjkFontStatus, ClosedVocabMatcher, DEFAULT_TEXT_INTER_GAP_RATIO, FontGenCache,
     MISSING_CJK_FONT_WARNING_CN, NativeCjkFont, PREFERRED_CHN_FDT_PATHS,
@@ -141,6 +139,8 @@ pub use text_match::{
     match_recipe_title_in_frame_with_polarity, normalize_zero_mean_unit, rasterize_text_template,
     resample_bilinear, with_scoped_cjk_font,
 };
+#[allow(deprecated)]
+pub use text_match::{extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap};
 
 /// 一次初始化本机 SqPack 原生视觉资产（数字字库 + ChnAXIS 中文字库 + 技能/任务技图标参考）的结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]

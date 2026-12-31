@@ -449,12 +449,14 @@ fn thousand_commas_and_mmss_countdown_compatibility() {
     assert_eq!(parsed2.pair, ValuePair::new(8000, 7900));
 
     let mmss_valid = render_dark_panel_text(&bank.regular, "04:30", 120, [244, 244, 244], 2);
-    let (secs, conf) = read_mmss(&mmss_valid, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("04:30 must parse");
+    let (secs, conf) = read_mmss(&mmss_valid, DigitReadMode::Panel(TextPolarity::AutoBlind))
+        .expect("04:30 must parse");
     assert_eq!(secs, 270);
     assert!(conf > 0.5);
 
     let mmss_zero = render_dark_panel_text(&bank.regular, "00:00", 120, [244, 244, 244], 2);
-    let (secs0, _) = read_mmss(&mmss_zero, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("00:00 must parse");
+    let (secs0, _) = read_mmss(&mmss_zero, DigitReadMode::Panel(TextPolarity::AutoBlind))
+        .expect("00:00 must parse");
     assert_eq!(secs0, 0);
 
     let mmss_invalid = render_dark_panel_text(&bank.regular, "04:75", 120, [244, 244, 244], 2);

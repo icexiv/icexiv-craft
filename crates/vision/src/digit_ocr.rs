@@ -2276,8 +2276,8 @@ mod tests {
             150,
         );
         let (w, h) = img.dimensions();
-        let mask =
-            binarize_roi(&img, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("binarize_roi");
+        let mask = binarize_roi(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+            .expect("binarize_roi");
         assert_eq!(mask.len(), (w * h) as usize);
 
         let comps = extract_components(&mask, w as usize, h as usize);

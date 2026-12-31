@@ -224,9 +224,12 @@ fn widened_step_count_roi_reads_55_and_exposes_step_alternatives() {
             step_px.height.ceil() as u32,
         )
         .to_image();
-        let res =
-            read_uint_with_family(&crop, DigitReadMode::Panel(TextPolarity::AutoBlind), DigitFontFamily::Geometric)
-                .unwrap_or_else(|| panic!("widened step_count ROI failed at scale={scale}"));
+        let res = read_uint_with_family(
+            &crop,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
+            DigitFontFamily::Geometric,
+        )
+        .unwrap_or_else(|| panic!("widened step_count ROI failed at scale={scale}"));
         assert_eq!(
             res.value, 55,
             "widened step_count ROI must read 55 at scale={scale}: {res:?}"

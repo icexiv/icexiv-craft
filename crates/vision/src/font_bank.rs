@@ -1380,9 +1380,7 @@ mod tests {
                     family,
                     &sdf_only_bank,
                 )
-                        .unwrap_or_else(|| {
-                            panic!("SDF-only bank failed to read {expected} ({family:?})")
-                        });
+                .unwrap_or_else(|| panic!("SDF-only bank failed to read {expected} ({family:?})"));
                 assert_eq!(
                     res.value, expected,
                     "SDF-only bank misread {expected} under {family:?}: got {} (conf={:.3})",

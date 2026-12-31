@@ -657,7 +657,17 @@ impl CharacterRenderer {
                     self.draw_uld_text(canvas, ln, lbl, theme, 26.0, ry, Some(96.0), Some(20.0), s);
                 }
                 if let Some(vn) = val_n {
-                    self.draw_uld_text(canvas, vn, val, theme, 134.0, ry, Some(54.0), Some(20.0), s);
+                    self.draw_uld_text(
+                        canvas,
+                        vn,
+                        val,
+                        theme,
+                        134.0,
+                        ry,
+                        Some(54.0),
+                        Some(20.0),
+                        s,
+                    );
                 }
             }
 

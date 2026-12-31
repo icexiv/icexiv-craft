@@ -1229,7 +1229,11 @@ impl ClosedVocabMatcher {
     }
 
     /// 直接从全 8 主题面板 ROI 图像提取前景文字并执行封闭词表 ZNCC 匹配。
-    pub fn match_panel_roi(&self, roi: &RgbaImage, polarity: TextPolarity) -> Option<TextMatchResult> {
+    pub fn match_panel_roi(
+        &self,
+        roi: &RgbaImage,
+        polarity: TextPolarity,
+    ) -> Option<TextMatchResult> {
         let crop = extract_panel_text_crop(roi, polarity)?;
         self.match_crop(&crop)
     }
@@ -1252,7 +1256,9 @@ impl ClosedVocabMatcher {
     }
 
     /// 直接从面板 ROI 图像（使用指定 `max_inter_gap_ratio`）提取前景文字并执行 2-Pass Hybrid Diff-Span 匹配（兼容旧调用方）。
-    #[deprecated(note = "use ClosedVocabMatcher::match_panel_roi_hybrid(roi, max_inter_gap_ratio, polarity)")]
+    #[deprecated(
+        note = "use ClosedVocabMatcher::match_panel_roi_hybrid(roi, max_inter_gap_ratio, polarity)"
+    )]
     pub fn match_dark_panel_roi_hybrid(
         &self,
         roi: &RgbaImage,
@@ -1858,7 +1864,11 @@ mod tests {
 
             // 空白暗底面板应安全返回 None
             let blank = RgbaImage::from_pixel(120, 28, Rgba([36, 36, 40, 255]));
-            assert!(matcher.match_panel_roi(&blank, TextPolarity::AutoBlind).is_none());
+            assert!(
+                matcher
+                    .match_panel_roi(&blank, TextPolarity::AutoBlind)
+                    .is_none()
+            );
         });
     }
 

@@ -1,0 +1,730 @@
+//! Offline 8-theme high-fidelity FFXIV UI dataset & visual verification generator (`ui_synth_gen`).
+//!
+//! Usage:
+//!   ui_synth_gen --game-dir <path> --out-dir <path> [--compare-gt <real_png>]
+//!                [--themes 0,1,2,3,4,5,6,7] [--scales 1.0,1.5,2.0]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+
+use ui_synth_lab::SynthEngine;
+use ui_synth_lab::ground_truth::{
+    DatasetManifest, NotebookGroundTruth, NotebookKind, SynthesisGroundTruth, SynthesisMode,
+};
+use ui_synth_lab::metrics::{
+    build_11_conditions_strip, build_comparison_panel, build_grid_contact_sheet,
+    compute_fidelity_metrics, locate_synthesis_origin_2x,
+};
+use ui_synth_lab::scenes::backgrounds::{
+    StressBackground, crop_background, generate_background, paste_window_onto_frame,
+};
+use ui_synth_lab::scenes::notebook::{NotebookParams, NotebookRenderer};
+use ui_synth_lab::scenes::synthesis::{
+    SynthesisBuffSpec, SynthesisParams, SynthesisRenderer,
+};
+use ui_synth_lab::uicolor::UiTheme;
+
+struct CliArgs {
+    game_dir: PathBuf,
+    out_dir: PathBuf,
+    compare_gt: Option<PathBuf>,
+    themes: Vec<UiTheme>,
+    scales: Vec<f32>,
+    skip_dataset: bool,
+}
+
+fn parse_args() -> Result<CliArgs> {
+    let mut game_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut compare_gt: Option<PathBuf> = None;
+    let mut themes: Vec<UiTheme> = UiTheme::ALL.to_vec();
+    let mut scales: Vec<f32> = vec![1.0, 1.5, 2.0];
+    let mut skip_dataset = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--game-dir" => {
+                game_dir = Some(PathBuf::from(
+                    args.next().context("--game-dir requires a value")?,
+                ));
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(
+                    args.next().context("--out-dir requires a value")?,
+                ));
+            }
+            "--compare-gt" => {
+                compare_gt = Some(PathBuf::from(
+                    args.next().context("--compare-gt requires a value")?,
+                ));
+            }
+            "--themes" => {
+                let raw = args.next().context("--themes requires a csv value")?;
+                themes = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        let id: u8 = s.trim().parse().context("invalid theme id")?;
+                        UiTheme::from_id(id).with_context(|| format!("theme id out of range: {id}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            "--scales" => {
+                let raw = args.next().context("--scales requires a csv value")?;
+                scales = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<f32>().context("invalid scale"))
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            "--skip-dataset" => {
+                skip_dataset = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: ui_synth_gen --game-dir <path> --out-dir <path> [--compare-gt <png>] [--themes 0..7] [--scales 1.0,1.5,2.0] [--skip-dataset]"
+                );
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+
+    Ok(CliArgs {
+        game_dir: game_dir.context("missing required --game-dir")?,
+        out_dir: out_dir.context("missing required --out-dir")?,
+        compare_gt,
+        themes,
+        scales,
+        skip_dataset,
+    })
+}
+
+struct ScaleFrameLayout {
+    frame_w: u32,
+    frame_h: u32,
+    synth_origin: (i32, i32),
+    wks_origin: (i32, i32),
+    recipe_origin: (i32, i32),
+}
+
+fn frame_layout_for_scale(ui_scale: f32) -> ScaleFrameLayout {
+    if ui_scale <= 1.1 {
+        ScaleFrameLayout {
+            frame_w: 1280,
+            frame_h: 720,
+            synth_origin: (160, 120),
+            wks_origin: (271, 151),
+            recipe_origin: (190, 35),
+        }
+    } else if ui_scale <= 1.6 {
+        ScaleFrameLayout {
+            frame_w: 1920,
+            frame_h: 1080,
+            synth_origin: (420, 220),
+            wks_origin: (406, 227),
+            recipe_origin: (285, 52),
+        }
+    } else {
+        ScaleFrameLayout {
+            frame_w: 2560,
+            frame_h: 1440,
+            synth_origin: (820, 260),
+            wks_origin: (542, 303),
+            recipe_origin: (380, 70),
+        }
+    }
+}
+
+fn sample_buffs_for_case(case_idx: usize) -> Vec<SynthesisBuffSpec> {
+    match case_idx % 5 {
+        0 => vec![],
+        1 => vec![
+            SynthesisBuffSpec::inner_quiet(3),
+            SynthesisBuffSpec::new("坚信", 216_125, "5"),
+        ],
+        2 => vec![
+            SynthesisBuffSpec::inner_quiet(6),
+            SynthesisBuffSpec::new("掌握", 211_651, "6"),
+            SynthesisBuffSpec::new("崇敬", 216_126, "3"),
+        ],
+        3 => vec![
+            SynthesisBuffSpec::inner_quiet(10),
+            SynthesisBuffSpec::new("改革", 211_652, "4"),
+            SynthesisBuffSpec::new("阔步", 211_653, "2"),
+            SynthesisBuffSpec::new("掌握", 211_651, "4"),
+        ],
+        _ => vec![
+            SynthesisBuffSpec::inner_quiet(8),
+            SynthesisBuffSpec::new("最终确认", 216_127, "5"),
+            SynthesisBuffSpec::new("改革", 211_652, "3"),
+        ],
+    }
+}
+
+struct SynthTask {
+    sample_id: String,
+    params: SynthesisParams,
+    bg: StressBackground,
+    frame_w: u32,
+    frame_h: u32,
+    origin_px: (i32, i32),
+}
+
+struct NotebookTask {
+    sample_id: String,
+    params: NotebookParams,
+    bg: StressBackground,
+    frame_w: u32,
+    frame_h: u32,
+    origin_px: (i32, i32),
+}
+
+fn run_compare_gt(engine: &SynthEngine, gt_path: &Path, out_dir: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let full_ss = image::open(gt_path)
+        .with_context(|| format!("failed to open GT screenshot {}", gt_path.display()))?
+        .to_rgb8();
+    let (wx, wy, corner_err) = locate_synthesis_origin_2x(&full_ss, &engine.synthesis)?;
+    let gt_win = crop_background(&full_ss, wx as i32, wy as i32, 952, 760);
+    gt_win.save(out_dir.join("gt_t0_exact.png"))?;
+
+    let gt_params = SynthesisParams {
+        theme: UiTheme::Dark,
+        ui_scale: 2.0,
+        mode: SynthesisMode::NormalHq,
+        focused: true,
+        buff_expanded: true,
+        recipe_name: "犎牛哔叽".to_string(),
+        item_icon_id: 21_601,
+        step: 1,
+        durability: 40,
+        durability_max: 40,
+        progress: 0,
+        progress_max: 2700,
+        quality: 0,
+        quality_max: 10_200,
+        hq_pct: 1,
+        condition_idx: 0,
+        condition_phase: 0.0,
+        buffs: vec![],
+    };
+    let syn_win = engine.synthesis.render_window(&gt_win, &gt_params);
+    syn_win.save(out_dir.join("synth_t0_exact.png"))?;
+
+    let metrics = compute_fidelity_metrics(&gt_win, &syn_win, wx, wy, corner_err);
+    fs::write(
+        out_dir.join("compare_gt_metrics.json"),
+        serde_json::to_string_pretty(&metrics)?,
+    )?;
+
+    let panel = build_comparison_panel(&gt_win, &syn_win, &metrics, &engine.fonts);
+    panel.save(out_dir.join("compare_gt_t0.png"))?;
+
+    println!(
+        "[compare-gt] origin=({wx},{wy}) corner_err={:.2} | MAE={:.2} PSNR={:.2}dB FullZNCC={:.4} | div={:.4} bevel={:.4} dur={:.4} blocks={:.4} cond={:.4} prog={:.4} qual={:.4} hq={:.4} step={:.4} ({:.2}s)",
+        metrics.corner_match_mae,
+        metrics.mae_rgb,
+        metrics.psnr_db,
+        metrics.full_window_zncc,
+        metrics.divider_line_zncc,
+        metrics.buff_bevel_zncc,
+        metrics.dur_40_40_zncc,
+        metrics.dur_blocks_zncc,
+        metrics.cond_orb_txt_zncc,
+        metrics.prog_0_2700_zncc,
+        metrics.qual_0_10200_zncc,
+        metrics.hq_pill_zncc,
+        metrics.step_1_zncc,
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let sample_buffs = vec![
+        SynthesisBuffSpec::inner_quiet(10),
+        SynthesisBuffSpec::new("坚信", 216_125, "5"),
+        SynthesisBuffSpec::new("掌握", 211_651, "6"),
+        SynthesisBuffSpec::new("崇敬", 216_126, "3"),
+    ];
+
+    // 1. All 8 themes panorama (2x4 grid)
+    let panorama_panels: Vec<(image::RgbImage, String)> = UiTheme::ALL
+        .par_iter()
+        .enumerate()
+        .map(|(i, &theme)| {
+            let bg_kind = StressBackground::ALL[i % StressBackground::ALL.len()];
+            let (pw, ph) = SynthesisRenderer::pixel_size(true, 2.0);
+            let bg = generate_background(bg_kind, pw, ph);
+            let mode = match i % 3 {
+                0 => SynthesisMode::NormalHq,
+                1 => SynthesisMode::Collectable,
+                _ => SynthesisMode::TrialSynthesis,
+            };
+            let cond_idx = [0u8, 1, 2, 4, 5, 6, 7, 10][i];
+            let dur = [40u32, 30, 20, 10, 35, 25, 15, 10][i];
+            let params = SynthesisParams {
+                theme,
+                ui_scale: 2.0,
+                mode,
+                focused: true,
+                buff_expanded: true,
+                recipe_name: if mode == SynthesisMode::Collectable {
+                    "收藏用犎牛哔叽工作帽".to_string()
+                } else {
+                    "犎牛哔叽".to_string()
+                },
+                item_icon_id: if mode == SynthesisMode::Collectable {
+                    56_713
+                } else {
+                    21_601
+                },
+                step: (i as u16) + 1,
+                durability: dur,
+                durability_max: 40,
+                progress: 400 + (i as u32) * 280,
+                progress_max: 2700,
+                quality: 1200 + (i as u32) * 1100,
+                quality_max: 10_200,
+                hq_pct: (12 + i * 11).min(100) as u32,
+                condition_idx: cond_idx,
+                condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
+                buffs: sample_buffs.clone(),
+            };
+            let img = engine.synthesis.render_window(&bg, &params);
+            let lbl = format!(
+                "{} ({}) | {} | {}",
+                theme.code(),
+                theme.name_cn(),
+                mode.slug(),
+                bg_kind.label_en()
+            );
+            (img, lbl)
+        })
+        .collect();
+    let panorama = build_grid_contact_sheet(&panorama_panels, 4, 476, 380, &engine.fonts);
+    panorama.save(out_dir.join("all_8_themes_panorama.png"))?;
+
+    // 2. Modes showcase (T1 Light, T7 ClearPink Collectable+Robust+SplitBW, T0 TrialSynthesis)
+    let (pw, ph) = SynthesisRenderer::pixel_size(true, 2.0);
+    let bg_dark = generate_background(StressBackground::DarkNight, pw, ph);
+    let bg_split = generate_background(StressBackground::SharpSplitBw, pw, ph);
+    let showcase_specs = [
+        (
+            bg_dark.clone(),
+            SynthesisParams {
+                theme: UiTheme::Light,
+                ui_scale: 2.0,
+                mode: SynthesisMode::NormalHq,
+                step: 4,
+                durability: 30,
+                durability_max: 40,
+                progress: 1350,
+                progress_max: 2700,
+                quality: 5100,
+                quality_max: 10_200,
+                hq_pct: 42,
+                condition_idx: 1,
+                buffs: sample_buffs.clone(),
+                ..Default::default()
+            },
+            "T1 Light (浅色) | NormalHQ | Good | 30/40 | 4 Buffs".to_string(),
+        ),
+        (
+            bg_split,
+            SynthesisParams {
+                theme: UiTheme::ClearPink,
+                ui_scale: 2.0,
+                mode: SynthesisMode::Collectable,
+                recipe_name: "收藏用犎牛哔叽工作帽".to_string(),
+                item_icon_id: 56_713,
+                step: 7,
+                durability: 10,
+                durability_max: 40,
+                progress: 2100,
+                progress_max: 2700,
+                quality: 8400,
+                quality_max: 10_200,
+                hq_pct: 84,
+                condition_idx: 10,
+                buffs: sample_buffs.clone(),
+                ..Default::default()
+            },
+            "T7 ClearPink (透明粉/SplitBW) | Collectable | Robust | 10/40".to_string(),
+        ),
+        (
+            bg_dark,
+            SynthesisParams {
+                theme: UiTheme::Dark,
+                ui_scale: 2.0,
+                mode: SynthesisMode::TrialSynthesis,
+                step: 2,
+                durability: 20,
+                durability_max: 40,
+                progress: 900,
+                progress_max: 2700,
+                quality: 3200,
+                quality_max: 10_200,
+                hq_pct: 18,
+                condition_idx: 5,
+                buffs: sample_buffs,
+                ..Default::default()
+            },
+            "T0 Dark (暗色) | TrialSynthesis (Comp1019) | Sturdy | 20/40".to_string(),
+        ),
+    ];
+    let showcase_panels: Vec<(image::RgbImage, String)> = showcase_specs
+        .par_iter()
+        .map(|(bg, p, lbl)| (engine.synthesis.render_window(bg, p), lbl.clone()))
+        .collect();
+    let showcase = build_grid_contact_sheet(&showcase_panels, 3, 476, 380, &engine.fonts);
+    showcase.save(out_dir.join("modes_showcase.png"))?;
+
+    // 3. 11-condition orb gallery strip (generous cell width, zero clipping)
+    let cond_strip = build_11_conditions_strip(&engine.synthesis);
+    cond_strip.save(out_dir.join("conditions_11_strip.png"))?;
+
+    // 4. Notebooks preview (WKSRecipeNotebook + RecipeNoteBook across themes)
+    let nb_specs = [
+        (
+            NotebookParams::default_wks(UiTheme::Dark, 1.5),
+            StressBackground::DarkNight,
+            "WKSRecipeNotebook | T0 Dark (暗色)".to_string(),
+        ),
+        (
+            NotebookParams::default_wks(UiTheme::ClearWhite, 1.5),
+            StressBackground::SharpSplitBw,
+            "WKSRecipeNotebook | T4 ClearWhite (透明白/SplitBW)".to_string(),
+        ),
+        (
+            NotebookParams::default_recipe_note(UiTheme::Light, 1.5),
+            StressBackground::BrightSnow,
+            "RecipeNoteBook | T1 Light (浅色)".to_string(),
+        ),
+        (
+            NotebookParams::default_recipe_note(UiTheme::ClearPink, 1.5),
+            StressBackground::HighFreqColor,
+            "RecipeNoteBook | T7 ClearPink (透明粉/HighFreq)".to_string(),
+        ),
+    ];
+    let nb_panels: Vec<(image::RgbImage, String)> = nb_specs
+        .par_iter()
+        .map(|(p, bg_k, lbl)| {
+            let (w, h) = NotebookRenderer::pixel_size(p.kind, p.ui_scale);
+            let bg = generate_background(*bg_k, w, h);
+            (engine.notebook.render_window(&bg, p), lbl.clone())
+        })
+        .collect();
+    let nb_sheet = build_grid_contact_sheet(&nb_panels, 2, 640, 420, &engine.fonts);
+    nb_sheet.save(out_dir.join("notebooks_preview.png"))?;
+
+    println!(
+        "[galleries] saved panorama, modes_showcase, conditions_11_strip, notebooks_preview ({:.2}s)",
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let ds_dir = cli.out_dir.join("dataset");
+    let synth_img_dir = ds_dir.join("synthesis");
+    let nb_img_dir = ds_dir.join("notebooks");
+    fs::create_dir_all(&synth_img_dir)?;
+    fs::create_dir_all(&nb_img_dir)?;
+
+    let mut synth_tasks = Vec::new();
+    let mut nb_tasks = Vec::new();
+
+    // Canonical 1.5x 11-condition sweep per theme + multi-scale (1.0x / 2.0x) stress sweep
+    let dur_presets: [(u32, u32); 6] = [
+        (40, 40),
+        (30, 40),
+        (20, 40),
+        (10, 40),
+        (50, 70),
+        (15, 70),
+    ];
+    let modes_cycle = [
+        SynthesisMode::NormalHq,
+        SynthesisMode::NormalHq,
+        SynthesisMode::Collectable,
+        SynthesisMode::TrialSynthesis,
+    ];
+
+    for &theme in &cli.themes {
+        // A. 11 conditions at primary scale (1.5 if requested, else first scale)
+        let primary_scale = if cli.scales.iter().any(|&s| (s - 1.5).abs() < 0.05) {
+            1.5
+        } else {
+            cli.scales[0]
+        };
+        let lay_p = frame_layout_for_scale(primary_scale);
+        let (fw, fh, syn_origin) = (lay_p.frame_w, lay_p.frame_h, lay_p.synth_origin);
+        for cond_idx in 0..11u8 {
+            let bg = StressBackground::ALL[(cond_idx as usize + theme.id() as usize) % 4];
+            let (dur, dur_max) = dur_presets[(cond_idx as usize) % dur_presets.len()];
+            let mode = modes_cycle[(cond_idx as usize) % modes_cycle.len()];
+            let prog_max = 2700 + u32::from(cond_idx % 3) * 1100;
+            let prog = ((prog_max as f32) * (0.15 + 0.06 * f32::from(cond_idx))) as u32;
+            let qual_max = 10_200 + u32::from(cond_idx % 2) * 2400;
+            let qual = ((qual_max as f32) * (0.10 + 0.07 * f32::from(cond_idx))) as u32;
+            let hq_pct = (10 + u32::from(cond_idx) * 8).min(100);
+            let sample_id = format!(
+                "{}_s{:03}_c{:02}_{}_{}",
+                theme.code(),
+                (primary_scale * 100.0).round() as u32,
+                cond_idx,
+                mode.slug(),
+                bg.slug()
+            );
+            synth_tasks.push(SynthTask {
+                sample_id,
+                params: SynthesisParams {
+                    theme,
+                    ui_scale: primary_scale,
+                    mode,
+                    focused: true,
+                    buff_expanded: true,
+                    recipe_name: if mode == SynthesisMode::Collectable {
+                        "收藏用犎牛哔叽工作帽".to_string()
+                    } else {
+                        "犎牛哔叽".to_string()
+                    },
+                    item_icon_id: if mode == SynthesisMode::Collectable {
+                        56_713
+                    } else {
+                        21_601
+                    },
+                    step: u16::from(cond_idx) + 1,
+                    durability: dur,
+                    durability_max: dur_max,
+                    progress: prog,
+                    progress_max: prog_max,
+                    quality: qual,
+                    quality_max: qual_max,
+                    hq_pct,
+                    condition_idx: cond_idx,
+                    condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
+                    buffs: sample_buffs_for_case(cond_idx as usize),
+                },
+                bg,
+                frame_w: fw,
+                frame_h: fh,
+                origin_px: syn_origin,
+            });
+        }
+
+        // B. Other scales (e.g. 1.0x and 2.0x) across all 4 stress backgrounds
+        for &scale in &cli.scales {
+            if (scale - primary_scale).abs() < 0.05 {
+                continue;
+            }
+            let lay_s = frame_layout_for_scale(scale);
+            let (fw, fh, syn_origin) = (lay_s.frame_w, lay_s.frame_h, lay_s.synth_origin);
+            for (bi, &bg) in StressBackground::ALL.iter().enumerate() {
+                let cond_idx = ((theme.id() as usize * 3 + bi * 2) % 11) as u8;
+                let mode = modes_cycle[bi % modes_cycle.len()];
+                let (dur, dur_max) = dur_presets[(bi + theme.id() as usize) % dur_presets.len()];
+                let sample_id = format!(
+                    "{}_s{:03}_bg{}_{}_{}",
+                    theme.code(),
+                    (scale * 100.0).round() as u32,
+                    bi,
+                    mode.slug(),
+                    bg.slug()
+                );
+                synth_tasks.push(SynthTask {
+                    sample_id,
+                    params: SynthesisParams {
+                        theme,
+                        ui_scale: scale,
+                        mode,
+                        focused: true,
+                        buff_expanded: true,
+                        recipe_name: "犎牛哔叽".to_string(),
+                        item_icon_id: 21_601,
+                        step: (bi as u16) + 2,
+                        durability: dur,
+                        durability_max: dur_max,
+                        progress: 650 + (bi as u32) * 450,
+                        progress_max: 2700,
+                        quality: 1800 + (bi as u32) * 2100,
+                        quality_max: 10_200,
+                        hq_pct: (20 + bi * 22).min(100) as u32,
+                        condition_idx: cond_idx,
+                        condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
+                        buffs: sample_buffs_for_case(bi + 1),
+                    },
+                    bg,
+                    frame_w: fw,
+                    frame_h: fh,
+                    origin_px: syn_origin,
+                });
+            }
+        }
+
+        // C. WKSRecipeNotebook (all 4 stress backgrounds at 1.5x + DarkNight at 2.0x)
+        //    and RecipeNoteBook (DarkNight + BrightSnow at 1.5x)
+        let lay15 = frame_layout_for_scale(1.5);
+        let (fw15, fh15, wks_o15, rec_o15) =
+            (lay15.frame_w, lay15.frame_h, lay15.wks_origin, lay15.recipe_origin);
+        for &bg in &StressBackground::ALL {
+            nb_tasks.push(NotebookTask {
+                sample_id: format!("{}_wks_s150_{}", theme.code(), bg.slug()),
+                params: NotebookParams::default_wks(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: wks_o15,
+            });
+        }
+        if cli.scales.iter().any(|&s| (s - 2.0).abs() < 0.05) {
+            let lay20 = frame_layout_for_scale(2.0);
+            nb_tasks.push(NotebookTask {
+                sample_id: format!("{}_wks_s200_dark_night", theme.code()),
+                params: NotebookParams::default_wks(theme, 2.0),
+                bg: StressBackground::DarkNight,
+                frame_w: lay20.frame_w,
+                frame_h: lay20.frame_h,
+                origin_px: lay20.wks_origin,
+            });
+        }
+        for &bg in &[StressBackground::DarkNight, StressBackground::BrightSnow] {
+            nb_tasks.push(NotebookTask {
+                sample_id: format!("{}_recipe_s150_{}", theme.code(), bg.slug()),
+                params: NotebookParams::default_recipe_note(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: rec_o15,
+            });
+        }
+    }
+
+    // Render all Synthesis samples in parallel
+    let synth_gts: Vec<SynthesisGroundTruth> = synth_tasks
+        .par_iter()
+        .map(|task| -> Result<SynthesisGroundTruth> {
+            let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
+            let (ww, wh) =
+                SynthesisRenderer::pixel_size(task.params.buff_expanded, task.params.ui_scale);
+            let win_bg =
+                crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_img = engine.synthesis.render_window(&win_bg, &task.params);
+            let full_frame =
+                paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
+            let rel_path = format!("synthesis/{}.png", task.sample_id);
+            full_frame.save(ds_dir.join(&rel_path))?;
+            Ok(engine.synthesis.build_ground_truth(
+                task.sample_id.clone(),
+                rel_path,
+                &task.params,
+                task.bg,
+                task.frame_w,
+                task.frame_h,
+                task.origin_px,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Render all Notebook samples in parallel
+    let nb_gts: Vec<NotebookGroundTruth> = nb_tasks
+        .par_iter()
+        .map(|task| -> Result<NotebookGroundTruth> {
+            let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
+            let (ww, wh) = NotebookRenderer::pixel_size(task.params.kind, task.params.ui_scale);
+            let win_bg =
+                crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_img = engine.notebook.render_window(&win_bg, &task.params);
+            let full_frame =
+                paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
+            let rel_path = format!("notebooks/{}.png", task.sample_id);
+            full_frame.save(ds_dir.join(&rel_path))?;
+            Ok(engine.notebook.build_ground_truth(
+                task.sample_id.clone(),
+                rel_path,
+                &task.params,
+                task.bg,
+                task.frame_w,
+                task.frame_h,
+                task.origin_px,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let manifest = DatasetManifest {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        game_version: engine.reader.game_version().to_string(),
+        synthesis_samples: synth_gts,
+        notebook_samples: nb_gts,
+    };
+    fs::write(
+        ds_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    let wks_cnt = manifest
+        .notebook_samples
+        .iter()
+        .filter(|n| n.kind == NotebookKind::WksRecipeNotebook)
+        .count();
+    let rec_cnt = manifest.notebook_samples.len() - wks_cnt;
+    println!(
+        "[dataset] generated {} synthesis + {} WKSRecipeNotebook + {} RecipeNoteBook frames -> {} ({:.2}s)",
+        manifest.synthesis_samples.len(),
+        wks_cnt,
+        rec_cnt,
+        ds_dir.display(),
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = parse_args()?;
+    fs::create_dir_all(&cli.out_dir)?;
+
+    let t0 = Instant::now();
+    let engine = SynthEngine::open(&cli.game_dir)?;
+    println!(
+        "[init] opened SqPack {} (game_ver={}) in {:.2}s | ULD leftovers: Synthesis={} WKS={} RecipeNote={}",
+        engine.reader.sqpack_dir().display(),
+        engine.reader.game_version(),
+        t0.elapsed().as_secs_f32(),
+        engine.synthesis.uld.total_leftover_bytes(),
+        engine.notebook.wks_uld.total_leftover_bytes(),
+        engine.notebook.recipe_uld.total_leftover_bytes(),
+    );
+    anyhow::ensure!(
+        engine.synthesis.uld.total_leftover_bytes() == 0,
+        "Synthesis.uld had non-zero leftover bytes!"
+    );
+    anyhow::ensure!(
+        engine.notebook.wks_uld.total_leftover_bytes() == 0,
+        "WKSRecipeNotebook.uld had non-zero leftover bytes!"
+    );
+    anyhow::ensure!(
+        engine.notebook.recipe_uld.total_leftover_bytes() == 0,
+        "RecipeNoteBook.uld had non-zero leftover bytes!"
+    );
+
+    if let Some(gt_path) = &cli.compare_gt {
+        run_compare_gt(&engine, gt_path, &cli.out_dir)?;
+    }
+
+    generate_galleries(&engine, &cli.out_dir)?;
+
+    if !cli.skip_dataset {
+        generate_dataset(&engine, &cli)?;
+    }
+
+    Ok(())
+}

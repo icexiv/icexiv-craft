@@ -64,6 +64,17 @@ impl SqPackResources {
         self.reader.read_icon_rgba8(icon_id)
     }
 
+    pub fn read_uld_tex_rgba8(
+        &self,
+        base_path: &str,
+        theme_flag: u32,
+        theme_id: u8,
+        high_res: bool,
+    ) -> Result<(DecodedTexture, u32), SqPackError> {
+        self.reader
+            .read_uld_tex_rgba8(base_path, theme_flag, theme_id, high_res)
+    }
+
     pub fn read_fdt(&self, resource: &str) -> Result<Fdt, SqPackError> {
         self.reader.read_fdt(resource)
     }

@@ -324,6 +324,8 @@ pub struct LiveCraftView {
     pub window_temporarily_hidden: bool,
     pub window_status_text: String,
     pub frame_size: Option<(u32, u32)>,
+    pub raw_frame_size: Option<(u32, u32)>,
+    pub client_crop: Option<platform::CropRect>,
     pub buffer_to_game_scale: f32,
     pub capture_ms: Option<f32>,
     pub capture_backend_label: String,
@@ -381,6 +383,8 @@ impl LiveCraftView {
             window_temporarily_hidden: false,
             window_status_text: "监控已暂停，点击「开始监控」自动连接 FF14 窗口".to_string(),
             frame_size: None,
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             capture_ms: None,
             capture_backend_label: backend_label.to_string(),
@@ -433,6 +437,26 @@ impl LiveCraftView {
             last_observation: None,
             last_exp_bar: None,
         }
+    }
+
+    /// 格式化底部状态栏与设置页共用的抓帧后端、客户区与裁切诊断提示。
+    pub fn capture_diagnostics_tooltip(&self) -> String {
+        let mut tip = format!(
+            "抓帧后端: {} · 缩放: {:.2}x",
+            self.capture_backend_label, self.buffer_to_game_scale
+        );
+        if let Some((cw, ch)) = self.frame_size.filter(|(w, h)| *w > 0 && *h > 0) {
+            if let Some(crop) = self.client_crop {
+                let (rw, rh) = self.raw_frame_size.unwrap_or((cw, ch));
+                tip.push_str(&format!(
+                    "\n客户区: {cw}×{ch}（原始抓帧 {rw}×{rh}，裁切 x+{}, y+{}）",
+                    crop.x, crop.y
+                ));
+            } else {
+                tip.push_str(&format!("\n客户区: {cw}×{ch}"));
+            }
+        }
+        tip
     }
 
     pub fn top1(&self) -> Option<&RecommendationView> {
@@ -2616,6 +2640,8 @@ impl AppState {
                         self.on_running_game_process_detected(proc_path);
                     }
                     if !connected {
+                        self.live.raw_frame_size = None;
+                        self.live.client_crop = None;
                         self.live.session_phase = SessionPhase::Idle;
                         self.live.is_crafting = false;
                         self.live.is_settling = false;
@@ -2776,6 +2802,8 @@ impl AppState {
         self.live.capture_backend_label = payload.backend_name.clone();
         self.live.capture_ms = Some(payload.capture_ms);
         self.live.frame_size = Some(payload.frame_size);
+        self.live.raw_frame_size = payload.raw_frame_size;
+        self.live.client_crop = payload.client_crop;
         self.live.buffer_to_game_scale = payload.buffer_to_game_scale;
         self.live.last_error = None;
         self.live.synthesis_window_rect = payload.synthesis_window_rect;
@@ -6935,6 +6963,8 @@ impl AppState {
             window_temporarily_hidden: false,
             window_status_text: "已连接 FF14（3366×1319 · 11.4ms）".to_string(),
             frame_size: Some((3366, 1319)),
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             capture_ms: Some(11.4),
             capture_backend_label: "ext-image-copy-capture-v1".to_string(),

@@ -2668,3 +2668,331 @@ fn tracker_set_spec_if_changed_upgrades_unused_duty_charges_without_clobbering_m
     assert_eq!(tracker.state().progress, 1_200);
     assert_eq!(tracker.state().buffs.inner_quiet, 3);
 }
+
+#[test]
+fn tracker_per_slot_buff_fault_tolerance_distinguishes_innovation_from_veneration_with_unrecognized_slots()
+ {
+    let prof = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_s1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            u32::from(spec.max_durability),
+            u32::from(spec.max_durability),
+        )),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_s1));
+
+    // Step 2: player casts Innovation (18 CP), while another buff slot is unrecognized (unrecognized_slots = 1)
+    let mut partial_inno = ObservedCraftingBuffs {
+        unrecognized_slots: 1,
+        confidence: 0.78,
+        ..Default::default()
+    };
+    partial_inno.apply_slot(vision::ObservedBuffSlot {
+        row: 0,
+        col: 0,
+        kind: vision::CraftingBuffKind::Innovation,
+        label_cn: "改革".to_string(),
+        value: Some(4),
+        name_score: 0.85,
+        value_confidence: 0.92,
+        layout: vision::BuffSlotLayout::default_at(0, 0),
+    });
+    assert!(!partial_inno.is_high_confidence());
+
+    let obs_s2 = SynthesisObservation {
+        step: Some(2),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp - 18),
+            u32::from(spec.max_cp),
+        )),
+        observed_buffs: Some(partial_inno),
+        ..obs_s1
+    };
+    assert!(tracker.ingest_observation(&obs_s2));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::Innovation),
+        "confident Innovation slot must beat Veneration even when another slot is unrecognized"
+    );
+    assert_eq!(tracker.state().buffs.innovation, 4);
+    assert_eq!(tracker.state().buffs.veneration, 0);
+}
+
+#[test]
+fn tracker_tie_breaks_innovation_vs_veneration_by_hint_and_phase_context_without_buff_ocr() {
+    let prof = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&prof);
+
+    // Case 1: Solver recommended Innovation -> tie-breaker selects Innovation when observed_buffs is None
+    {
+        let mut tracker = ExpertStateTracker::new(spec.clone());
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(spec.max_durability),
+                u32::from(spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(
+                u32::from(spec.max_cp),
+                u32::from(spec.max_cp),
+            )),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.95,
+        };
+        assert!(tracker.ingest_observation(&obs1));
+        tracker.set_expected_action_hint(Some(ExpertAction::Innovation));
+
+        let obs2 = SynthesisObservation {
+            step: Some(2),
+            cp: Some(ValuePair::new(
+                u32::from(spec.max_cp - 18),
+                u32::from(spec.max_cp),
+            )),
+            observed_buffs: None,
+            ..obs1
+        };
+        assert!(tracker.ingest_observation(&obs2));
+        assert_eq!(
+            tracker.last_transition_action().map(|(a, _)| a),
+            Some(ExpertAction::Innovation)
+        );
+        assert_eq!(tracker.state().buffs.innovation, 4);
+        assert_eq!(tracker.state().buffs.veneration, 0);
+        // Hint must be consumed after the step advances
+        assert_eq!(tracker.expected_action_hint(), None);
+    }
+
+    // Case 2: No hint, but InnerQuiet > 0 (quality phase) -> prefers Innovation over Veneration
+    {
+        let mut tracker = ExpertStateTracker::new(spec.clone());
+        let s1 = ExpertState::initial(&spec);
+        let refl = ExpertSim::apply_step(
+            &s1,
+            &spec,
+            ExpertAction::Reflect,
+            true,
+            CraftCondition::Normal,
+        )
+        .unwrap()
+        .next_state;
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(s1.durability),
+                u32::from(spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(s1.progress, spec.max_progress)),
+            quality: Some(ValuePair::new(s1.quality, spec.max_quality)),
+            cp: Some(ValuePair::new(u32::from(s1.cp), u32::from(spec.max_cp))),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.95,
+        };
+        assert!(tracker.ingest_observation(&obs1));
+        let obs2_reflect = SynthesisObservation {
+            step: Some(refl.step),
+            durability: Some(ValuePair::new(
+                u32::from(refl.durability),
+                u32::from(spec.max_durability),
+            )),
+            quality: Some(ValuePair::new(refl.quality, spec.max_quality)),
+            cp: Some(ValuePair::new(u32::from(refl.cp), u32::from(spec.max_cp))),
+            observed_buffs: None,
+            ..obs1.clone()
+        };
+        assert!(tracker.ingest_observation(&obs2_reflect));
+        assert_eq!(tracker.state().buffs.inner_quiet, 2);
+
+        let obs3_18cp = SynthesisObservation {
+            step: Some(refl.step + 1),
+            cp: Some(ValuePair::new(
+                u32::from(refl.cp - 18),
+                u32::from(spec.max_cp),
+            )),
+            observed_buffs: None,
+            ..obs2_reflect
+        };
+        assert!(tracker.ingest_observation(&obs3_18cp));
+        assert_eq!(
+            tracker.last_transition_action().map(|(a, _)| a),
+            Some(ExpertAction::Innovation),
+            "after Reflect (InnerQuiet > 0), 18-CP buff without OCR must prefer Innovation over Veneration"
+        );
+        assert_eq!(tracker.state().buffs.innovation, 4);
+        assert_eq!(tracker.state().buffs.veneration, 0);
+    }
+
+    // Case 3: No hint, MuscleMemory active (progress opening) -> prefers Veneration
+    {
+        let mut tracker = ExpertStateTracker::new(spec.clone());
+        let s1 = ExpertState::initial(&spec);
+        let mm = ExpertSim::apply_step(
+            &s1,
+            &spec,
+            ExpertAction::MuscleMemory,
+            true,
+            CraftCondition::Normal,
+        )
+        .unwrap()
+        .next_state;
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(s1.durability),
+                u32::from(spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(u32::from(s1.cp), u32::from(spec.max_cp))),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.95,
+        };
+        assert!(tracker.ingest_observation(&obs1));
+        let obs2_mm = SynthesisObservation {
+            step: Some(mm.step),
+            durability: Some(ValuePair::new(
+                u32::from(mm.durability),
+                u32::from(spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(mm.progress, spec.max_progress)),
+            cp: Some(ValuePair::new(u32::from(mm.cp), u32::from(spec.max_cp))),
+            observed_buffs: None,
+            ..obs1.clone()
+        };
+        assert!(tracker.ingest_observation(&obs2_mm));
+        assert!(tracker.state().buffs.muscle_memory > 0);
+
+        let obs3_18cp = SynthesisObservation {
+            step: Some(mm.step + 1),
+            cp: Some(ValuePair::new(
+                u32::from(mm.cp - 18),
+                u32::from(spec.max_cp),
+            )),
+            observed_buffs: None,
+            ..obs2_mm
+        };
+        assert!(tracker.ingest_observation(&obs3_18cp));
+        assert_eq!(
+            tracker.last_transition_action().map(|(a, _)| a),
+            Some(ExpertAction::Veneration)
+        );
+        assert_eq!(tracker.state().buffs.veneration, 4);
+        assert_eq!(tracker.state().buffs.innovation, 0);
+    }
+}
+
+#[test]
+fn tracker_retroactively_self_heals_ambiguous_innovation_vs_veneration_on_next_distinguishing_step()
+{
+    let prof = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&prof);
+
+    // Simulate a blind step-1 Innovation cast with NO buff OCR and NO hint (where tie defaults to Veneration),
+    // followed by GreatStrides (non-distinguishing) and then BasicTouch (distinguishing 1.5x quality!).
+    let s1 = ExpertState::initial(&spec);
+    let s2 = ExpertSim::apply_step(
+        &s1,
+        &spec,
+        ExpertAction::Innovation,
+        true,
+        CraftCondition::Normal,
+    )
+    .unwrap()
+    .next_state;
+    let s3 = ExpertSim::apply_step(
+        &s2,
+        &spec,
+        ExpertAction::GreatStrides,
+        true,
+        CraftCondition::Normal,
+    )
+    .unwrap()
+    .next_state;
+    let s4 = ExpertSim::apply_step(
+        &s3,
+        &spec,
+        ExpertAction::BasicTouch,
+        true,
+        CraftCondition::Normal,
+    )
+    .unwrap()
+    .next_state;
+
+    let to_obs_no_buffs = |st: &ExpertState| SynthesisObservation {
+        window_open: true,
+        step: Some(st.step),
+        durability: Some(ValuePair::new(
+            u32::from(st.durability),
+            u32::from(spec.max_durability),
+        )),
+        progress: Some(ValuePair::new(st.progress, spec.max_progress)),
+        quality: Some(ValuePair::new(st.quality, spec.max_quality)),
+        cp: Some(ValuePair::new(u32::from(st.cp), u32::from(spec.max_cp))),
+        condition: Some(st.condition),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.95,
+    };
+
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+    assert!(tracker.ingest_observation(&to_obs_no_buffs(&s1)));
+    assert!(tracker.ingest_observation(&to_obs_no_buffs(&s2)));
+    // Even if step 1->2 guessed Veneration initially, step 2->3 (GreatStrides) preserves the parallel branch,
+    // and step 3->4 (BasicTouch with 1.5x Innovation quality gain) MUST backtrack and self-heal!
+    assert!(tracker.ingest_observation(&to_obs_no_buffs(&s3)));
+    assert!(tracker.ingest_observation(&to_obs_no_buffs(&s4)));
+
+    assert_eq!(
+        tracker.state().buffs.innovation,
+        s4.buffs.innovation,
+        "tracker must retroactively recover active Innovation turns after BasicTouch reveals 1.5x quality"
+    );
+    assert_eq!(
+        tracker.state().buffs.veneration,
+        0,
+        "tracker must clear false Veneration after backtracking"
+    );
+    assert_eq!(
+        tracker.history()[0].action,
+        ExpertAction::Innovation,
+        "history must patch the initial tied step from Veneration to Innovation"
+    );
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::BasicTouch)
+    );
+    assert!(
+        tracker.efficiency_alert().is_none(),
+        "backtracked Innovation must NOT trigger a bogus +50% quality deviation alert: {:?}",
+        tracker.efficiency_alert()
+    );
+    assert!(
+        tracker.state().buffs.quick_innovation_available,
+        "backtracked Innovation must NOT falsely consume quick_innovation_available via folded fallback"
+    );
+}

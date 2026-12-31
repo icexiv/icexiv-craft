@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 修复
+- 修复 macOS 窗口模式（`ScreenMode=0`）抓帧包含顶部标题栏导致制作窗与热键栏几何投影纵向偏移的问题：结合 `FFXIV.cfg` 分辨率与缩放倍率自动裁切客户区（兼容 1×、Retina 2×、非整数 HiDPI 及全屏/无边框无标题栏场景），放宽制作窗局部对准搜索范围，并在状态栏与抓帧方案悬浮提示中展示客户区与原始抓帧裁切尺寸 ([#9](https://github.com/icexiv/icexiv-craft/issues/9))
+- 修复 macOS 27 缺少 `/System/Library/Fonts/PingFang.ttc` 时增益名称识别静默失效、进而导致「改革」被误判为「崇敬」的问题：新增 `/System/Library/AssetsV2`、更多 macOS 系统 CJK 字体与 `fontdb` 回退探测并精准匹配 `.ttc` 面索引；无可用中文字体时记录告警日志并在主界面与设置页给出明确提示；增强增益面板逐槽容错（单个未识别槽位不再丢弃其他已高置信识别的增益），并改进数值等价候选（如「改革」与「崇敬」）的平局语境消歧与下一步自动回溯自愈 ([#9](https://github.com/icexiv/icexiv-craft/issues/9))
+
 ## [0.1.4] - 2026-12-31
 
 ### 新增

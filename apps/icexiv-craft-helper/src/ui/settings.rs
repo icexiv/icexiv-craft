@@ -1209,6 +1209,39 @@ fn ffxiv_paths_and_dat_card(
                 });
         }
 
+        // CJK font availability warning (surfaces missing PingFang/SC font on macOS instead of silent degradation)
+        if let Some(font_warn) = vision::cjk_font_status().warning.as_deref() {
+            ui.add_space(7.0);
+            egui::Frame::new()
+                .fill(p.warning_bg)
+                .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "提示：未检测到可用中文字体，Buff 名称与中文文本识别已降级",
+                            )
+                            .size(12.0)
+                            .strong()
+                            .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(font_warn)
+                                .size(11.5)
+                                .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+
         ui.add_space(9.0);
         let browse_btn_reserve = 78.0_f32;
         let input_w = (ui.available_width() - browse_btn_reserve - 8.0).max(180.0);
@@ -1551,10 +1584,7 @@ fn capture_backend_card(
                 p.text_muted,
                 p.surface_alt,
             )
-            .on_hover_text(format!(
-                "底层后端：{} · 缓冲缩放：{:.2}x",
-                state.live.capture_backend_label, state.live.buffer_to_game_scale
-            ));
+            .on_hover_text(state.live.capture_diagnostics_tooltip());
         });
         ui.add_space(5.0);
         ui.label(

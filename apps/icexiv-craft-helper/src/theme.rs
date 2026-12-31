@@ -179,9 +179,15 @@ fn loaded_system_fonts() -> &'static LoadedSystemFonts {
             "Source Han Sans SC",
             "Microsoft YaHei",
             "PingFang SC",
+            "Hiragino Sans GB",
+            "Heiti SC",
+            "STHeiti",
             "WenQuanYi Micro Hei",
             "WenQuanYi Zen Hei",
             "Noto Sans CJK SC",
+            "PingFang TC",
+            "PingFang HK",
+            "Songti SC",
         ];
 
         let find_clean_regular = |db: &fontdb::Database, family: &str| -> Option<fontdb::ID> {

@@ -29,15 +29,16 @@ pub mod macos;
 pub mod windows;
 
 pub use pipeline::{
-    CapturePipeline, FramePostProcessor, OverlayCoordinator, OverlayCoordinatorCore,
-    OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState, Win32VisibilityAction,
-    compute_client_crop, is_browser_window, is_windows_target_overlay_foreground,
-    matches_window_selector, resolve_windows_client_crop, score_window_candidate,
-    select_best_window, should_skip_window_pid, snapshot_matches_selector,
+    CapturePipeline, FramePostProcessor, MacosClientCropResult, OverlayCoordinator,
+    OverlayCoordinatorCore, OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState,
+    Win32VisibilityAction, compute_client_crop, is_browser_window,
+    is_windows_target_overlay_foreground, matches_window_selector, resolve_macos_client_crop,
+    resolve_windows_client_crop, score_window_candidate, select_best_window,
+    should_skip_window_pid, snapshot_matches_selector,
 };
 pub use primitives::{
-    CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus, PixelFormat,
-    RawFrame, WindowInspector, WindowSnapshot,
+    ClientSizeHint, CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus,
+    PixelFormat, RawFrame, WindowInspector, WindowSnapshot,
 };
 
 fn default_dpi_scale() -> f32 {
@@ -355,6 +356,10 @@ pub struct CapturedFrame {
     pub backend_name: Cow<'static, str>,
     pub elapsed: Duration,
     pub buffer_to_game_scale: f32,
+    /// Raw buffer dimensions `(width, height)` before any client-area cropping.
+    pub raw_frame_size: (u32, u32),
+    /// Applied client-area crop inside `raw_frame_size` (`None` when captured frame was already client-only).
+    pub client_crop: Option<CropRect>,
 }
 
 /// Strictly read-only desktop window capturer trait.
@@ -376,6 +381,10 @@ pub trait WindowCapturer: Send {
 
     /// Install an optional cooperative stop flag so blocking capture waits exit promptly on stop.
     fn set_stop_flag(&mut self, _stop: Option<Arc<AtomicBool>>) {}
+
+    /// Provide an optional expected game client-area hint (e.g. from `FFXIV.cfg`) for platforms
+    /// whose capture API includes outer window chrome such as the macOS title bar.
+    fn set_client_size_hint(&mut self, _hint: Option<ClientSizeHint>) {}
 
     /// Return the most recently cached target window geometry captured during `capture_frame()`, if any.
     fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {

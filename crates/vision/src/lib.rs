@@ -89,12 +89,14 @@ pub use reader::{
     measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
 };
 pub use text_match::{
-    ClosedVocabMatcher, DEFAULT_TEXT_INTER_GAP_RATIO, FontArc, RECIPE_TITLE_HIGH_CONF_MARGIN,
-    RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_INTER_GAP_RATIO, RECIPE_TITLE_MIN_CROP_HEIGHT,
-    RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE, TextForegroundCrop, TextMatchCandidate,
-    TextMatchResult, TextTemplate, best_shift_zncc, best_shift_zncc_range,
-    best_shift_zncc_range_with_max_shift, extract_dark_panel_text_crop,
-    extract_dark_panel_text_crop_with_gap, extract_recipe_title_crop,
-    match_recipe_title_candidates, match_recipe_title_in_frame, normalize_zero_mean_unit,
-    rasterize_text_template, resample_bilinear, shared_cjk_font,
+    CjkFontStatus, ClosedVocabMatcher, DEFAULT_TEXT_INTER_GAP_RATIO, FontArc,
+    MISSING_CJK_FONT_WARNING_CN, RECIPE_TITLE_HIGH_CONF_MARGIN, RECIPE_TITLE_HIGH_CONF_SCORE,
+    RECIPE_TITLE_INTER_GAP_RATIO, RECIPE_TITLE_MIN_CROP_HEIGHT, RECIPE_TITLE_MIN_MARGIN,
+    RECIPE_TITLE_MIN_SCORE, TextForegroundCrop, TextMatchCandidate, TextMatchResult, TextTemplate,
+    best_shift_zncc, best_shift_zncc_range, best_shift_zncc_range_with_max_shift, cjk_font_status,
+    discover_macos_assets_v2_fonts, extract_dark_panel_text_crop,
+    extract_dark_panel_text_crop_with_gap, extract_recipe_title_crop, has_required_cjk_glyphs,
+    is_cjk_font_available, load_cjk_font_from_bytes, match_recipe_title_candidates,
+    match_recipe_title_in_frame, normalize_zero_mean_unit, rasterize_text_template,
+    resample_bilinear, shared_cjk_font,
 };

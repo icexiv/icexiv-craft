@@ -28,6 +28,18 @@ pub struct CropRect {
     pub height: u32,
 }
 
+/// Optional game client-area dimension hint (e.g. from `FFXIV.cfg` `ScreenMode` / `ScreenWidth` / `ScreenHeight`),
+/// used on platforms whose window capture API includes non-client chrome such as the macOS title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSizeHint {
+    /// Display mode (`0` = windowed with OS title bar, `1` = exclusive fullscreen, `2` = borderless windowed).
+    pub screen_mode: u32,
+    /// Configured logical client width in game pixels.
+    pub width: u32,
+    /// Configured logical client height in game pixels.
+    pub height: u32,
+}
+
 /// Raw frame returned by a platform [`FrameSource`] before shared cropping and pixel conversion.
 #[derive(Debug, Clone)]
 pub struct RawFrame {
@@ -143,6 +155,9 @@ pub trait FrameSource: Send {
 
     /// Install an optional cooperative cancellation flag checked during blocking waits.
     fn set_stop_flag(&mut self, _stop: Option<Arc<AtomicBool>>) {}
+
+    /// Provide an optional expected game client-area hint (used by macOS windowed capture to crop the title bar).
+    fn set_client_size_hint(&mut self, _hint: Option<ClientSizeHint>) {}
 }
 
 /// OS primitive 3: dumb transparent click-through overlay surface host.

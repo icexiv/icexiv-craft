@@ -14,7 +14,8 @@ use overlay::{
 };
 
 use crate::primitives::{
-    CropRect, FrameSource, OverlaySurface, PixelFormat, RawFrame, WindowInspector, WindowSnapshot,
+    ClientSizeHint, CropRect, FrameSource, OverlaySurface, PixelFormat, RawFrame, WindowInspector,
+    WindowSnapshot,
 };
 use crate::{
     CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
@@ -573,6 +574,136 @@ pub fn resolve_windows_client_crop(
     })
 }
 
+/// Result of resolving macOS CoreGraphics client-area cropping and effective buffer-to-game scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacosClientCropResult {
+    /// Pure client-area crop inside the raw `CGWindowListCreateImage` buffer (`None` if no crop is needed).
+    pub client_crop: Option<CropRect>,
+    /// Effective ratio between captured buffer pixels and game logical pixels (e.g. `2.0` on Retina with 1x Wine,
+    /// `1.0` when game renders at native backing pixels).
+    pub buffer_to_game_scale: f32,
+}
+
+/// Resolve pure client-area [`CropRect`] and effective `buffer_to_game_scale` for a macOS
+/// `CGWindowListCreateImage` frame (`kCGWindowImageBoundsIgnoreFraming`).
+///
+/// On macOS in windowed mode (`ScreenMode == 0`), `CGWindowListCreateImage` captures the full outer
+/// window frame including the top macOS title bar (typically 22–36 logical pt, e.g. 32pt on macOS 26/27
+/// or 28pt on macOS 13–15, scaled by backing factor on Retina/HiDPI displays) with zero L/R/B framing
+/// when `kCGWindowImageBoundsIgnoreFraming` is set.
+///
+/// - When `client_hint` is `None`, or `screen_mode != 0` (fullscreen / borderless), returns no crop.
+/// - Handles 1× displays, integer Retina (`2.0×`), non-integer HiDPI (`1.25×` / `1.5×` / `1.75×`),
+///   and Wine Retina native mode (where `FFXIV.cfg` `ScreenWidth`/`ScreenHeight` already match backing pixels).
+/// - Strictly validates that the top height excess falls within a plausible macOS title bar range
+///   (`16.0..=56.0` logical pt) and width matches `client_hint.width` (within rounding tolerance), so
+///   borderless overrides or manually resized windows are never wrongly cropped.
+pub fn resolve_macos_client_crop(
+    captured_size: (u32, u32),
+    logical_window_size: Option<(u32, u32)>,
+    client_hint: Option<ClientSizeHint>,
+) -> MacosClientCropResult {
+    const MIN_TITLEBAR_LOGICAL_PT: f32 = 16.0;
+    const MAX_TITLEBAR_LOGICAL_PT: f32 = 56.0;
+
+    let (fw, fh) = captured_size;
+    let backing_scale = match logical_window_size {
+        Some((lw, _)) if lw > 0 && fw > 0 => {
+            let ratio = fw as f32 / lw as f32;
+            if ratio.is_finite() && ratio > 0.25 {
+                ratio
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
+    };
+
+    if fw == 0 || fh == 0 {
+        return MacosClientCropResult {
+            client_crop: None,
+            buffer_to_game_scale: backing_scale,
+        };
+    }
+
+    let Some(hint) = client_hint.filter(|h| h.width > 0 && h.height > 0) else {
+        return MacosClientCropResult {
+            client_crop: None,
+            buffer_to_game_scale: backing_scale,
+        };
+    };
+
+    // Fullscreen (1) or borderless windowed (2): no OS title bar to crop.
+    if hint.screen_mode != 0 {
+        let native_match = fw.abs_diff(hint.width) <= 2 && fh.abs_diff(hint.height) <= 2;
+        return MacosClientCropResult {
+            client_crop: None,
+            buffer_to_game_scale: if native_match { 1.0 } else { backing_scale },
+        };
+    }
+
+    // Windowed mode (`ScreenMode == 0`):
+    // Case A: game renders directly at buffer pixel resolution (1x display OR Wine Retina native mode).
+    if fw.abs_diff(hint.width) <= 2 {
+        if fh > hint.height {
+            let top_bar_px = fh - hint.height;
+            let top_bar_pt = top_bar_px as f32 / backing_scale;
+            if (MIN_TITLEBAR_LOGICAL_PT..=MAX_TITLEBAR_LOGICAL_PT).contains(&top_bar_pt) {
+                return MacosClientCropResult {
+                    client_crop: Some(CropRect {
+                        x: 0,
+                        y: top_bar_px,
+                        width: fw,
+                        height: hint.height,
+                    }),
+                    buffer_to_game_scale: 1.0,
+                };
+            }
+        } else if fh.abs_diff(hint.height) <= 2 {
+            // Already pure client area (e.g. borderless override or macOS fullscreen space).
+            return MacosClientCropResult {
+                client_crop: None,
+                buffer_to_game_scale: 1.0,
+            };
+        }
+    }
+
+    // Case B: backing buffer is scaled relative to `FFXIV.cfg` logical size (Retina 2x or fractional HiDPI).
+    let scale_x = fw as f32 / hint.width as f32;
+    let scale_matches_backing = match logical_window_size {
+        Some((lw, _)) if lw > 0 => (scale_x - backing_scale).abs() <= 0.08,
+        _ => (0.5..=4.0).contains(&scale_x),
+    };
+    if scale_x.is_finite() && (0.5..=4.0).contains(&scale_x) && scale_matches_backing {
+        let expected_h_px = (hint.height as f32 * scale_x).round().max(1.0) as u32;
+        if fh > expected_h_px {
+            let top_bar_px = fh - expected_h_px;
+            let top_bar_pt = top_bar_px as f32 / scale_x;
+            if (MIN_TITLEBAR_LOGICAL_PT..=MAX_TITLEBAR_LOGICAL_PT).contains(&top_bar_pt) {
+                return MacosClientCropResult {
+                    client_crop: Some(CropRect {
+                        x: 0,
+                        y: top_bar_px,
+                        width: fw,
+                        height: expected_h_px,
+                    }),
+                    buffer_to_game_scale: scale_x,
+                };
+            }
+        } else if fh.abs_diff(expected_h_px) <= 3 {
+            return MacosClientCropResult {
+                client_crop: None,
+                buffer_to_game_scale: scale_x,
+            };
+        }
+    }
+
+    MacosClientCropResult {
+        client_crop: None,
+        buffer_to_game_scale: backing_scale,
+    }
+}
+
 /// Shared pixel post-processor that crops pure client regions, converts `Bgra8` -> `Rgba8`,
 /// and reuses an internal scratch buffer across frames.
 #[derive(Debug, Default)]
@@ -743,6 +874,7 @@ pub struct CapturePipeline<I: WindowInspector> {
     last_elapsed: Option<Duration>,
     last_buffer_to_game_scale: f32,
     stop_flag: Option<Arc<AtomicBool>>,
+    client_size_hint: Option<ClientSizeHint>,
     last_target_geometry: Option<(String, TargetWindowGeometry, Instant)>,
     geometry_cache_ttl: Duration,
     post_processor: FramePostProcessor,
@@ -767,6 +899,7 @@ impl<I: WindowInspector> CapturePipeline<I> {
             last_elapsed: None,
             last_buffer_to_game_scale: 1.0,
             stop_flag: None,
+            client_size_hint: None,
             last_target_geometry: None,
             geometry_cache_ttl: DEFAULT_GEOMETRY_CACHE_TTL,
             post_processor: FramePostProcessor::new(),
@@ -790,6 +923,14 @@ impl<I: WindowInspector> CapturePipeline<I> {
         self.stop_flag = stop.clone();
         for src in &mut self.sources {
             src.set_stop_flag(stop.clone());
+        }
+    }
+
+    /// Propagate an optional expected client-area hint to every [`FrameSource`].
+    pub fn set_client_size_hint(&mut self, hint: Option<ClientSizeHint>) {
+        self.client_size_hint = hint;
+        for src in &mut self.sources {
+            src.set_client_size_hint(hint);
         }
     }
 
@@ -1097,6 +1238,8 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             }
         };
 
+        let raw_frame_size = (raw.width, raw.height);
+        let client_crop = raw.client_crop;
         let scale = if raw.buffer_to_game_scale.is_finite() && raw.buffer_to_game_scale > 0.0 {
             raw.buffer_to_game_scale
         } else {
@@ -1116,6 +1259,8 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             backend_name: Cow::Borrowed(display_name),
             elapsed,
             buffer_to_game_scale: scale,
+            raw_frame_size,
+            client_crop,
         })
     }
 
@@ -1161,6 +1306,10 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
 
     fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
         CapturePipeline::set_stop_flag(self, stop);
+    }
+
+    fn set_client_size_hint(&mut self, hint: Option<ClientSizeHint>) {
+        CapturePipeline::set_client_size_hint(self, hint);
     }
 
     fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {

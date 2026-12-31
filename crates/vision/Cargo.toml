@@ -13,10 +13,12 @@ description = "FFXIV crafting window OCR, 10-condition orb/text classifier, buff
 ab_glyph.workspace = true
 craft-sim.workspace = true
 ffprofile.workspace = true
+fontdb.workspace = true
 icexiv-data.workspace = true
 image.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use ab_glyph::FontArc;
-use ab_glyph::{Font, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use ffprofile::PixelRect;
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
@@ -42,16 +42,271 @@ const HYBRID_DIFF_SPAN_MAX_SHORTLIST: usize = 8;
 const HYBRID_GLOBAL_WEIGHT: f32 = 0.40;
 const HYBRID_DIFF_SPAN_WEIGHT: f32 = 0.60;
 
-static SHARED_CJK_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-
-/// 获取进程内单次加载缓存的通用 CJK 无衬线字体（优先复用仓库/运行目录旁 `assets/HarmonyOS_Sans_SC_Regular.ttf`，
-/// 其次探测常见系统与用户字体目录；无可用中文字体时返回 `None`）。
-pub fn shared_cjk_font() -> Option<&'static FontArc> {
-    SHARED_CJK_FONT.get_or_init(load_cjk_font).as_ref()
+/// 进程共享 CJK 字体加载状态（用于日志告警与 UI 明确提示，杜绝字体缺失时静默失效）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CjkFontStatus {
+    pub available: bool,
+    /// 成功加载时的字体来源描述（文件路径或系统字体族名）
+    pub source: Option<String>,
+    /// 字体缺失时的中文提示信息（可用时为 `None`）
+    pub warning: Option<String>,
 }
 
-fn load_cjk_font() -> Option<FontArc> {
+/// CJK 字体缺失时的标准中文提示文案。
+pub const MISSING_CJK_FONT_WARNING_CN: &str = "未找到可用中文字体，制作窗口 Buff 名称、状态文字模板与配方标题识别将降级；请安装中文字体（如 PingFang SC / Noto Sans SC / HarmonyOS Sans SC）或通过环境变量 ICEXIV_CRAFT_HELPER_FONT 指定字体路径";
+
+/// 供 `text_match`、`buff_reader` 与 `condition` 校验 CJK 字体覆盖度的代表性汉字集合。
+const REQUIRED_CJK_PROBE_CHARS: &[char] = &['结', '实', '改', '革', '崇', '敬', '内', '静'];
+
+/// 优先选择的 CJK 无衬线字体族（兼容 Linux / NixOS / Windows / macOS 含 AssetsV2）。
+const PREFERRED_CJK_FAMILIES: &[&str] = &[
+    "HarmonyOS Sans SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "STHeiti",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Noto Sans CJK SC",
+    "PingFang TC",
+    "PingFang HK",
+    "Songti SC",
+];
+
+struct SharedCjkFontCache {
+    font: Option<FontArc>,
+    status: CjkFontStatus,
+}
+
+static SHARED_CJK_FONT: OnceLock<SharedCjkFontCache> = OnceLock::new();
+
+fn shared_cjk_font_cache() -> &'static SharedCjkFontCache {
+    SHARED_CJK_FONT.get_or_init(load_cjk_font_with_status)
+}
+
+/// 获取进程内单次加载缓存的通用 CJK 无衬线字体（优先复用仓库/运行目录旁 `assets/HarmonyOS_Sans_SC_Regular.ttf`，
+/// 其次探测环境变量、系统字体路径、macOS `AssetsV2` 及 `fontdb` 系统字体库；无可用中文字体时打 `WARN` 日志并返回 `None`）。
+pub fn shared_cjk_font() -> Option<&'static FontArc> {
+    shared_cjk_font_cache().font.as_ref()
+}
+
+/// 返回进程内共享 CJK 字体的加载状态（含来源或缺失告警文案），供 UI 与诊断面板展示。
+pub fn cjk_font_status() -> &'static CjkFontStatus {
+    &shared_cjk_font_cache().status
+}
+
+/// 进程内是否已成功加载可用 CJK 字体。
+pub fn is_cjk_font_available() -> bool {
+    shared_cjk_font_cache().status.available
+}
+
+/// 校验给定字体是否包含制作窗口 Buff / 状态识别所需的基础简体中文字形。
+pub fn has_required_cjk_glyphs(font: &FontArc) -> bool {
+    REQUIRED_CJK_PROBE_CHARS
+        .iter()
+        .all(|&ch| font.glyph_id(ch).0 != 0)
+}
+
+/// 从字体字节流及 `.ttc` 面索引加载并校验 CJK 字体。
+pub fn load_cjk_font_from_bytes(bytes: Vec<u8>, face_index: u32) -> Option<FontArc> {
+    let font_vec = FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
+    let font = FontArc::from(font_vec);
+    has_required_cjk_glyphs(&font).then_some(font)
+}
+
+/// 在给定 `AssetsV2` 根目录（macOS 15/26/27 默认为 `/System/Library/AssetsV2`）下扫描
+/// `com_apple_MobileAsset_Font*` 目录中的可用 CJK 字体文件，按优先级排序（PingFang 优先）。
+pub fn discover_macos_assets_v2_fonts(assets_v2_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(assets_v2_root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u8, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("com_apple_MobileAsset_Font") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_cjk_fonts_bounded(&path, 4, &mut found);
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn collect_cjk_fonts_bounded(dir: &Path, depth_left: usize, out: &mut Vec<(u8, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if depth_left > 0 {
+                collect_cjk_fonts_bounded(&path, depth_left - 1, out);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let lower_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !(lower_name.ends_with(".ttc")
+            || lower_name.ends_with(".ttf")
+            || lower_name.ends_with(".otf"))
+        {
+            continue;
+        }
+        let priority = if lower_name.contains("pingfang") {
+            0
+        } else if lower_name.contains("stheiti")
+            || lower_name.contains("heiti")
+            || lower_name.contains("hiragino")
+        {
+            1
+        } else if lower_name.contains("notosanscjk")
+            || lower_name.contains("notosanssc")
+            || lower_name.contains("sourcehansans")
+            || lower_name.contains("songti")
+        {
+            2
+        } else {
+            continue;
+        };
+        out.push((priority, path));
+    }
+}
+
+fn score_fontdb_face(face: &fontdb::FaceInfo) -> i32 {
+    let path_str = match &face.source {
+        fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let mut score = 0i32;
+    if face.weight == fontdb::Weight::NORMAL {
+        score += 100;
+    } else if face.weight == fontdb::Weight::MEDIUM {
+        score += 65;
+    } else if face.weight.0 >= 300 && face.weight.0 <= 500 {
+        score += 30;
+    }
+    if path_str.ends_with(".ttf") {
+        score += 30;
+    }
+    if path_str.contains("regular") {
+        score += 25;
+    }
+    if path_str.contains("-vf") || path_str.contains("variable") {
+        score -= 50;
+    }
+    if path_str.contains("thin")
+        || path_str.contains("light")
+        || path_str.contains("black")
+        || path_str.contains("bold")
+    {
+        score -= 40;
+    }
+    score
+}
+
+fn pick_best_face_from_bytes(bytes: &[u8]) -> Option<FontArc> {
+    // 优先通过 fontdb 精确挑选 .ttc 内的 Regular / SC 面索引（例如 PingFang.ttc 中的 PingFang SC Regular）
+    let mut db = fontdb::Database::new();
+    db.load_font_data(bytes.to_vec());
+    if let Some((font, _)) = pick_cjk_font_from_db(&db) {
+        return Some(font);
+    }
+    // 兜底直接尝试 index 0..8
+    for idx in 0..8u32 {
+        if let Some(font) = load_cjk_font_from_bytes(bytes.to_vec(), idx) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn pick_cjk_font_from_db(db: &fontdb::Database) -> Option<(FontArc, String)> {
+    // 1. 先按首选 CJK 字体族顺序查找 Regular / Medium 正常字形
+    for &family in PREFERRED_CJK_FAMILIES {
+        let mut matching: Vec<(i32, fontdb::ID)> = db
+            .faces()
+            .filter(|face| {
+                face.style == fontdb::Style::Normal
+                    && face
+                        .families
+                        .iter()
+                        .any(|(f, _)| f.eq_ignore_ascii_case(family))
+            })
+            .map(|face| (score_fontdb_face(face), face.id))
+            .collect();
+        matching.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, id) in matching {
+            if let Some(font) = db.with_face_data(id, |data, face_index| {
+                load_cjk_font_from_bytes(data.to_vec(), face_index)
+            })? {
+                let source = db
+                    .face(id)
+                    .map(|f| match &f.source {
+                        fontdb::Source::File(p) => format!("{family} ({})", p.display()),
+                        _ => family.to_string(),
+                    })
+                    .unwrap_or_else(|| family.to_string());
+                return Some((font, source));
+            }
+        }
+    }
+
+    // 2. 宽容兜底：遍历系统内所有 Normal 风格字体，接受首个具备必需中文字形的字体
+    let mut fallback_faces: Vec<(i32, fontdb::ID)> = db
+        .faces()
+        .filter(|face| face.style == fontdb::Style::Normal)
+        .map(|face| (score_fontdb_face(face), face.id))
+        .collect();
+    fallback_faces.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, id) in fallback_faces {
+        if let Some(font) = db
+            .with_face_data(id, |data, face_index| {
+                load_cjk_font_from_bytes(data.to_vec(), face_index)
+            })
+            .flatten()
+        {
+            let source = db
+                .face(id)
+                .map(|f| {
+                    let fam = f
+                        .families
+                        .first()
+                        .map(|(name, _)| name.as_str())
+                        .unwrap_or("system-cjk");
+                    match &f.source {
+                        fontdb::Source::File(p) => format!("{fam} ({})", p.display()),
+                        _ => fam.to_string(),
+                    }
+                })
+                .unwrap_or_else(|| "system-cjk".to_string());
+            return Some((font, source));
+        }
+    }
+
+    None
+}
+
+fn load_cjk_font_with_status() -> SharedCjkFontCache {
     let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 0. 显式环境变量指定字体（与 UI `theme.rs` 保持一致）
+    for key in ["ICEXIV_CRAFT_HELPER_FONT", "ICEXIV_APP_FONT"] {
+        if let Some(p) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(p));
+        }
+    }
 
     // 1. 优先复用仓库自带 / 运行目录旁的 HarmonyOS Sans SC
     if let Ok(exe) = std::env::current_exe() {
@@ -73,6 +328,9 @@ fn load_cjk_font() -> Option<FontArc> {
         candidates.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
         candidates.push(h.join(".local/share/fonts/NotoSansCJKsc-Regular.otf"));
         candidates.push(h.join(".local/share/fonts/SourceHanSansSC-Regular.otf"));
+        candidates.push(h.join("Library/Fonts/HarmonyOS_Sans_SC_Regular.ttf"));
+        candidates.push(h.join("Library/Fonts/NotoSansSC-Regular.ttf"));
+        candidates.push(h.join("Library/Fonts/PingFang.ttc"));
     }
     if let Ok(user) = std::env::var("USER") {
         let p = PathBuf::from(format!(
@@ -96,24 +354,78 @@ fn load_cjk_font() -> Option<FontArc> {
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/PingFang.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
     ] {
         candidates.push(PathBuf::from(sys_path));
     }
+
+    // 2.5 macOS 15/26/27 MobileAsset 字体目录（`/System/Library/AssetsV2/com_apple_MobileAsset_Font*`）
+    candidates.extend(discover_macos_assets_v2_fonts(Path::new(
+        "/System/Library/AssetsV2",
+    )));
 
     for path in candidates {
         if !path.is_file() {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(font) = FontArc::try_from_vec(bytes)
-        {
-            // 确认该字体确实包含中文字符字形（避免命中仅含 ASCII 的字体）
-            if font.glyph_id('结').0 != 0 && font.glyph_id('实').0 != 0 {
-                return Some(font);
+        if let Ok(bytes) = std::fs::read(&path) {
+            let is_ttc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttc"));
+            let loaded = if is_ttc {
+                pick_best_face_from_bytes(&bytes)
+            } else {
+                load_cjk_font_from_bytes(bytes, 0)
+            };
+            if let Some(font) = loaded {
+                let source = path.display().to_string();
+                tracing::info!(font_source = %source, "loaded shared CJK font for vision text matching");
+                return SharedCjkFontCache {
+                    font: Some(font),
+                    status: CjkFontStatus {
+                        available: true,
+                        source: Some(source),
+                        warning: None,
+                    },
+                };
             }
         }
     }
-    None
+
+    // 3. 系统字体库完整回退探测（Linux fontconfig / Windows Fonts / macOS System + AssetsV2）
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    if let Some((font, source)) = pick_cjk_font_from_db(&db) {
+        tracing::info!(
+            font_source = %source,
+            "loaded shared CJK font via system fontdb fallback"
+        );
+        return SharedCjkFontCache {
+            font: Some(font),
+            status: CjkFontStatus {
+                available: true,
+                source: Some(source),
+                warning: None,
+            },
+        };
+    }
+
+    tracing::warn!("{}", MISSING_CJK_FONT_WARNING_CN);
+    SharedCjkFontCache {
+        font: None,
+        status: CjkFontStatus {
+            available: false,
+            source: None,
+            warning: Some(MISSING_CJK_FONT_WARNING_CN.to_string()),
+        },
+    }
 }
 
 type TightGlyphBitmap = (Vec<f32>, usize, usize, Vec<(f32, f32)>);
@@ -1490,5 +1802,47 @@ mod tests {
             match_recipe_title_candidates(&valid_crop, &incomplete_cands).is_none(),
             "incomplete closed vocab with unrasterizable glyph must safely return None"
         );
+    }
+
+    #[test]
+    fn discover_macos_assets_v2_fonts_finds_and_prioritizes_pingfang_in_tempdir() {
+        // Strictly isolated inside a temporary directory (never touches host user directories).
+        let dir = tempfile::tempdir().expect("create isolated tempdir");
+        let root = dir.path();
+
+        let other_asset = root.join("com_apple_MobileAsset_Font7/aaa111/AssetData");
+        let pingfang_asset = root.join("com_apple_MobileAsset_Font8/bbb222/AssetData");
+        let ignored_dir = root.join("com_apple_MobileAsset_Other/ccc333/AssetData");
+        std::fs::create_dir_all(&other_asset).unwrap();
+        std::fs::create_dir_all(&pingfang_asset).unwrap();
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+
+        let songti = other_asset.join("Songti.ttc");
+        let heiti = other_asset.join("STHeiti Medium.ttc");
+        let pingfang = pingfang_asset.join("PingFang.ttc");
+        let non_cjk = pingfang_asset.join("Helvetica.ttc");
+        let ignored = ignored_dir.join("PingFang.ttc");
+
+        for p in [&songti, &heiti, &pingfang, &non_cjk, &ignored] {
+            std::fs::write(p, b"dummy").unwrap();
+        }
+
+        let discovered = discover_macos_assets_v2_fonts(root);
+        assert_eq!(discovered, vec![pingfang, heiti, songti]);
+    }
+
+    #[test]
+    fn cjk_font_status_reports_consistent_availability_and_warning_contract() {
+        let status = cjk_font_status();
+        assert_eq!(status.available, is_cjk_font_available());
+        assert_eq!(status.available, shared_cjk_font().is_some());
+        if status.available {
+            assert!(status.source.is_some());
+            assert!(status.warning.is_none());
+            assert!(has_required_cjk_glyphs(shared_cjk_font().unwrap()));
+        } else {
+            assert!(status.source.is_none());
+            assert_eq!(status.warning.as_deref(), Some(MISSING_CJK_FONT_WARNING_CN));
+        }
     }
 }

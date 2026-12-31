@@ -488,7 +488,8 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
     assert_eq!(d_fb.duty_reserve_penalty, 0.0);
     assert_eq!(d_fb.target_quality_override, None);
 
-    // 2. Armed window expires after 18s -> opening craft without notebook falls back cleanly
+    // 2. Armed window expires past TTL -> opening craft without notebook falls back cleanly
+    let ttl_expired_ms = 20_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 1_000;
     sm.handle_input(
         CosmicMissionInput::MissionBoardClosed { now_ms: 20_000 },
         &db,
@@ -499,15 +500,19 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             max_quality: max_q,
             is_opening_step1: true,
             observed_duty_charges: Some(1),
-            now_ms: 20_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 1_000,
+            now_ms: ttl_expired_ms,
         },
         &db,
     );
     assert!(sm.state().is_fallback());
 
-    // 3. Auto-recovers cleanly to Active when the next mission begins cleanly via MissionBoardClosed!
+    // 3. Auto-recovers cleanly to Active when the next mission begins cleanly via MissionBoardClosed
+    //    (including after a 30s prep delay inside the 45s arming TTL)!
+    let recover_board_ms = ttl_expired_ms + 10_000;
     sm.handle_input(
-        CosmicMissionInput::MissionBoardClosed { now_ms: 60_000 },
+        CosmicMissionInput::MissionBoardClosed {
+            now_ms: recover_board_ms,
+        },
         &db,
     );
     sm.handle_input(
@@ -516,7 +521,7 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             max_quality: max_q,
             is_opening_step1: true,
             observed_duty_charges: Some(1),
-            now_ms: 63_000,
+            now_ms: recover_board_ms + 30_000,
         },
         &db,
     );
@@ -534,7 +539,7 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             duration_ms: 20_000,
             observed_pool_remaining: Some(1),
             session_id: None,
-            now_ms: 83_000,
+            now_ms: recover_board_ms + 50_000,
         },
         &db,
     );
@@ -544,7 +549,7 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             remaining_charges: 0,
             max_charges: 1,
             dimmed_exhausted: true,
-            now_ms: 85_000,
+            now_ms: recover_board_ms + 52_000,
         },
         &db,
     );
@@ -555,6 +560,65 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             ..
         }
     ));
+}
+
+#[test]
+fn armed_mission_board_survives_unstarted_chain_final_notebook_glimpse() {
+    let db = db();
+    let m1067 = db.cosmic_mission(1067).expect("U1067 chain mission exists");
+    let inter = m1067
+        .recipes
+        .iter()
+        .find(|r| r.role == CosmicRecipeRole::Intermediate)
+        .expect("intermediate");
+    let fin = m1067
+        .recipes
+        .iter()
+        .find(|r| r.role == CosmicRecipeRole::Final)
+        .expect("final");
+    let inter_q = find_mission_recipe_max_q(&db, inter.recipe_id);
+
+    let mut sm = CosmicMissionMachine::new();
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
+    // Player opens WKSRecipeNotebook and cursor briefly sits on the Final recipe (0 craftable, 0 held).
+    sm.handle_input(
+        CosmicMissionInput::NotebookObserved {
+            obs: CosmicNotebookObservation {
+                mission_id: 1067,
+                recipe_id: fin.recipe_id,
+                craftable_count: 0,
+                held_nq: 0,
+                held_hq_or_collectable: 0,
+                material_req_per_craft: Some(1),
+                material_owned_nq: Some(0),
+                material_owned_hq: Some(0),
+                material_self_consistent: true,
+                observed_duty_charges: Some(m1067.duty_action_charges),
+            },
+            now_ms: 3_000,
+        },
+        &db,
+    );
+    assert!(
+        matches!(sm.state(), CosmicMissionState::ArmedFromMissionBoard { .. }),
+        "glimpsing unstarted chain Final recipe must not clobber ArmedFromMissionBoard"
+    );
+
+    // Player then starts the Intermediate recipe at Step #1 -> enters Active cleanly!
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: inter.recipe_id,
+            max_quality: inter_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(m1067.duty_action_charges),
+            now_ms: 5_000,
+        },
+        &db,
+    );
+    assert!(sm.state().is_active());
 }
 
 #[test]

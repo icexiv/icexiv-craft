@@ -18,7 +18,7 @@ use crate::theme::{
     Palette, accent_frame, alt_frame, card_frame, chip_button, danger_button, danger_frame,
     danger_outline_button, disabled_button, disabled_frame, flat_slider, metric_progress_bar,
     pill_badge, primary_button, secondary_button, segmented_toggle_2, segmented_toggle_2_ex,
-    segmented_toggle_3, segmented_toggle_4, segmented_toggle_4_with_dots, toggle_switch,
+    segmented_toggle_3, segmented_toggle_4, segmented_toggle_5_with_dots, toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
@@ -46,9 +46,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
             ui.add_space(10.0);
             telemetry_card(ui, state, p, actions);
             ui.add_space(10.0);
-            experimental_features_card(ui, state, p, actions);
-            ui.add_space(10.0);
             advanced_debug_and_api_card(ui, state, p, actions);
+        }
+        SettingsTab::Experimental => {
+            experimental_features_card(ui, state, p, actions);
         }
     }
 }
@@ -81,9 +82,9 @@ pub(crate) fn settings_header_bar(
                     .position(|&t| t == state.settings_tab)
                     .unwrap_or(0);
                 let has_update = state.has_any_update();
-                let tab_dots = [false, false, has_update, false];
-                let tab_tips = [None, None, state.update_summary_tooltip(), None];
-                if let Some(clicked) = segmented_toggle_4_with_dots(
+                let tab_dots = [false, false, has_update, false, false];
+                let tab_tips = [None, None, state.update_summary_tooltip(), None, None];
+                if let Some(clicked) = segmented_toggle_5_with_dots(
                     ui,
                     "settings_main_tabs",
                     SettingsTab::ALL.map(SettingsTab::label),
@@ -2210,7 +2211,7 @@ fn format_ui_version(version: &str) -> String {
     }
 }
 
-// ── Tab 4: 记录与高级 ──────────────────────────────────────────────────────────────────
+// ── Tab 5: 实验性 ─────────────────────────────────────────────────────────────────────
 
 fn experimental_features_card(
     ui: &mut egui::Ui,
@@ -2270,6 +2271,8 @@ fn experimental_features_card(
         });
     });
 }
+
+// ── Tab 4: 记录与高级 ──────────────────────────────────────────────────────────────────
 
 fn history_storage_card(
     ui: &mut egui::Ui,

@@ -43,12 +43,32 @@ pub const WKS_MISSION_TITLE_MIN_ZNCC: f32 = 0.54;
 /// Minimum ZNCC margin over confusable non-mission window titles.
 pub const WKS_MISSION_TITLE_MIN_MARGIN: f32 = 0.08;
 
+/// Logical left header backdrop ROI `(x, y, w, h)` inside the semi-transparent blue-violet
+/// `WKSMission` title bar (`y = 26..52`, strictly below the `y = 0..20.5` metallic frame &
+/// gold top ruler and strictly above the `y = 54.4` decorative accent line).
+pub const WKS_MISSION_HEADER_LEFT_ROI: (f32, f32, f32, f32) = (22.0, 26.0, 220.0, 26.0);
+/// Logical right header backdrop ROI `(x, y, w, h)` on the right half of the `990`-wide window
+/// (`x = 500..720`, well beyond `440`-wide `WKSMissionInfomation` and cleanly left of the
+/// decorative slashes & close button at `x >= 740`).
+pub const WKS_MISSION_HEADER_RIGHT_ROI: (f32, f32, f32, f32) = (500.0, 26.0, 220.0, 26.0);
+/// Logical title text ROI `(x, y, w, h)` enclosing top-left `"探索任务"` (`x ≈ 27..82, y ≈ 32..46`)
+/// without touching the dark outer frame (`y <= 20.5`) or lower decorative line (`y >= 54.4`).
+pub const WKS_MISSION_TITLE_ROI: (f32, f32, f32, f32) = (22.0, 26.0, 160.0, 26.0);
+
 /// Consecutive frames required to confirm `WKSMission` open / closed transitions.
 pub const WKS_MISSION_BOARD_DEBOUNCE_FRAMES: u8 = 2;
 
 const LOCAL_PROBES: &[(f32, f32)] = &[(0.0, 0.0), (0.0, -4.0), (0.0, 4.0), (-4.0, 0.0), (4.0, 0.0)];
-const MAX_DARK_PANEL_MEDIAN_LUM: f32 = 110.0;
-const MAX_DARK_PANEL_IQR: f32 = 42.0;
+/// Minimum / maximum median luminance accepted for the semi-transparent blue-violet Cosmic
+/// header bar (`WKSWindow.tex`): covers shadowed floors (`L ≈ 90..110`), normal zones
+/// (`L ≈ 115..155`), bright sunlit/snow floors (`L ≈ 160..195`), and synthetic dark test frames.
+const MIN_COSMIC_HEADER_MEDIAN_LUM: f32 = 20.0;
+const MAX_COSMIC_HEADER_MEDIAN_LUM: f32 = 205.0;
+/// Maximum luminance IQR across a semi-transparent Cosmic header strip (absorbs 3D scene /
+/// nameplate bleed-through while rejecting noisy high-contrast clutter).
+const MAX_COSMIC_HEADER_IQR: f32 = 68.0;
+/// Maximum median luminance difference between left and right header strips.
+const MAX_COSMIC_HEADER_LR_LUM_DELTA: f32 = 85.0;
 const TEMPLATE_HEIGHT_PX: usize = 16;
 
 const WKS_MISSION_POSITIVE_TITLES: &[&str] = &["探索任务", "宇宙探索任务"];
@@ -94,6 +114,7 @@ pub const WKS_NB_N43_MAT1_OWNED_HQ_ROI: (f32, f32, f32, f32) = (493.0, 234.0, 46
 pub struct WksMissionBoardDetection {
     pub rect: PixelRect,
     pub score: f32,
+    pub margin: f32,
     pub source: CraftLogRectSource,
 }
 
@@ -347,12 +368,15 @@ impl WksMissionBoardReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some(score) = verify_wks_mission_board(frame, ox, oy, eff_scale, templates) {
+            if let Some((score, margin)) =
+                verify_wks_mission_board(frame, ox, oy, eff_scale, templates)
+            {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(fw, fh);
                 return Some(WksMissionBoardDetection {
                     rect: shifted,
                     score,
+                    margin,
                     source,
                 });
             }
@@ -367,36 +391,31 @@ fn verify_wks_mission_board(
     origin_y: f32,
     eff_scale: f32,
     templates: &WksMissionTemplates,
-) -> Option<f32> {
-    // 1. Wide opaque dark-panel uniformity check on both left & right top chrome strips
-    //    (separates 990×642 WKSMission from narrower dialogs).
-    if !verify_dark_panel_roi(
+) -> Option<(f32, f32)> {
+    // 1. Wide translucent Cosmic header uniformity check on both left & right header strips
+    //    (strictly inside `y = 26..52` below the metallic frame/gold ruler and above the
+    //    `y = 54` decorative line; separates `990×642` `WKSMission` from narrower `440×302`
+    //    `WKSMissionInfomation` while tolerating translucent blue-violet 3D bleed-through).
+    let left_med = verify_cosmic_header_strip(
         frame,
         origin_x,
         origin_y,
         eff_scale,
-        (16.0, 12.0, 220.0, 34.0),
-    ) {
-        return None;
-    }
-    if !verify_dark_panel_roi(
+        WKS_MISSION_HEADER_LEFT_ROI,
+    )?;
+    let right_med = verify_cosmic_header_strip(
         frame,
         origin_x,
         origin_y,
         eff_scale,
-        (720.0, 12.0, 220.0, 34.0),
-    ) {
+        WKS_MISSION_HEADER_RIGHT_ROI,
+    )?;
+    if (left_med - right_med).abs() > MAX_COSMIC_HEADER_LR_LUM_DELTA {
         return None;
     }
 
     // 2. Top-left title bar closed-set ZNCC (`探索任务` / `宇宙探索任务`) with negative rejection.
-    let roi = crop_logical_rect(
-        frame,
-        origin_x,
-        origin_y,
-        eff_scale,
-        (16.0, 10.0, 200.0, 36.0),
-    )?;
+    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, WKS_MISSION_TITLE_ROI)?;
     let crop = extract_dark_panel_text_crop(&roi)?;
     if crop.height < 6 {
         return None;
@@ -418,11 +437,12 @@ fn verify_wks_mission_board(
     for neg in &templates.negatives {
         best_neg = best_neg.max(score_crop_against_template(&crop, neg));
     }
-    if best_pos - best_neg < WKS_MISSION_TITLE_MIN_MARGIN {
+    let margin = best_pos - best_neg;
+    if margin < WKS_MISSION_TITLE_MIN_MARGIN {
         return None;
     }
 
-    Some(best_pos)
+    Some((best_pos, margin))
 }
 
 /// Opportunistic structured inventory snapshot read from `WKSRecipeNotebook`.
@@ -769,32 +789,32 @@ fn verify_n53_vertical_divider(
     false
 }
 
-fn verify_dark_panel_roi(
+fn verify_cosmic_header_strip(
     frame: &RgbaImage,
     origin_x: f32,
     origin_y: f32,
     eff_scale: f32,
     logical_roi: (f32, f32, f32, f32),
-) -> bool {
-    let Some(roi) = crop_logical_rect(frame, origin_x, origin_y, eff_scale, logical_roi) else {
-        return false;
-    };
+) -> Option<f32> {
+    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, logical_roi)?;
     let (w, h) = roi.dimensions();
     if w < 24 || h < 8 {
-        return false;
+        return None;
     }
     let mut lums = Vec::with_capacity((w * h) as usize);
     for px in roi.pixels() {
         lums.push(pixel_lum(px[0], px[1], px[2]));
     }
     if lums.len() < 32 {
-        return false;
+        return None;
     }
     lums.sort_by(|a, b| a.total_cmp(b));
     let n = lums.len();
     let median = lums[n / 2];
     let iqr = lums[(n * 3) / 4] - lums[n / 4];
-    median <= MAX_DARK_PANEL_MEDIAN_LUM && iqr <= MAX_DARK_PANEL_IQR
+    ((MIN_COSMIC_HEADER_MEDIAN_LUM..=MAX_COSMIC_HEADER_MEDIAN_LUM).contains(&median)
+        && iqr <= MAX_COSMIC_HEADER_IQR)
+        .then_some(median)
 }
 
 fn crop_logical_rect(
@@ -902,6 +922,194 @@ mod tests {
         let (cx, cy) = rect.center();
         assert!((cx - 960.0).abs() < 1.0);
         assert!((cy - 540.0).abs() < 1.0);
+    }
+
+    fn paint_cjk_title(
+        img: &mut RgbaImage,
+        font: &FontArc,
+        x0: f32,
+        y0: f32,
+        px_size: f32,
+        text: &str,
+        color: [u8; 3],
+    ) {
+        use ab_glyph::{Font, PxScale, ScaleFont, point};
+
+        let scale = PxScale::from(px_size);
+        let scaled = font.as_scaled(scale);
+        let baseline = y0 + scaled.ascent();
+        let mut pen_x = x0;
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
+            if let Some(outlined) = font.outline_glyph(g) {
+                let bounds = outlined.px_bounds();
+                let ox = bounds.min.x.floor() as i32;
+                let oy = bounds.min.y.floor() as i32;
+                outlined.draw(|gx, gy, cov| {
+                    let px = ox + gx as i32;
+                    let py = oy + gy as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height()
+                    {
+                        let dst = img.get_pixel_mut(px as u32, py as u32);
+                        for c in 0..3 {
+                            dst[c] = (f32::from(dst[c]) * (1.0 - cov) + f32::from(color[c]) * cov)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                        dst[3] = 255;
+                    }
+                });
+            }
+            pen_x += scaled.h_advance(gid) + px_size * 0.04;
+        }
+    }
+
+    /// Build a synthetic `WKSMission` frame matching real DX11 `WKSWindowFrame` geometry:
+    /// dark metallic outer border + bright gold top ruler (`y = 0..20.5`), translucent
+    /// blue-violet Cosmic header (`y = 22..53`, alpha-blended over `world_bg`), crisp white
+    /// title at `(28, 32)`, and decorative white accent line at `y = 54..58`.
+    fn make_synthetic_wks_mission_frame(
+        title: &str,
+        panel_width: u32,
+        world_bg: [u8; 3],
+        font: &FontArc,
+    ) -> RgbaImage {
+        let mut frame = RgbaImage::from_pixel(
+            1920,
+            1080,
+            image::Rgba([world_bg[0], world_bg[1], world_bg[2], 255]),
+        );
+        // ULD default Center (50%, 50%) at 1.0x scale -> ox = 465, oy = 219
+        let ox = ((1920.0 - WKS_MISSION_BASE_WIDTH) * 0.5).round() as u32;
+        let oy = ((1080.0 - WKS_MISSION_BASE_HEIGHT) * 0.5).round() as u32;
+        let pw = panel_width;
+        let ph = WKS_MISSION_BASE_HEIGHT as u32;
+
+        // 1. Metallic outer frame + gold top ruler (`y = 0..21`)
+        for y in oy..(oy + ph).min(1080) {
+            for x in ox..(ox + pw).min(1920) {
+                let ly = y - oy;
+                let lx = x - ox;
+                if ly < 21 || ly >= ph - 12 || lx < 17 || lx >= pw.saturating_sub(17) {
+                    let col = if (2..=11).contains(&ly) && lx >= 10 && lx + 10 < pw {
+                        [225, 198, 152, 255] // gold top ruler trim
+                    } else if ly == 20 || ly == 0 || lx == 0 || lx == 16 {
+                        [18, 22, 24, 255] // crisp dark border line
+                    } else {
+                        [62, 64, 70, 255] // metallic frame body
+                    };
+                    frame.put_pixel(x, y, image::Rgba(col));
+                } else {
+                    // Semi-transparent blue-violet Cosmic interior (`alpha = 0.62` over `world_bg`)
+                    let base = [82.0f32, 100.0, 178.0];
+                    let alpha = 0.62f32;
+                    let r = (base[0] * alpha + f32::from(world_bg[0]) * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let g = (base[1] * alpha + f32::from(world_bg[1]) * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = (base[2] * alpha + f32::from(world_bg[2]) * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    frame.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+                }
+            }
+        }
+
+        // 2. Decorative white accent line at `y = 54..57`
+        for y in (oy + 54)..(oy + 57).min(1080) {
+            for x in (ox + 28)..(ox + pw.saturating_sub(28)).min(1920) {
+                frame.put_pixel(x, y, image::Rgba([225, 232, 248, 255]));
+            }
+        }
+
+        // 3. White title text at logical `(28, 31)`, ~15px height
+        paint_cjk_title(
+            &mut frame,
+            font,
+            (ox + 28) as f32,
+            (oy + 31) as f32,
+            16.0,
+            title,
+            [248, 250, 255],
+        );
+        frame
+    }
+
+    #[test]
+    fn wks_mission_board_detects_translucent_blue_violet_panel_over_dark_and_bright_backgrounds() {
+        let Some(font) = shared_cjk_font() else {
+            return;
+        };
+        let reader = WksMissionBoardReader::default();
+
+        // Dark shadowed ground (L ≈ 68 -> blended header L ≈ 108)
+        let dark_bg_frame = make_synthetic_wks_mission_frame(
+            "探索任务",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [68, 72, 48],
+            font,
+        );
+        let det_dark = reader
+            .detect_open_with_font(&dark_bg_frame, Some(font))
+            .expect("must detect translucent WKSMission over shadowed background");
+        assert!(det_dark.score >= 0.70, "score={}", det_dark.score);
+        assert!(det_dark.margin >= 0.15, "margin={}", det_dark.margin);
+
+        // Bright sunlit Cosmic base floor (L = 235 -> blended header L ≈ 158, well above old 110 cap!)
+        let bright_bg_frame = make_synthetic_wks_mission_frame(
+            "探索任务",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [235, 238, 240],
+            font,
+        );
+        let det_bright = reader
+            .detect_open_with_font(&bright_bg_frame, Some(font))
+            .expect("must detect translucent WKSMission over bright sunlit background");
+        assert!(det_bright.score >= 0.70, "score={}", det_bright.score);
+        assert!(det_bright.margin >= 0.15, "margin={}", det_bright.margin);
+    }
+
+    #[test]
+    fn wks_mission_board_rejects_confusable_cosmic_windows_and_blank_frames() {
+        let Some(font) = shared_cjk_font() else {
+            return;
+        };
+        let reader = WksMissionBoardReader::default();
+
+        // 1. Confusable title "当前任务" (`WKSMissionInfomation`) even on same blue-violet chrome
+        let info_frame = make_synthetic_wks_mission_frame(
+            "当前任务",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [95, 100, 110],
+            font,
+        );
+        assert!(
+            reader
+                .detect_open_with_font(&info_frame, Some(font))
+                .is_none(),
+            "must reject WKSMissionInfomation title 当前任务"
+        );
+
+        // 2. Confusable title "宇宙制作笔记" (`WKSRecipeNotebook`)
+        let nb_frame = make_synthetic_wks_mission_frame(
+            "宇宙制作笔记",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [60, 62, 68],
+            font,
+        );
+        assert!(
+            reader
+                .detect_open_with_font(&nb_frame, Some(font))
+                .is_none(),
+            "must reject WKSRecipeNotebook title 宇宙制作笔记"
+        );
+
+        // 3. Blank uniform frame
+        let blank = RgbaImage::from_pixel(1920, 1080, image::Rgba([95, 110, 175, 255]));
+        assert!(reader.detect_open_with_font(&blank, Some(font)).is_none());
     }
 
     fn paint_offline_digits(

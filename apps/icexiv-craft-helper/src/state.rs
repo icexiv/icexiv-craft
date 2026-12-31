@@ -113,10 +113,17 @@ pub enum SettingsTab {
     Game,
     Model,
     Advanced,
+    Experimental,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 4] = [Self::General, Self::Game, Self::Model, Self::Advanced];
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Game,
+        Self::Model,
+        Self::Advanced,
+        Self::Experimental,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -124,6 +131,7 @@ impl SettingsTab {
             Self::Game => "游戏与目录",
             Self::Model => "模型与更新",
             Self::Advanced => "记录与高级",
+            Self::Experimental => "实验性",
         }
     }
 }

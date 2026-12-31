@@ -1578,16 +1578,16 @@ pub fn segmented_toggle_4(
     )
 }
 
-/// Atomic 4-option segmented toggle with optional top-right 6px update red dots & per-tab tooltips
+/// Atomic N-option segmented toggle with optional top-right 6px update red dots & per-tab tooltips
 /// (zero layout shift: identical dimensions whether dots are shown or hidden).
 #[allow(clippy::too_many_arguments)]
-pub fn segmented_toggle_4_with_dots(
+pub fn segmented_toggle_with_dots<const N: usize>(
     ui: &mut egui::Ui,
     id_salt: &str,
-    labels: [&str; 4],
+    labels: [&str; N],
     active_idx: usize,
-    dots: [bool; 4],
-    tooltips: [Option<&str>; 4],
+    dots: [bool; N],
+    tooltips: [Option<&str>; N],
     height: f32,
     p: Palette,
 ) -> Option<usize> {
@@ -1595,7 +1595,7 @@ pub fn segmented_toggle_4_with_dots(
     let seg_pad_x = 10.0;
     let gap = 2.0;
     let outer_pad = 2.0;
-    let widths: [f32; 4] = labels.map(|lbl| {
+    let widths: [f32; N] = labels.map(|lbl| {
         let w = ui.fonts_mut(|f| {
             f.layout_no_wrap(lbl.to_string(), font_id.clone(), p.text)
                 .size()
@@ -1603,7 +1603,7 @@ pub fn segmented_toggle_4_with_dots(
         });
         (w + seg_pad_x * 2.0).ceil().max(48.0)
     });
-    let total_w = outer_pad * 2.0 + widths[0] + widths[1] + widths[2] + widths[3] + gap * 3.0;
+    let total_w = outer_pad * 2.0 + widths.iter().sum::<f32>() + gap * (N.saturating_sub(1) as f32);
     let inner_h = (height - outer_pad * 2.0).max(20.0);
 
     let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
@@ -1625,7 +1625,7 @@ pub fn segmented_toggle_4_with_dots(
             egui::vec2(w, inner_h),
         );
         x += w + gap;
-        let id = ui.make_persistent_id(("seg4", id_salt, idx));
+        let id = ui.make_persistent_id(("seg_n", N, id_salt, idx));
         let mut resp = ui.interact(rect, id, egui::Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1680,6 +1680,36 @@ pub fn segmented_toggle_4_with_dots(
         }
     }
     clicked
+}
+
+/// Atomic 4-option segmented toggle with optional top-right 6px update red dots & per-tab tooltips.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_toggle_4_with_dots(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 4],
+    active_idx: usize,
+    dots: [bool; 4],
+    tooltips: [Option<&str>; 4],
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    segmented_toggle_with_dots(ui, id_salt, labels, active_idx, dots, tooltips, height, p)
+}
+
+/// Atomic 5-option segmented toggle with optional top-right 6px update red dots & per-tab tooltips.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_toggle_5_with_dots(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 5],
+    active_idx: usize,
+    dots: [bool; 5],
+    tooltips: [Option<&str>; 5],
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    segmented_toggle_with_dots(ui, id_salt, labels, active_idx, dots, tooltips, height, p)
 }
 
 /// Fixed-width compact numeric stepper `[-] N [+]` (`min..=max`, zero horizontal jitter

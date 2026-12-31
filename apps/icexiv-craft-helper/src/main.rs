@@ -17679,7 +17679,7 @@ mod tests {
             .ingest_sample_with_duty(
                 "mock",
                 "FFXIV",
-                obs_step1,
+                obs_step1.clone(),
                 None,
                 None,
                 None,
@@ -17700,6 +17700,45 @@ mod tests {
             .expect("active frame");
         assert!(p_act.cosmic_mission_snapshot.state.is_active());
         assert!(p_act.cosmic_mission_snapshot.directive.is_some());
+
+        // 4. Fast WKSMission open -> immediate Synthesis open (0 closed idle frames):
+        //    `flush_cosmic_mission_board_closed_on_craft_open` must arm ArmedFromMissionBoard
+        //    before CraftOpened so fast clicks never fall back to single-craft mode!
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 9_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 9_220);
+        assert!(pl.is_cosmic_mission_board_tracking_active());
+        assert!(pl.flush_cosmic_mission_board_closed_on_craft_open(9_400));
+        assert!(!pl.is_cosmic_mission_board_tracking_active());
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard { .. }
+        ));
+        cfg.reset_seq = 4;
+        let p_fast = pl
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1,
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                9_500,
+                None,
+            )
+            .expect("fast-open active frame");
+        assert!(p_fast.cosmic_mission_snapshot.state.is_active());
+        assert!(p_fast.cosmic_mission_snapshot.directive.is_some());
     }
 
     #[test]
@@ -17710,27 +17749,63 @@ mod tests {
         }
 
         for (theme_slug, dark) in [("light", false), ("dark", true)] {
-            // 1. Settings -> Advanced tab (experimental switch OFF & ON)
+            // 1a. Settings -> Experimental top-level tab (light & dark, single-row 5-tab bar)
             let mut s_set = state::AppState::audit_settings_state(dark);
-            s_set.settings_tab = state::SettingsTab::Advanced;
+            s_set.settings_tab = state::SettingsTab::Experimental;
             s_set.config.experimental_cosmic_mission_mode = true;
             let (img_set, out_set) = render_audit::render_state_to_image(&mut s_set, 1180, 860);
             let texts_set = render_audit::collect_text_shapes(&out_set);
+            let expected_tabs = [
+                "常规与浮层",
+                "游戏与目录",
+                "模型与更新",
+                "记录与高级",
+                "实验性",
+            ];
+            let mut tab_ys = Vec::new();
+            for lbl in expected_tabs {
+                let item = texts_set.iter().find(|t| t.text == lbl).unwrap_or_else(|| {
+                    panic!("Settings header must render tab {lbl} ({theme_slug})")
+                });
+                assert!(
+                    item.rect.max.x <= 1180.0,
+                    "Settings tab {lbl} must not overflow canvas ({theme_slug}): {:?}",
+                    item.rect
+                );
+                tab_ys.push(item.rect.center().y);
+            }
+            let min_y = tab_ys.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_y = tab_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (max_y - min_y) <= 2.0,
+                "All 5 Settings tabs must remain on one row without wrapping ({theme_slug}): {tab_ys:?}"
+            );
             assert!(
                 texts_set.iter().any(|t| t.text.contains("实验性功能")),
-                "Settings Advanced tab must render 实验性功能 card ({theme_slug})"
+                "Settings Experimental tab must render 实验性功能 card ({theme_slug})"
             );
             assert!(
                 texts_set
                     .iter()
                     .any(|t| t.text.contains("宇宙探索任务级模式")),
-                "Settings Advanced tab must render cosmic mission toggle ({theme_slug})"
+                "Settings Experimental tab must render cosmic mission toggle ({theme_slug})"
             );
             if let Some(ref d) = out_dir {
                 img_set
-                    .save(d.join(format!("cosmic-settings-{theme_slug}.png")))
-                    .expect("save settings png");
+                    .save(d.join(format!("settings-experimental-{theme_slug}.png")))
+                    .expect("save settings experimental png");
             }
+
+            // 1b. Settings -> Advanced tab must no longer embed 实验性功能 card
+            let mut s_adv = state::AppState::audit_settings_state(dark);
+            s_adv.settings_tab = state::SettingsTab::Advanced;
+            s_adv.config.experimental_cosmic_mission_mode = true;
+            let (_img_adv, out_adv) = render_audit::render_state_to_image(&mut s_adv, 1180, 860);
+            let texts_adv = render_audit::collect_text_shapes(&out_adv);
+            assert!(
+                !texts_adv.iter().any(|t| t.text.contains("实验性功能")),
+                "Settings Advanced tab must not render 实验性功能 card after splitting Experimental tab ({theme_slug})"
+            );
 
             // 2. Live U1060 Active (right slim mission strip + left collapsible sidebar tree)
             let mut s_u1060 = state::AppState::new_for_sim(sim_sandbox::SimScene::CosmicU1060);

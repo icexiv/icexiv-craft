@@ -670,6 +670,30 @@ impl LiveCopilotPipeline {
         &self.cosmic_mission
     }
 
+    /// True while `WKSMission` has been confirmed open and we are waiting for its close edge
+    /// (used to shorten idle polling from `550ms` to `220ms` only while the mission board is open).
+    pub fn is_cosmic_mission_board_tracking_active(&self) -> bool {
+        self.cosmic_mission_board_debouncer.is_confirmed_open()
+    }
+
+    /// When `Synthesis` opens directly after `WKSMission` was confirmed open (before 2 idle
+    /// closed frames could elapse), immediately flush the board-closed edge so `ArmedFromMissionBoard`
+    /// is armed prior to `CraftOpened`.
+    pub fn flush_cosmic_mission_board_closed_on_craft_open(&mut self, now_ms: u64) -> bool {
+        if !self.cosmic_mission_board_debouncer.is_confirmed_open() {
+            return false;
+        }
+        self.cosmic_mission_board_debouncer.reset();
+        let db = RecipeDatabase::global();
+        self.cosmic_mission
+            .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
+        tracing::info!(
+            trigger = "craft_opened_while_board_open",
+            "WKSMission board closed; armed fresh-start window"
+        );
+        true
+    }
+
     /// Out-of-craft Cosmic Exploration vision hook (invoked ONLY when
     /// `experimental_cosmic_mission_mode == true` AND `!synthesis_window_open`, zero in-craft cost).
     pub fn ingest_cosmic_out_of_craft(
@@ -680,21 +704,61 @@ impl LiveCopilotPipeline {
         now_ms: u64,
     ) {
         let db = RecipeDatabase::global();
-        if self
+        let was_board_open = self.cosmic_mission_board_debouncer.is_confirmed_open();
+        let closed_edge = self
             .cosmic_mission_board_debouncer
-            .observe(mission_board_open)
-        {
+            .observe(mission_board_open);
+        let is_board_open = self.cosmic_mission_board_debouncer.is_confirmed_open();
+        if !was_board_open && is_board_open {
+            tracing::info!("WKSMission board confirmed open (2-frame debounce)");
+        }
+        if closed_edge {
             self.cosmic_mission
                 .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
+            tracing::info!(
+                trigger = "board_closed_debounce",
+                "WKSMission board closed; armed fresh-start window"
+            );
         }
-        if let Some(nb) = notebook
-            && let Some(obs) = resolve_cosmic_notebook_observation(nb, job, &db)
-        {
-            self.cosmic_mission
-                .handle_input(CosmicMissionInput::NotebookObserved { obs, now_ms }, &db);
+        if let Some(nb) = notebook {
+            if let Some(obs) = resolve_cosmic_notebook_observation(nb, job, &db) {
+                let prev_disc = std::mem::discriminant(self.cosmic_mission.state());
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::NotebookObserved { obs, now_ms }, &db);
+                if std::mem::discriminant(self.cosmic_mission.state()) != prev_disc {
+                    tracing::info!(
+                        mission_id = obs.mission_id,
+                        recipe_id = obs.recipe_id,
+                        craftable = obs.craftable_count,
+                        held = obs.total_held(),
+                        next_state = ?cosmic_mission_state_tag(self.cosmic_mission.state()),
+                        "cosmic mission state updated from WKSRecipeNotebook"
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    difficulty = nb.difficulty,
+                    durability = nb.durability,
+                    max_quality = nb.max_quality,
+                    craftable = nb.craftable_count,
+                    "WKSRecipeNotebook reading ambiguous across Cosmic missions; relying on WKSMission arming"
+                );
+            }
         }
+        let prev_armed = matches!(
+            self.cosmic_mission.state(),
+            craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
+        );
         self.cosmic_mission
             .handle_input(CosmicMissionInput::Tick { now_ms }, &db);
+        if prev_armed
+            && matches!(
+                self.cosmic_mission.state(),
+                craft_session::CosmicMissionState::Idle
+            )
+        {
+            tracing::info!("WKSMission armed fresh-start window expired back to Idle");
+        }
     }
 
     fn build_cosmic_mission_ui_snapshot(
@@ -2911,6 +2975,7 @@ impl LiveCopilotPipeline {
                         && db.cosmic_mission_for_recipe(rid).is_some()
                     {
                         let is_opening_step1 = st_ref.step <= 1 && st_ref.progress == 0;
+                        let prev_tag = cosmic_mission_state_tag(self.cosmic_mission.state());
                         self.cosmic_mission.handle_input(
                             CosmicMissionInput::CraftOpened {
                                 recipe_id: rid,
@@ -2923,6 +2988,36 @@ impl LiveCopilotPipeline {
                             },
                             &db,
                         );
+                        match self.cosmic_mission.state() {
+                            craft_session::CosmicMissionState::Active(m) => {
+                                tracing::info!(
+                                    prev_state = prev_tag,
+                                    mission_id = m.mission_id,
+                                    mission = %m.mission_name,
+                                    recipe_id = rid,
+                                    is_opening_step1,
+                                    observed_duty_charges = ?self.cosmic_duty_state.observed_pool_remaining,
+                                    "cosmic mission CraftOpened -> Active"
+                                );
+                            }
+                            craft_session::CosmicMissionState::FallbackSingleCraft {
+                                mission_id,
+                                mission_name,
+                                reason,
+                            } => {
+                                tracing::info!(
+                                    prev_state = prev_tag,
+                                    mission_id = ?mission_id,
+                                    mission = %mission_name,
+                                    recipe_id = rid,
+                                    reason = ?reason,
+                                    is_opening_step1,
+                                    observed_duty_charges = ?self.cosmic_duty_state.observed_pool_remaining,
+                                    "cosmic mission CraftOpened -> FallbackSingleCraft"
+                                );
+                            }
+                            _ => {}
+                        }
                     } else {
                         self.cosmic_mission.handle_input(
                             CosmicMissionInput::NonCosmicCraftOpened { now_ms: ts_ms },
@@ -5068,23 +5163,43 @@ fn run_worker_loop(
         // WKSRecipeNotebook opportunistic inventory): strictly 0.00 ms when toggle is OFF
         // or while Synthesis is open!
         let mut wks_notebook_detected_open = false;
-        if cfg.experimental_cosmic_mission_mode && !synthesis_window_open {
-            wks_mission_board_reader.set_calibration(cfg.calibration);
-            wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-            craft_log_reader.set_calibration(cfg.calibration);
-            craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-            let board_open = wks_mission_board_reader
-                .detect_open(&captured.image)
-                .is_some();
-            let nb_reading =
-                WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
-            wks_notebook_detected_open = nb_reading.is_some();
-            pipeline.ingest_cosmic_out_of_craft(
-                board_open,
-                nb_reading.as_ref(),
-                cfg.job,
-                sample_now_ms,
-            );
+        let mut wks_board_detected_open = false;
+        if cfg.experimental_cosmic_mission_mode {
+            if !synthesis_window_open {
+                wks_mission_board_reader.set_calibration(cfg.calibration);
+                wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+                craft_log_reader.set_calibration(cfg.calibration);
+                craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+                let board_det = wks_mission_board_reader.detect_open(&captured.image);
+                wks_board_detected_open = board_det.is_some();
+                if let Some(det) = board_det
+                    && !pipeline.is_cosmic_mission_board_tracking_active()
+                {
+                    tracing::debug!(
+                        score = det.score,
+                        margin = det.margin,
+                        source = ?det.source,
+                        rect_x = det.rect.x,
+                        rect_y = det.rect.y,
+                        rect_w = det.rect.width,
+                        rect_h = det.rect.height,
+                        "WKSMission board candidate frame detected"
+                    );
+                }
+                let nb_reading =
+                    WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
+                wks_notebook_detected_open = nb_reading.is_some();
+                pipeline.ingest_cosmic_out_of_craft(
+                    wks_board_detected_open,
+                    nb_reading.as_ref(),
+                    cfg.job,
+                    sample_now_ms,
+                );
+            } else {
+                // If Synthesis opened immediately after WKSMission was confirmed open (before
+                // 2 idle closed frames could elapse), flush the board-closed edge right away.
+                pipeline.flush_cosmic_mission_board_closed_on_craft_open(sample_now_ms);
+            }
         }
 
         // Zero steady-state overhead gate: ONLY run CraftLogReader when synthesis window is
@@ -5194,7 +5309,14 @@ fn run_worker_loop(
             }
         }
 
-        let poll_ms = compute_worker_poll_interval_ms(true, true, synthesis_window_open);
+        let fast_poll_for_wks_board = cfg.experimental_cosmic_mission_mode
+            && !synthesis_window_open
+            && (wks_board_detected_open || pipeline.is_cosmic_mission_board_tracking_active());
+        let poll_ms = compute_worker_poll_interval_ms(
+            true,
+            true,
+            synthesis_window_open || fast_poll_for_wks_board,
+        );
         wake.sleep_interruptible(poll_ms);
     }
 
@@ -5208,6 +5330,16 @@ fn run_worker_loop(
         );
     }
     capturer.disconnect();
+}
+
+fn cosmic_mission_state_tag(state: &craft_session::CosmicMissionState) -> &'static str {
+    match state {
+        craft_session::CosmicMissionState::Idle => "Idle",
+        craft_session::CosmicMissionState::ArmedFromMissionBoard { .. } => "ArmedFromMissionBoard",
+        craft_session::CosmicMissionState::Active(_) => "Active",
+        craft_session::CosmicMissionState::FallbackSingleCraft { .. } => "FallbackSingleCraft",
+        craft_session::CosmicMissionState::Completed(_) => "Completed",
+    }
 }
 
 /// Cross-validate a [`WksRecipeNotebookReading`] (`N22` difficulty, `N25` durability, `N30` max_quality)

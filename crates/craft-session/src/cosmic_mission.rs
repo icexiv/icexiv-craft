@@ -15,8 +15,9 @@ use crate::cosmic::{
 };
 use crate::recipe_db::RecipeDatabase;
 
-/// Armed window duration after observing `WKSMission` (mission board) open -> closed (18 seconds).
-pub const COSMIC_MISSION_BOARD_ARM_TTL_MS: u64 = 18_000;
+/// Armed window duration after observing `WKSMission` (mission board) open -> closed (45 seconds,
+/// comfortably covering accepting a mission, refreshing food/syrup, and opening the crafting log).
+pub const COSMIC_MISSION_BOARD_ARM_TTL_MS: u64 = 45_000;
 
 /// Inactivity timeout after which an open/completed Cosmic mission resets to `Idle` (25 minutes).
 pub const COSMIC_MISSION_IDLE_TIMEOUT_MS: u64 = 25 * 60 * 1_000;
@@ -590,7 +591,7 @@ pub struct CompletedCosmicMission {
 pub enum CosmicMissionState {
     #[default]
     Idle,
-    /// `WKSMission` board was seen opening and closing within the arming TTL (`18s`).
+    /// `WKSMission` board was seen opening and closing within the arming TTL (`45s`).
     ArmedFromMissionBoard { armed_at_ms: u64 },
     /// Certified clean-start Cosmic mission actively tracked across crafts.
     Active(ActiveCosmicMission),
@@ -947,9 +948,13 @@ impl CosmicMissionMachine {
         if has_intermediate && entry.role == CosmicRecipeRole::Final {
             return false;
         }
-        // Full crates & zero held outputs.
+        // Full crates & zero held outputs (supports recipes consuming >1 supply crate per craft).
         let expected_full = record.supply_count;
-        let full_crates = expected_full > 0 && obs.craftable_count == expected_full;
+        let full_crates = expected_full > 0
+            && (obs.craftable_count == expected_full
+                || obs.material_req_per_craft.is_some_and(|req| {
+                    req > 0 && obs.craftable_count.saturating_mul(req) == expected_full
+                }));
         let zero_held = obs.total_held() == 0;
         let duty_ok = match (record.duty_action_charges, obs.observed_duty_charges) {
             (0, _) => true,
@@ -998,6 +1003,16 @@ impl CosmicMissionMachine {
 
         // 1. Check if we are in Idle / Armed / Completed / Fallback: can this certify a Clean Start?
         let armed = self.is_armed_valid(now_ms);
+        let has_intermediate = record
+            .recipes
+            .iter()
+            .any(|r| r.role == CosmicRecipeRole::Intermediate);
+        let is_unstarted_chain_final = has_intermediate
+            && record
+                .recipe_entry(obs.recipe_id)
+                .is_some_and(|e| e.role == CosmicRecipeRole::Final)
+            && obs.craftable_count == 0
+            && obs.total_held() == 0;
         match &self.state {
             CosmicMissionState::Idle
             | CosmicMissionState::ArmedFromMissionBoard { .. }
@@ -1005,6 +1020,10 @@ impl CosmicMissionMachine {
             | CosmicMissionState::FallbackSingleCraft { .. } => {
                 if is_full_clean {
                     self.start_active_mission(record, db, now_ms);
+                } else if armed && is_unstarted_chain_final {
+                    // Player just accepted a 2-recipe chain mission and `WKSRecipeNotebook`
+                    // briefly highlighted the `Final` recipe (0 craftable, 0 held) before the
+                    // player clicks `Intermediate`. Preserve `ArmedFromMissionBoard`!
                 } else if armed {
                     // Armed from mission board, but notebook shows non-full / already held items -> fallback.
                     self.enter_fallback(

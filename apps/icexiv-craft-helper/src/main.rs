@@ -17666,8 +17666,8 @@ mod tests {
         assert!(p_fb.cosmic_mission_snapshot.directive.is_none());
 
         // 3. WKSMission board 2f open clears stale FallbackSingleCraft and immediately enters
-        //    ArmedFromMissionBoard(board_open=true), then 2f closed starts 45s countdown
-        //    (board_open=false) -> Step #1 enters Active!
+        //    ArmedFromMissionBoard(board_open=true), then 2f closed enters waiting-for-craft
+        //    ready state (board_open=false) -> Step #1 enters Active!
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_000);
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_200);
         assert_eq!(
@@ -18074,24 +18074,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("Armed strip must render 宇宙任务 badge ({theme_slug})"));
             let armed_msg = texts_armed
                 .iter()
-                .find(|t| t.text.contains("已就绪 · 等待开炉"))
+                .find(|t| t.text == "已就绪 · 等待开炉")
                 .unwrap_or_else(|| {
                     panic!("Armed strip must render 已就绪 · 等待开炉 ({theme_slug})")
                 });
-            let armed_rem = texts_armed
+            let armed_hint = texts_armed
                 .iter()
-                .find(|t| t.text.contains("剩余") && t.text.ends_with("s）"))
+                .find(|t| t.text == "打开宇宙制作笔记或直接开炉即可追踪")
                 .unwrap_or_else(|| {
-                    panic!("Armed strip must render countdown 剩余 Xs ({theme_slug})")
+                    panic!(
+                        "Armed strip must render 打开宇宙制作笔记或直接开炉即可追踪 ({theme_slug})"
+                    )
                 });
             let armed_cancel = texts_armed
                 .iter()
                 .find(|t| t.text == "取消")
                 .unwrap_or_else(|| panic!("Armed strip must render 取消 button ({theme_slug})"));
+            assert!(
+                !texts_armed.iter().any(|t| t.text.contains("剩余")),
+                "Armed(closed) strip must not display any countdown ({theme_slug})"
+            );
             let armed_ys = [
                 armed_tag.rect.center().y,
                 armed_msg.rect.center().y,
-                armed_rem.rect.center().y,
+                armed_hint.rect.center().y,
                 armed_cancel.rect.center().y,
             ];
             let armed_min_y = armed_ys.iter().copied().fold(f32::INFINITY, f32::min);
@@ -18101,9 +18107,12 @@ mod tests {
                 "Armed strip elements must align on one horizontal row ({theme_slug}): {armed_ys:?}"
             );
             assert!(
-                armed_cancel.rect.max.x <= 1180.0 && armed_rem.rect.max.x < armed_cancel.rect.min.x,
-                "Armed strip must not overlap or overflow ({theme_slug}): rem={:?} cancel={:?}",
-                armed_rem.rect,
+                armed_cancel.rect.max.x <= 1180.0
+                    && armed_msg.rect.max.x < armed_hint.rect.min.x
+                    && armed_hint.rect.max.x < armed_cancel.rect.min.x,
+                "Armed strip must not overlap or overflow ({theme_slug}): msg={:?} hint={:?} cancel={:?}",
+                armed_msg.rect,
+                armed_hint.rect,
                 armed_cancel.rect
             );
             if let Some(ref d) = out_dir {
@@ -18126,7 +18135,7 @@ mod tests {
     }
 
     #[test]
-    fn experimental_cosmic_mission_reopen_board_clears_stale_armed_ttl() {
+    fn experimental_cosmic_mission_armed_state_persists_without_ttl() {
         use craft_session::CosmicMissionState;
         use craft_sim::DoHJob;
         use runtime::LiveCopilotPipeline;
@@ -18135,7 +18144,7 @@ mod tests {
         let u1060_spec = craft_session::recipe_spec_from_id(37_520, &prof).expect("r37520");
         let mut pl = LiveCopilotPipeline::new(u1060_spec, 1);
 
-        // 1. Open (2f) immediately arms board_open=true (no TTL); Close (2f) starts 45s countdown.
+        // 1. Open (2f) immediately arms board_open=true; Close (2f) transitions to board_open=false.
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 1_000);
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 1_200);
         assert_eq!(
@@ -18155,35 +18164,54 @@ mod tests {
             }
         );
 
-        // 2. Re-open WKSMission (2f): transitions back to board_open=true immediately,
-        //    so keeping the board open past 45s never triggers a stale expiration.
-        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 2_000);
-        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 2_200);
+        // 2. Long idle tick while board_open=false MUST NOT expire ArmedFromMissionBoard.
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 1_600 + 30 * 60_000);
+        assert_eq!(
+            *pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard {
+                board_open: false,
+                armed_at_ms: 1_600,
+            }
+        );
+
+        // 3. Re-open WKSMission (2f): transitions back to board_open=true and also never expires.
+        let reopen_base = 1_600 + 30 * 60_000 + 1_000;
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, reopen_base);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, reopen_base + 200);
         assert!(pl.is_cosmic_mission_board_tracking_active());
         assert_eq!(
             *pl.cosmic_mission_machine().state(),
             CosmicMissionState::ArmedFromMissionBoard {
                 board_open: true,
-                armed_at_ms: 2_200,
+                armed_at_ms: reopen_base + 200,
             }
         );
-        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 55_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, reopen_base + 60 * 60_000);
         assert_eq!(
             *pl.cosmic_mission_machine().state(),
             CosmicMissionState::ArmedFromMissionBoard {
                 board_open: true,
-                armed_at_ms: 2_200,
+                armed_at_ms: reopen_base + 200,
             }
         );
 
-        // 3. Close again (2f) freshly arms a full 45s countdown from the new close timestamp.
-        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 60_000);
-        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 60_200);
+        // 4. Close again (2f) stays armed indefinitely in waiting-for-craft state.
+        let close2_base = reopen_base + 60 * 60_000 + 1_000;
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, close2_base);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, close2_base + 200);
         assert_eq!(
             *pl.cosmic_mission_machine().state(),
             CosmicMissionState::ArmedFromMissionBoard {
                 board_open: false,
-                armed_at_ms: 60_200,
+                armed_at_ms: close2_base + 200,
+            }
+        );
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, close2_base + 60 * 60_000);
+        assert_eq!(
+            *pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard {
+                board_open: false,
+                armed_at_ms: close2_base + 200,
             }
         );
     }

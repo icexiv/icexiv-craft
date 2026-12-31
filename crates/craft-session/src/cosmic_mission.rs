@@ -15,10 +15,6 @@ use crate::cosmic::{
 };
 use crate::recipe_db::RecipeDatabase;
 
-/// Armed window duration after observing `WKSMission` (mission board) open -> closed (45 seconds,
-/// comfortably covering accepting a mission, refreshing food/syrup, and opening the crafting log).
-pub const COSMIC_MISSION_BOARD_ARM_TTL_MS: u64 = 45_000;
-
 /// Inactivity timeout after which an open/completed Cosmic mission resets to `Idle` (25 minutes).
 pub const COSMIC_MISSION_IDLE_TIMEOUT_MS: u64 = 25 * 60 * 1_000;
 
@@ -591,8 +587,9 @@ pub struct CompletedCosmicMission {
 pub enum CosmicMissionState {
     #[default]
     Idle,
-    /// `WKSMission` board is currently open (`board_open: true`, no TTL expiry) or was recently
-    /// closed (`board_open: false`, armed for the 45s fresh-start TTL window).
+    /// `WKSMission` board is currently open (`board_open: true`) or was closed (`board_open: false`).
+    /// Remains armed indefinitely until a Cosmic craft opens (`CraftOpened` / `NotebookObserved`),
+    /// a non-Cosmic craft opens, the mission machine is reset, or the user clicks cancel.
     ArmedFromMissionBoard { board_open: bool, armed_at_ms: u64 },
     /// Certified clean-start Cosmic mission actively tracked across crafts.
     Active(ActiveCosmicMission),
@@ -615,22 +612,6 @@ impl CosmicMissionState {
                 | Self::FallbackSingleCraft { .. }
                 | Self::Completed(_)
         )
-    }
-
-    /// Remaining seconds in the post-close `ArmedFromMissionBoard` fresh-start countdown at
-    /// `now_ms`, or `None` when not armed or while `WKSMission` is still open (`board_open == true`).
-    pub fn armed_remaining_secs(&self, now_ms: u64) -> Option<u64> {
-        match self {
-            Self::ArmedFromMissionBoard {
-                board_open: false,
-                armed_at_ms,
-            } => {
-                let elapsed = now_ms.saturating_sub(*armed_at_ms);
-                let rem_ms = COSMIC_MISSION_BOARD_ARM_TTL_MS.saturating_sub(elapsed);
-                Some(rem_ms.div_ceil(1_000))
-            }
-            _ => None,
-        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -692,7 +673,7 @@ pub enum CosmicMissionInput {
     /// 2-frame debounced `WKSMission` (mission board) is confirmed open.
     /// Immediately enters `ArmedFromMissionBoard { board_open: true, armed_at_ms: now_ms }`
     /// from `Idle`, `ArmedFromMissionBoard`, `FallbackSingleCraft`, or `Completed` (clearing
-    /// any stale banner with no TTL expiry while open), while leaving `Active` untouched.
+    /// any stale banner), while leaving `Active` untouched.
     MissionBoardOpened { now_ms: u64 },
     /// 2-frame debounced `WKSMission` (mission board) transitioned from open -> closed.
     MissionBoardClosed { now_ms: u64 },
@@ -739,7 +720,8 @@ pub enum CosmicMissionInput {
     },
     /// Player started a non-Cosmic craft.
     NonCosmicCraftOpened { now_ms: u64 },
-    /// Periodic wall-clock tick to expire armed TTL or long idle sessions.
+    /// Periodic wall-clock tick to expire long idle active/completed sessions (does not expire
+    /// `ArmedFromMissionBoard`).
     Tick { now_ms: u64 },
     /// User clicked「结束本轮」in the Cosmic Mission strip.
     ManualFinish { now_ms: u64 },
@@ -822,27 +804,12 @@ impl CosmicMissionMachine {
         }
     }
 
-    fn is_armed_valid(&self, now_ms: u64) -> bool {
-        match self.state {
-            CosmicMissionState::ArmedFromMissionBoard {
-                board_open: true, ..
-            } => true,
-            CosmicMissionState::ArmedFromMissionBoard {
-                board_open: false,
-                armed_at_ms,
-            } => now_ms.saturating_sub(armed_at_ms) <= COSMIC_MISSION_BOARD_ARM_TTL_MS,
-            _ => false,
-        }
+    fn is_armed(&self) -> bool {
+        matches!(self.state, CosmicMissionState::ArmedFromMissionBoard { .. })
     }
 
     fn expire_stale_state(&mut self, now_ms: u64) {
         match &self.state {
-            CosmicMissionState::ArmedFromMissionBoard {
-                board_open: false,
-                armed_at_ms,
-            } if now_ms.saturating_sub(*armed_at_ms) > COSMIC_MISSION_BOARD_ARM_TTL_MS => {
-                self.state = CosmicMissionState::Idle;
-            }
             CosmicMissionState::Active(m)
                 if m.active_craft.is_none()
                     && now_ms.saturating_sub(m.last_activity_ms)
@@ -1048,7 +1015,7 @@ impl CosmicMissionMachine {
         let is_full_clean = Self::is_clean_full_start_notebook(record, &obs);
 
         // 1. Check if we are in Idle / Armed / Completed / Fallback: can this certify a Clean Start?
-        let armed = self.is_armed_valid(now_ms);
+        let armed = self.is_armed();
         let has_intermediate = record
             .recipes
             .iter()
@@ -1251,7 +1218,7 @@ impl CosmicMissionMachine {
             return;
         };
 
-        let armed = self.is_armed_valid(now_ms);
+        let armed = self.is_armed();
         let has_chain = record
             .recipes
             .iter()

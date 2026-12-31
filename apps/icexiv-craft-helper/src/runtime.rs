@@ -745,7 +745,7 @@ impl LiveCopilotPipeline {
             .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
         tracing::info!(
             trigger = "craft_opened_while_board_open",
-            "WKSMission board closed; armed fresh-start window"
+            "WKSMission board closed; armed ready state"
         );
         true
     }
@@ -813,16 +813,12 @@ impl LiveCopilotPipeline {
                 craft_session::CosmicMissionState::Idle => {
                     self.cosmic_mission
                         .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
-                    tracing::info!(
-                        "WKSMission board confirmed open; armed ready state (no TTL while open)"
-                    );
+                    tracing::info!("WKSMission board confirmed open; armed ready state");
                 }
                 craft_session::CosmicMissionState::ArmedFromMissionBoard { .. } => {
                     self.cosmic_mission
                         .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
-                    tracing::info!(
-                        "WKSMission board reopened while armed; refreshed ready state without TTL"
-                    );
+                    tracing::info!("WKSMission board reopened while armed; refreshed ready state");
                 }
                 craft_session::CosmicMissionState::FallbackSingleCraft {
                     mission_id,
@@ -862,7 +858,7 @@ impl LiveCopilotPipeline {
                     .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
                 tracing::info!(
                     trigger = "board_closed_debounce",
-                    "WKSMission board closed; armed 45s fresh-start countdown"
+                    "WKSMission board closed; armed waiting-for-craft ready state"
                 );
             }
         }
@@ -947,20 +943,8 @@ impl LiveCopilotPipeline {
             self.last_cosmic_notebook_log_state = CosmicNotebookLogState::Absent;
         }
 
-        let prev_armed = matches!(
-            self.cosmic_mission.state(),
-            craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
-        );
         self.cosmic_mission
             .handle_input(CosmicMissionInput::Tick { now_ms }, &db);
-        if prev_armed
-            && matches!(
-                self.cosmic_mission.state(),
-                craft_session::CosmicMissionState::Idle
-            )
-        {
-            tracing::info!("WKSMission armed fresh-start window expired back to Idle");
-        }
         notebook_resolution_tag
     }
 

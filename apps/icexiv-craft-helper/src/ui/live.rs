@@ -157,9 +157,6 @@ fn cosmic_mission_strip_card(
 
             match &snap.state {
                 CosmicMissionState::ArmedFromMissionBoard { board_open, .. } => {
-                    let rem_secs = snap
-                        .state
-                        .armed_remaining_secs(telemetry::unix_timestamp_ms());
                     ui.allocate_ui_with_layout(
                         egui::vec2(inner_w, STRIP_INNER_H),
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -222,7 +219,6 @@ fn cosmic_mission_strip_card(
                                             "已识别「探索任务」面板打开，接取任务并开炉后将自动开启整场宇宙任务追踪",
                                         );
                                     } else {
-                                        let secs = rem_secs.unwrap_or(0);
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new("已就绪 · 等待开炉")
@@ -231,18 +227,9 @@ fn cosmic_mission_strip_card(
                                                     .color(p.text),
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("（剩余 {secs}s）"))
-                                                    .size(11.5)
-                                                    .monospace()
-                                                    .color(p.text_muted),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
                                         )
                                         .on_hover_text(
-                                            "已识别「探索任务」面板关闭，在倒计时内开炉将自动开启整场宇宙任务追踪",
+                                            "已识别「探索任务」面板关闭，打开宇宙制作笔记或直接开炉后将自动开启整场宇宙任务追踪",
                                         );
                                     }
                                 },

@@ -164,15 +164,19 @@ fn print_usage() {
 
   icexiv-craft-rl train-v2-afterstate [options]
     Single-stage pure-CPU 1-ply exact Bellman + TD(lambda) AVI trainer for v2-afterstate NNUE
-    (367 -> 256 -> 32 -> 32 -> 2, zero-leakage curriculum_v1).
-    --activation <relu|screlu>  Hidden activation (relu = Exp B1, screlu = Exp B2, default: relu)
+    (v2.1: 296 -> 256 -> 64 -> 32 -> 2; v2.0 compat: 367 -> 256 -> 32 -> 32 -> 2).
+    --activation <relu|screlu|leaky-relu>  Hidden activation (default: relu)
+    --feature-version <v2.0|v2.1>          Feature layout version (default: v2.1)
+    --h2 <32|64>            Second hidden layer width, multiple of 8 in 16..=128 (default: 64)
     --rounds <N>            Total AVI rounds (default: 200)
+    --warmup-rounds <N>     Linear LR warmup rounds (default: 100)
     --episodes-per-round <N> Self-play episodes per round (default: 256)
-    --sgd-steps <N>         Adam SGD steps per round (default: 64)
+    --sgd-steps <N>         AdamW SGD steps per round (default: 64)
     --batch-size <N>        Minibatch size (default: 256)
     --buffer-size <N>       Ring replay buffer capacity (default: 200000)
-    --lr-start <F>          Initial learning rate (default: 1.5e-3)
+    --lr-start <F>          Initial learning rate after warmup (default: 1.5e-3)
     --lr-end <F>            Final exponential-decay learning rate (default: 1e-4)
+    --weight-decay <F>      Decoupled AdamW weight decay on weights (default: 1e-4)
     --lambda-start <F>      Initial TD(lambda) (default: 0.95)
     --lambda-end <F>        Final TD(lambda) (default: 0.70)
     --eps-start <F>         Initial epsilon-greedy exploration (default: 0.20)
@@ -1101,6 +1105,32 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
             "--activation" => {
                 cfg.activation = AfterstateActivation::parse(next_val(args, &mut i, key)?)?;
             }
+            "--feature-version" | "--feat-ver" => {
+                cfg.feature_version =
+                    craft_rl::AfterstateFeatureVersion::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--h2" | "--h2-dim" => {
+                let h2: usize = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                if !(16..=craft_rl::NNUE_MAX_H2_DIM).contains(&h2) || !h2.is_multiple_of(8) {
+                    return Err(format!(
+                        "--h2 must be a multiple of 8 in 16..={}, got {h2}",
+                        craft_rl::NNUE_MAX_H2_DIM
+                    ));
+                }
+                cfg.h2_dim = h2;
+            }
+            "--warmup-rounds" => {
+                cfg.warmup_rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "--weight-decay" | "--wd" => {
+                cfg.weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+            }
             "--rounds" => {
                 cfg.rounds = next_val(args, &mut i, key)?
                     .parse()
@@ -1183,9 +1213,13 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     println!(
-        "train-v2-afterstate: act={} rounds={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} lam={:.2}->{:.2} out={}",
+        "train-v2-afterstate: feat={} ({}d) h2={} act={} rounds={} warmup={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} wd={:.1e} lam={:.2}->{:.2} out={}",
+        cfg.feature_version.name(),
+        cfg.feature_version.feature_dim(),
+        cfg.h2_dim,
         cfg.activation.name(),
         cfg.rounds,
+        cfg.warmup_rounds,
         cfg.episodes_per_round,
         cfg.sgd_steps_per_round,
         cfg.batch_size,
@@ -1193,6 +1227,7 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
         cfg.num_threads,
         cfg.lr_start,
         cfg.lr_end,
+        cfg.weight_decay,
         cfg.lambda_start,
         cfg.lambda_end,
         cfg.output_path.display(),

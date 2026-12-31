@@ -3,13 +3,17 @@
 use std::collections::HashMap;
 
 use craft_rl::{
-    AFTERSTATE_FEATURE_DIM, AXV2_MAGIC, AfterstateActivation, AfterstateBranch, AfterstateNnue,
-    AfterstateNnueGrads, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
-    AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
-    HARD_THRESHOLD_COMPLETION_EPS, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES, NNUE_PARAM_COUNT,
-    NextOrbMode, OFF_DYN_SENTINELS, PESSIMISTIC_VALUE_BIAS, SparseFeature, StaticHiddenAcc,
-    UNLOCK_LEVEL_MANIP_INDEX, apply_zero_step_free_action, encode_afterstate_dense,
-    encode_afterstate_dynamic, eval_action_1ply, expand_action_afterstates_into,
+    AFTERSTATE_FEATURE_DIM, AFTERSTATE_FEATURE_DIM_V21, AXV2_FORMAT_VERSION,
+    AXV2_FORMAT_VERSION_V21, AXV2_MAGIC, AfterstateActivation, AfterstateBranch,
+    AfterstateFeatureVersion, AfterstateNnue, AfterstateNnueGrads, AfterstateSearchConfig,
+    AfterstateSearchMode, AfterstateSolver, AfterstateStaticContext, AfterstateV2,
+    BROKEN_TERMINAL_PENALTY_SECONDS, HARD_THRESHOLD_COMPLETION_EPS, INITIAL_SECONDS_BIAS,
+    NNUE_FP32_BYTES, NNUE_FP32_BYTES_V21, NNUE_H2_DIM_V21, NNUE_PARAM_COUNT, NNUE_PARAM_COUNT_V21,
+    NextOrbMode, OFF_DYN_SENTINELS, OFF_V21_G9_FINISH, OFF_V21_G10_QUALITY_UB,
+    OFF_V21_G11_PREVIEWS, OFF_V21_HQ_ECONOMY, OFF_V21_STEP_CLOCK, PESSIMISTIC_VALUE_BIAS,
+    SparseFeature, StaticHiddenAcc, UNLOCK_LEVEL_MANIP_INDEX, apply_zero_step_free_action,
+    encode_afterstate_dense, encode_afterstate_dense_v21, encode_afterstate_dynamic,
+    encode_afterstate_dynamic_v21, eval_action_1ply, expand_action_afterstates_into,
     filter_legal_actions_into, hard_threshold_required_quality, is_dominated_rl_action,
     is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
     is_zero_step_free_action,
@@ -1009,5 +1013,221 @@ fn test_p0_max_steps_hard_truncation_blocks_observe_loop() {
             mode,
             out.action
         );
+    }
+}
+
+#[test]
+fn test_p1_v21_sparse_vs_dense_parity_and_analytic_features() {
+    assert_eq!(AFTERSTATE_FEATURE_DIM_V21, 296);
+    assert_eq!(NNUE_PARAM_COUNT_V21, 94_626);
+    assert!(
+        NNUE_FP32_BYTES_V21 < 400 * 1024,
+        "v2.1 296->256->64->32->2 must stay comfortably inside 512 KiB L2, got {} bytes",
+        NNUE_FP32_BYTES_V21
+    );
+
+    let specs = [make_expert_11state_spec(), make_standard_markov_spec()];
+    for act in [
+        AfterstateActivation::Relu,
+        AfterstateActivation::Screlu,
+        AfterstateActivation::LeakyRelu,
+    ] {
+        let model = AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, act, 7777);
+        assert_eq!(model.feature_version, AfterstateFeatureVersion::V2_1);
+        assert_eq!(model.in_dim, AFTERSTATE_FEATURE_DIM_V21);
+        assert_eq!(model.h2_dim, 64);
+
+        for spec in &specs {
+            let ctx = AfterstateStaticContext::from_spec(spec, 0.35, false);
+            let static_acc = model.prepare_static(&ctx);
+
+            let mut st = ExpertState::initial(spec);
+            st.step = 25;
+            st.durability = 35;
+            st.cp = 340;
+            st.progress = spec.max_progress / 2;
+            st.quality = spec.max_quality * 2 / 3;
+            st.buffs.inner_quiet = 7;
+            st.buffs.great_strides = 2;
+            st.buffs.innovation = 3;
+            st.buffs.veneration = 2;
+
+            let asv = AfterstateV2 {
+                state: st,
+                next_orb_mode: NextOrbMode::ForcedGood,
+            };
+            let dyn_f = encode_afterstate_dynamic_v21(&asv, spec, &ctx, None, 85);
+            let dense = encode_afterstate_dense_v21(&asv, spec, &ctx, None, 85);
+
+            // Verify P1 high-leverage features are populated and finite
+            for &v in &dense {
+                assert!(v.is_finite());
+            }
+            assert!((dense[OFF_V21_STEP_CLOCK] - 25.0 / 85.0).abs() < 1e-5);
+            assert!(dense[OFF_V21_STEP_CLOCK + 1] > 0.0);
+            assert!(dense[OFF_V21_HQ_ECONOMY] > 0.0); // ff14_hq_prob
+            assert!(dense[OFF_V21_HQ_ECONOMY + 2] > 0.0); // cp_per_rem_work
+            assert!(dense[OFF_V21_HQ_ECONOMY + 3] > 0.0); // missing_dur
+            assert!(dense[OFF_V21_G9_FINISH] > 0.0); // can_finish_ub
+            assert!(dense[OFF_V21_G10_QUALITY_UB] > 0.0); // q_ub_white ratio
+            assert!(dense[OFF_V21_G10_QUALITY_UB + 5] > 0.0); // byregot_now
+            assert!(dense[OFF_V21_G11_PREVIEWS] > 0.0); // BasicSynthesis preview
+            assert!(dense[OFF_V21_G11_PREVIEWS + 8] > 0.0); // Byregot ratio preview
+            assert!(dense[OFF_V21_G11_PREVIEWS + 9] > 0.0); // best_repair preview
+
+            let out_sparse = model.eval_sparse(&static_acc, &dyn_f);
+            let out_dense = model.eval_dense(&dense);
+            assert!(
+                (out_sparse.raw_v_logit - out_dense.raw_v_logit).abs() < 1e-5,
+                "v2.1 {:?} sparse vs dense v_logit diff: {} vs {}",
+                act,
+                out_sparse.raw_v_logit,
+                out_dense.raw_v_logit
+            );
+            assert!(
+                (out_sparse.raw_s_norm - out_dense.raw_s_norm).abs() < 1e-5,
+                "v2.1 {:?} sparse vs dense s_norm diff: {} vs {}",
+                act,
+                out_sparse.raw_s_norm,
+                out_dense.raw_s_norm
+            );
+        }
+    }
+}
+
+#[test]
+fn test_p1_leaky_relu_h2_64_backward_finite_diff_gradients() {
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.4, false);
+    let mut st = ExpertState::initial(&spec);
+    st.step = 12;
+    st.durability = 40;
+    st.cp = 420;
+    st.progress = 2400;
+    st.quality = 6200;
+    st.buffs.inner_quiet = 5;
+    st.buffs.innovation = 2;
+    let asv = AfterstateV2 {
+        state: st,
+        next_orb_mode: NextOrbMode::FreshStatic,
+    };
+    let dyn_f = encode_afterstate_dynamic_v21(&asv, &spec, &ctx, None, 85);
+    let mut sparse = Vec::new();
+    sparse.extend_from_slice(ctx.static_features.as_slice());
+    sparse.extend_from_slice(dyn_f.as_slice());
+
+    let mut model =
+        AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, AfterstateActivation::LeakyRelu, 20261231);
+    let target_v = 0.72f32;
+    let target_s = 58.0f32;
+
+    let cache = model.forward_train_sparse(&sparse);
+    let (_, _, _, d_o0, d_o1) =
+        AfterstateNnue::compute_avi_loss_and_grad(cache.out, target_v, target_s);
+    let mut grads = AfterstateNnueGrads::zeros_for_model(&model);
+    model.backward_accumulate_sparse(&sparse, &cache, d_o0, d_o1, &mut grads);
+
+    let eps = 2e-3f32;
+    let eval_loss = |m: &AfterstateNnue| -> f32 {
+        let c = m.forward_train_sparse(&sparse);
+        AfterstateNnue::compute_avi_loss_and_grad(c.out, target_v, target_s).0
+    };
+
+    // Spot-check finite differences across all 8 parameter tensors (including negative pre-activations!)
+    let active_idx = usize::from(sparse[0].idx);
+    for &(label, analytic, mut_ref_kind, idx) in &[
+        (
+            "w1",
+            grads.w1[active_idx * 256 + 7],
+            0usize,
+            active_idx * 256 + 7,
+        ),
+        ("b1", grads.b1[13], 1, 13),
+        ("w2", grads.w2[5 * 64 + 41], 2, 5 * 64 + 41),
+        ("b2", grads.b2[41], 3, 41),
+        ("w3", grads.w3[41 * 32 + 9], 4, 41 * 32 + 9),
+        ("b3", grads.b3[9], 5, 9),
+        ("w4", grads.w4[9 * 2], 6, 9 * 2),
+        ("b4_v", grads.b4[0], 7, 0),
+        ("b4_s", grads.b4[1], 7, 1),
+    ] {
+        let get_mut = |m: &mut AfterstateNnue| -> &mut f32 {
+            match mut_ref_kind {
+                0 => &mut m.w1[idx],
+                1 => &mut m.b1[idx],
+                2 => &mut m.w2[idx],
+                3 => &mut m.b2[idx],
+                4 => &mut m.w3[idx],
+                5 => &mut m.b3[idx],
+                6 => &mut m.w4[idx],
+                _ => &mut m.b4[idx],
+            }
+        };
+        let orig = *get_mut(&mut model);
+        *get_mut(&mut model) = orig + eps;
+        let lp = eval_loss(&model);
+        *get_mut(&mut model) = orig - eps;
+        let lm = eval_loss(&model);
+        *get_mut(&mut model) = orig;
+        let fd = (lp - lm) / (2.0 * eps);
+        let diff = (analytic - fd).abs();
+        let tol = 3e-3 + 2e-2 * analytic.abs().max(fd.abs());
+        assert!(
+            diff <= tol,
+            "LeakyRelu h2=64 grad mismatch on {label}: analytic={analytic} fd={fd} diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn test_p1_axv2_v20_and_v21_coexistence_roundtrip() {
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.38, false);
+    let st = ExpertState::initial(&spec);
+
+    // 1. Legacy v2.0 (367d / h2=32 / Relu) -> writes AXV2 v1 header and reloads cleanly
+    let m20 = AfterstateNnue::new_random(AfterstateActivation::Relu, 111);
+    let bytes20 = m20.to_bytes().expect("serialize v2.0");
+    assert_eq!(
+        u32::from_le_bytes([bytes20[4], bytes20[5], bytes20[6], bytes20[7]]),
+        AXV2_FORMAT_VERSION
+    );
+    let r20 = AfterstateNnue::from_bytes(&bytes20).expect("deserialize v2.0");
+    assert_eq!(r20.feature_version, AfterstateFeatureVersion::V2_0);
+    assert_eq!(r20.in_dim, AFTERSTATE_FEATURE_DIM);
+    assert_eq!(r20.h2_dim, 32);
+    assert_eq!(r20.activation, AfterstateActivation::Relu);
+
+    // 2. New v2.1 (296d / h2=64 / LeakyRelu) -> writes AXV2 v2 header and reloads cleanly
+    let m21 = AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, AfterstateActivation::LeakyRelu, 222);
+    let bytes21 = m21.to_bytes().expect("serialize v2.1");
+    assert_eq!(
+        u32::from_le_bytes([bytes21[4], bytes21[5], bytes21[6], bytes21[7]]),
+        AXV2_FORMAT_VERSION_V21
+    );
+    let r21 = AfterstateNnue::from_bytes(&bytes21).expect("deserialize v2.1");
+    assert_eq!(r21.feature_version, AfterstateFeatureVersion::V2_1);
+    assert_eq!(r21.in_dim, AFTERSTATE_FEATURE_DIM_V21);
+    assert_eq!(r21.h2_dim, 64);
+    assert_eq!(r21.activation, AfterstateActivation::LeakyRelu);
+
+    // 3. Both v2.0 and v2.1 run seamlessly through AfterstateSolver (Expectimax & B-Deep)
+    for model in [&r20, &r21] {
+        let acc = model.prepare_static(&ctx);
+        for mode in [
+            AfterstateSearchMode::Expectimax,
+            AfterstateSearchMode::AfterstateDeep,
+        ] {
+            let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+                mode,
+                budget_ms: 4,
+                width: 8,
+                deep_max_iters: Some(16),
+                ..AfterstateSearchConfig::default()
+            });
+            let out = solver.solve(model, &st, &spec, &ctx, &acc);
+            assert!(ExpertSim::is_legal(&st, &spec, out.action));
+            assert!(out.v_craft.is_finite() && out.seconds.is_finite());
+        }
     }
 }

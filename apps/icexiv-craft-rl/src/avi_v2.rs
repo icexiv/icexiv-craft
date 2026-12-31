@@ -20,11 +20,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use craft_rl::{
-    AfterstateActivation, AfterstateBranch, AfterstateNnue, AfterstateNnueGrads,
-    AfterstateStaticContext, AfterstateV2, NNUE_H1_DIM, NNUE_H2_DIM, NNUE_H3_DIM, NNUE_IN_DIM,
-    NNUE_OUT_DIM, SparseFeature, apply_zero_step_free_action, encode_afterstate_dynamic,
-    eval_action_1ply, eval_state_1ply_best, expand_action_afterstates_into,
-    filter_legal_actions_into, is_zero_step_free_action, speed_pref_to_lambda,
+    AfterstateActivation, AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue,
+    AfterstateNnueGrads, AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
+    NNUE_H1_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_OUT_DIM, SparseFeature,
+    apply_zero_step_free_action, encode_afterstate_dynamic_versioned,
+    eval_action_1ply_with_max_steps, eval_state_1ply_best_with_max_steps,
+    expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
+    speed_pref_to_lambda,
 };
 use craft_sim::{
     EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState, unified_terminal_reward,
@@ -43,13 +45,17 @@ use crate::universal::perturb_conditions_dirichlet;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AviTrainConfig {
     pub activation: AfterstateActivation,
+    pub feature_version: AfterstateFeatureVersion,
+    pub h2_dim: usize,
     pub rounds: usize,
+    pub warmup_rounds: usize,
     pub episodes_per_round: usize,
     pub sgd_steps_per_round: usize,
     pub batch_size: usize,
     pub buffer_capacity: usize,
     pub lr_start: f32,
     pub lr_end: f32,
+    pub weight_decay: f32,
     pub lambda_start: f32,
     pub lambda_end: f32,
     pub eps_start: f32,
@@ -70,13 +76,17 @@ impl Default for AviTrainConfig {
     fn default() -> Self {
         Self {
             activation: AfterstateActivation::Relu,
+            feature_version: AfterstateFeatureVersion::V2_1,
+            h2_dim: NNUE_H2_DIM_V21,
             rounds: 200,
+            warmup_rounds: 100,
             episodes_per_round: 256,
             sgd_steps_per_round: 64,
             batch_size: 256,
             buffer_capacity: 200_000,
             lr_start: 1.5e-3,
             lr_end: 1.0e-4,
+            weight_decay: 1.0e-4,
             lambda_start: 0.95,
             lambda_end: 0.70,
             eps_start: 0.20,
@@ -172,8 +182,8 @@ struct AdamState {
     v_b1: [f32; NNUE_H1_DIM],
     m_w2: Vec<f32>,
     v_w2: Vec<f32>,
-    m_b2: [f32; NNUE_H2_DIM],
-    v_b2: [f32; NNUE_H2_DIM],
+    m_b2: Vec<f32>,
+    v_b2: Vec<f32>,
     m_w3: Vec<f32>,
     v_w3: Vec<f32>,
     m_b3: [f32; NNUE_H3_DIM],
@@ -185,19 +195,21 @@ struct AdamState {
 }
 
 impl AdamState {
-    fn new() -> Self {
+    fn new_for_model(model: &AfterstateNnue) -> Self {
+        let in_dim = model.in_dim;
+        let h2_dim = model.h2_dim;
         Self {
             t: 0,
-            m_w1: vec![0.0; NNUE_IN_DIM * NNUE_H1_DIM],
-            v_w1: vec![0.0; NNUE_IN_DIM * NNUE_H1_DIM],
+            m_w1: vec![0.0; in_dim * NNUE_H1_DIM],
+            v_w1: vec![0.0; in_dim * NNUE_H1_DIM],
             m_b1: [0.0; NNUE_H1_DIM],
             v_b1: [0.0; NNUE_H1_DIM],
-            m_w2: vec![0.0; NNUE_H1_DIM * NNUE_H2_DIM],
-            v_w2: vec![0.0; NNUE_H1_DIM * NNUE_H2_DIM],
-            m_b2: [0.0; NNUE_H2_DIM],
-            v_b2: [0.0; NNUE_H2_DIM],
-            m_w3: vec![0.0; NNUE_H2_DIM * NNUE_H3_DIM],
-            v_w3: vec![0.0; NNUE_H2_DIM * NNUE_H3_DIM],
+            m_w2: vec![0.0; NNUE_H1_DIM * h2_dim],
+            v_w2: vec![0.0; NNUE_H1_DIM * h2_dim],
+            m_b2: vec![0.0; h2_dim],
+            v_b2: vec![0.0; h2_dim],
+            m_w3: vec![0.0; h2_dim * NNUE_H3_DIM],
+            v_w3: vec![0.0; h2_dim * NNUE_H3_DIM],
             m_b3: [0.0; NNUE_H3_DIM],
             v_b3: [0.0; NNUE_H3_DIM],
             m_w4: [0.0; NNUE_H3_DIM * NNUE_OUT_DIM],
@@ -207,7 +219,13 @@ impl AdamState {
         }
     }
 
-    fn step(&mut self, model: &mut AfterstateNnue, grads: &AfterstateNnueGrads, lr: f32) {
+    fn step(
+        &mut self,
+        model: &mut AfterstateNnue,
+        grads: &AfterstateNnueGrads,
+        lr: f32,
+        weight_decay: f32,
+    ) {
         const BETA1: f32 = 0.9;
         const BETA2: f32 = 0.999;
         const EPS: f32 = 1e-8;
@@ -215,26 +233,81 @@ impl AdamState {
         let bc1 = 1.0 - BETA1.powi(self.t as i32);
         let bc2 = 1.0 - BETA2.powi(self.t as i32);
         let step_size = lr * bc2.sqrt() / bc1;
-
-        let update_slice = |p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32]| {
-            for i in 0..p.len() {
-                let gi = g[i];
-                let mi = BETA1 * m[i] + (1.0 - BETA1) * gi;
-                let vi = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
-                m[i] = mi;
-                v[i] = vi;
-                p[i] -= step_size * mi / (vi.sqrt() + EPS);
-            }
+        let wd_scale = if weight_decay > 0.0 {
+            1.0 - lr * weight_decay
+        } else {
+            1.0
         };
 
-        update_slice(&mut model.w1, &grads.w1, &mut self.m_w1, &mut self.v_w1);
-        update_slice(&mut model.b1, &grads.b1, &mut self.m_b1, &mut self.v_b1);
-        update_slice(&mut model.w2, &grads.w2, &mut self.m_w2, &mut self.v_w2);
-        update_slice(&mut model.b2, &grads.b2, &mut self.m_b2, &mut self.v_b2);
-        update_slice(&mut model.w3, &grads.w3, &mut self.m_w3, &mut self.v_w3);
-        update_slice(&mut model.b3, &grads.b3, &mut self.m_b3, &mut self.v_b3);
-        update_slice(&mut model.w4, &grads.w4, &mut self.m_w4, &mut self.v_w4);
-        update_slice(&mut model.b4, &grads.b4, &mut self.m_b4, &mut self.v_b4);
+        let update_slice =
+            |p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], apply_wd: bool| {
+                for i in 0..p.len() {
+                    let gi = g[i];
+                    let mi = BETA1 * m[i] + (1.0 - BETA1) * gi;
+                    let vi = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
+                    m[i] = mi;
+                    v[i] = vi;
+                    let base = if apply_wd { p[i] * wd_scale } else { p[i] };
+                    p[i] = base - step_size * mi / (vi.sqrt() + EPS);
+                }
+            };
+
+        update_slice(
+            &mut model.w1,
+            &grads.w1,
+            &mut self.m_w1,
+            &mut self.v_w1,
+            true,
+        );
+        update_slice(
+            &mut model.b1,
+            &grads.b1,
+            &mut self.m_b1,
+            &mut self.v_b1,
+            false,
+        );
+        update_slice(
+            &mut model.w2,
+            &grads.w2,
+            &mut self.m_w2,
+            &mut self.v_w2,
+            true,
+        );
+        update_slice(
+            &mut model.b2,
+            &grads.b2,
+            &mut self.m_b2,
+            &mut self.v_b2,
+            false,
+        );
+        update_slice(
+            &mut model.w3,
+            &grads.w3,
+            &mut self.m_w3,
+            &mut self.v_w3,
+            true,
+        );
+        update_slice(
+            &mut model.b3,
+            &grads.b3,
+            &mut self.m_b3,
+            &mut self.v_b3,
+            false,
+        );
+        update_slice(
+            &mut model.w4,
+            &grads.w4,
+            &mut self.m_w4,
+            &mut self.v_w4,
+            true,
+        );
+        update_slice(
+            &mut model.b4,
+            &grads.b4,
+            &mut self.m_b4,
+            &mut self.v_b4,
+            false,
+        );
     }
 }
 
@@ -293,6 +366,7 @@ fn sample_avi_task(
     let mut t2 = sample_curriculum_v1_task(rng);
     maybe_perturb_task(&mut t2, cfg.perturb_prob, rng);
 
+    let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
     let score_task = |t: &CurriculumTaskV1| -> f32 {
         let ctx = AfterstateStaticContext::new(
             &t.spec,
@@ -305,7 +379,7 @@ fn sample_avi_task(
         let st = ExpertState::initial(&t.spec);
         let sec_cost = speed_pref_to_lambda(t.step_cost_u) / 2.5;
         let mut leaves = 0u64;
-        let (_, vp) = eval_state_1ply_best(
+        let (_, vp) = eval_state_1ply_best_with_max_steps(
             model,
             &acc,
             &st,
@@ -314,10 +388,13 @@ fn sample_avi_task(
             sec_cost,
             t.horizon_limit,
             0,
+            max_steps_u16,
             &mut leaves,
         );
         let v = vp.v_craft.clamp(0.0, 1.0);
-        v * (1.0 - v)
+        // Lower-bound exploration floor: prevents collapsed hard recipes (v ≈ 0) from starving
+        // under pure v*(1-v), while keeping mastered trivial recipes (v > 0.95) de-prioritized.
+        v.max(0.12) * (1.0 - v)
     };
 
     if score_task(&t2) > score_task(&t1) {
@@ -376,12 +453,21 @@ fn generate_random_start_state(
 
 #[inline]
 fn combine_sparse(
+    feature_version: AfterstateFeatureVersion,
     ctx: &AfterstateStaticContext,
     afterstate: &AfterstateV2,
     spec: &craft_sim::ExpertRecipeSpec,
     horizon_rem: Option<u16>,
+    max_steps: u16,
 ) -> Vec<SparseFeature> {
-    let dyn_f = encode_afterstate_dynamic(afterstate, spec, ctx, horizon_rem);
+    let dyn_f = encode_afterstate_dynamic_versioned(
+        feature_version,
+        afterstate,
+        spec,
+        ctx,
+        horizon_rem,
+        max_steps,
+    );
     let st_s = ctx.static_features.as_slice();
     let dy_s = dyn_f.as_slice();
     let mut out = Vec::with_capacity(st_s.len() + dy_s.len());
@@ -429,6 +515,7 @@ fn run_avi_episode(
     let mut zero_streak = 0u8;
     let mut leaf_evals = 0u64;
     let mut truncated = false;
+    let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
 
     while !state.is_terminal(spec) {
         if h_rem == Some(0) || steps >= cfg.max_steps {
@@ -436,6 +523,9 @@ fn run_avi_episode(
             break;
         }
 
+        // filter_legal_actions_into enforces P0/P1 hazard & dominated-action guardrails
+        // (is_instant_break, is_rng_lethal_gamble, is_unsafe_low_dur_gamble, is_dominated_rl_action)
+        // so 1-ply self-play trajectories never pollute the replay buffer with suicide lines.
         let n = filter_legal_actions_into(&state, spec, &ctx, h_rem, false, &mut actions);
         if n == 0 {
             truncated = true;
@@ -458,7 +548,7 @@ fn run_avi_episode(
             }
             valid_cands[valid_len] = a;
             valid_len += 1;
-            let vp = eval_action_1ply(
+            let vp = eval_action_1ply_with_max_steps(
                 model,
                 &static_acc,
                 &state,
@@ -468,6 +558,7 @@ fn run_avi_episode(
                 sec_cost,
                 h_rem,
                 zero_streak,
+                max_steps_u16,
                 &mut leaf_evals,
             );
             let sc = vp.score(sec_cost);
@@ -550,11 +641,18 @@ fn run_avi_episode(
                 break;
             }
             AfterstateBranch::NonTerminal { afterstate, .. } => {
-                let feats = combine_sparse(&ctx, &afterstate, spec, h_rem);
+                let feats = combine_sparse(
+                    model.feature_version,
+                    &ctx,
+                    &afterstate,
+                    spec,
+                    h_rem,
+                    max_steps_u16,
+                );
                 traj.push(RecordedAfterstate {
                     features: feats,
                     next_b_v: 0.0,
-                    next_b_s: 75.0,
+                    next_b_s: BROKEN_TERMINAL_PENALTY_SECONDS,
                     next_was_greedy: true,
                     dt_after: 0.0,
                 });
@@ -571,24 +669,33 @@ fn run_avi_episode(
     };
     let full_goal = completed && task.reached_full_goal(&state);
 
-    // Reverse TD(λ) target computation with off-policy truncation & MaxSteps negative penalty
+    // Reverse TD(λ) target computation with off-policy truncation & consistent 160s penalty
+    // for BOTH broken crafts and MaxSteps/horizon timeouts (matching search `terminal_value_pair`).
     let mut samples = Vec::with_capacity(traj.len());
     if !traj.is_empty() {
-        let mut g_v = if truncated { 0.0 } else { utility };
-        let mut g_s = if truncated { 75.0 } else { 0.0 };
+        let mut g_v = if completed { utility } else { 0.0 };
+        let mut g_s = if completed {
+            0.0
+        } else {
+            BROKEN_TERMINAL_PENALTY_SECONDS
+        };
 
         for (rev_idx, rec) in traj.into_iter().rev().enumerate() {
             if rev_idx == 0 {
                 if truncated {
-                    // Hit MaxSteps / horizon without terminating -> negative penalty
+                    // Hit MaxSteps / horizon without terminating -> 160s failure penalty
                     g_v = 0.0;
-                    g_s = 75.0;
+                    g_s = BROKEN_TERMINAL_PENALTY_SECONDS;
                 } else if !rec.next_was_greedy {
                     // Last action before terminal was exploratory -> truncate to exact 1-ply Bellman
                     g_v = rec.next_b_v;
                     g_s = rec.next_b_s;
+                } else if !completed {
+                    // Greedy transition into broken terminal -> 160s failure penalty (no suicide reward!)
+                    g_v = 0.0;
+                    g_s = (rec.dt_after + BROKEN_TERMINAL_PENALTY_SECONDS).min(180.0);
                 } else {
-                    // Greedy transition straight into terminal state
+                    // Greedy transition straight into completed terminal state
                     g_v = utility;
                     g_s = rec.dt_after.max(1.0);
                 }
@@ -633,7 +740,12 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
         }
         m
     } else {
-        AfterstateNnue::new_random(cfg.activation, cfg.seed)
+        AfterstateNnue::new_random_with_config(
+            cfg.feature_version,
+            cfg.h2_dim,
+            cfg.activation,
+            cfg.seed,
+        )
     };
 
     let threads = cfg.num_threads.clamp(1, 64);
@@ -643,8 +755,8 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
         .map_err(|e| format!("build rayon pool: {e}"))?;
 
     let mut buffer = RingReplayBuffer::new(cfg.buffer_capacity);
-    let mut adam = AdamState::new();
-    let mut grads = AfterstateNnueGrads::zeros();
+    let mut adam = AdamState::new_for_model(&model);
+    let mut grads = AfterstateNnueGrads::zeros_for_model(&model);
     let mut sgd_rng = FastRng::new(cfg.seed ^ 0xA5A5_5A5A_1234_9876);
     let mut rounds_log = Vec::with_capacity(cfg.rounds);
     let mut total_episodes = 0u64;
@@ -669,13 +781,25 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
     };
 
     let rounds = cfg.rounds.max(1);
+    let eff_warmup = cfg.warmup_rounds.min(rounds / 2);
     for r in 0..rounds {
         let frac = if rounds > 1 {
             r as f32 / (rounds - 1) as f32
         } else {
             1.0
         };
-        let lr = cfg.lr_start * (cfg.lr_end / cfg.lr_start.max(1e-8)).powf(frac);
+        let lr = if eff_warmup > 0 && r < eff_warmup {
+            let wf = (r + 1) as f32 / eff_warmup as f32;
+            cfg.lr_start * (0.1 + 0.9 * wf)
+        } else {
+            let decay_rounds = rounds.saturating_sub(eff_warmup).max(1);
+            let df = if decay_rounds > 1 {
+                r.saturating_sub(eff_warmup) as f32 / (decay_rounds - 1) as f32
+            } else {
+                1.0
+            };
+            cfg.lr_start * (cfg.lr_end / cfg.lr_start.max(1e-8)).powf(df)
+        };
         let lambda = cfg.lambda_start + (cfg.lambda_end - cfg.lambda_start) * frac;
         let epsilon = cfg.eps_start + (cfg.eps_end - cfg.eps_start) * frac;
 
@@ -764,7 +888,7 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
                     grads.scale(cfg.grad_clip_norm / gnorm);
                 }
 
-                adam.step(&mut model, &grads, lr);
+                adam.step(&mut model, &grads, lr, cfg.weight_decay);
                 loss_total_sum += b_tot * f64::from(inv_bs);
                 loss_v_sum += b_v * f64::from(inv_bs);
                 loss_s_sum += b_s * f64::from(inv_bs);

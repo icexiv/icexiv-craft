@@ -28,7 +28,7 @@ use crate::afterstate_v2::{
     AfterstateBranch, AfterstateV2, apply_zero_step_free_action, count_active_orb_outcomes,
     expand_action_afterstates_into, is_zero_step_free_action,
 };
-use crate::features_v2_afterstate::{AfterstateStaticContext, encode_afterstate_dynamic};
+use crate::features_v2_afterstate::{AfterstateStaticContext, encode_afterstate_dynamic_versioned};
 use crate::finish_oracle::{
     UNLIMITED_FINISH_HORIZON, is_low_margin_for_finish, with_tls_finish_oracle,
 };
@@ -485,7 +485,8 @@ pub(crate) fn terminal_value_pair(
     }
 }
 
-/// Evaluate a single Afterstate via the pre-accumulated `1 KiB` static base + dynamic sparse NNUE.
+/// Evaluate a single Afterstate via the pre-accumulated `1 KiB` static base + version-matched
+/// dynamic sparse NNUE (`v2.0` 367d or `v2.1` 296d).
 #[inline]
 pub fn eval_afterstate_nnue(
     model: &AfterstateNnue,
@@ -496,7 +497,38 @@ pub fn eval_afterstate_nnue(
     horizon_rem: Option<u16>,
     leaf_evals: &mut u64,
 ) -> ValuePair {
-    let dyn_f = encode_afterstate_dynamic(afterstate, spec, ctx, horizon_rem);
+    eval_afterstate_nnue_inner(
+        model,
+        static_acc,
+        afterstate,
+        spec,
+        ctx,
+        horizon_rem,
+        DEFAULT_SEARCH_MAX_STEPS,
+        leaf_evals,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_afterstate_nnue_inner(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    afterstate: &AfterstateV2,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    horizon_rem: Option<u16>,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    let dyn_f = encode_afterstate_dynamic_versioned(
+        model.feature_version,
+        afterstate,
+        spec,
+        ctx,
+        horizon_rem,
+        max_steps,
+    );
     let out = model.eval_sparse(static_acc, &dyn_f);
     *leaf_evals += 1;
     ValuePair {
@@ -541,6 +573,36 @@ pub fn eval_action_1ply(
         horizon_rem,
         zero_step_streak,
         DEFAULT_SEARCH_MAX_STEPS,
+        leaf_evals,
+    )
+}
+
+/// Exact 1-ply Afterstate evaluation with explicit `max_steps` truncation cap.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_action_1ply_with_max_steps(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    action: ExpertAction,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    eval_action_1ply_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        action,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        max_steps,
         leaf_evals,
     )
 }
@@ -629,8 +691,8 @@ fn eval_action_1ply_inner(
                 let av = if next_h == Some(0) || eff_next_step >= max_steps {
                     TIMEOUT_TERMINAL_VALUE
                 } else {
-                    eval_afterstate_nnue(
-                        model, static_acc, afterstate, spec, ctx, next_h, leaf_evals,
+                    eval_afterstate_nnue_inner(
+                        model, static_acc, afterstate, spec, ctx, next_h, max_steps, leaf_evals,
                     )
                 };
                 ev += prob * av.v_craft;
@@ -668,6 +730,34 @@ pub fn eval_state_1ply_best(
         horizon_rem,
         zero_step_streak,
         DEFAULT_SEARCH_MAX_STEPS,
+        leaf_evals,
+    )
+}
+
+/// Exact 1-ply Bellman backup with explicit `max_steps` truncation cap.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_state_1ply_best_with_max_steps(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> (Option<ExpertAction>, ValuePair) {
+    eval_state_1ply_best_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        max_steps,
         leaf_evals,
     )
 }
@@ -1219,8 +1309,8 @@ fn expectimax_action(
                     continue;
                 }
                 if ply_rem <= 1 {
-                    let av = eval_afterstate_nnue(
-                        model, static_acc, afterstate, spec, ctx, next_h, leaf_evals,
+                    let av = eval_afterstate_nnue_inner(
+                        model, static_acc, afterstate, spec, ctx, next_h, max_steps, leaf_evals,
                     );
                     ev += prob * av.v_craft;
                     es += prob * av.seconds;
@@ -1670,8 +1760,8 @@ fn build_action_orb_children(
                     continue;
                 }
                 // Prior estimate for each unvisited orb child = NNUE value of this Afterstate
-                let prior_vp = eval_afterstate_nnue(
-                    model, static_acc, afterstate, spec, ctx, next_h, leaf_evals,
+                let prior_vp = eval_afterstate_nnue_inner(
+                    model, static_acc, afterstate, spec, ctx, next_h, max_steps, leaf_evals,
                 );
                 let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
                 let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);

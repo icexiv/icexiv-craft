@@ -253,6 +253,16 @@ pub fn run_val_ood_v2_afterstate(
     cfg: &ValOodV2AfterstateConfig,
 ) -> Result<ValOodReport, String> {
     let model = Arc::new(AfterstateNnue::load_from_file(weights_path)?);
+    println!(
+        "[val-ood-v2-afterstate] loaded model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={}",
+        model.feature_version.name(),
+        model.in_dim,
+        model.in_dim,
+        model.h2_dim,
+        model.instance_param_count(),
+        model.instance_fp32_weight_bytes() as f64 / 1024.0,
+        model.activation.name(),
+    );
     let mut suite = build_frozen_val_ood_v1();
     if let Some(limit) = cfg.max_episodes {
         suite.truncate(limit.min(suite.len()));

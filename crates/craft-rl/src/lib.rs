@@ -21,26 +21,34 @@ pub mod solver;
 pub use afterstate_search::{
     AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
     AfterstateSolver, BROKEN_TERMINAL_PENALTY_SECONDS, DEFAULT_SEARCH_MAX_STEPS,
-    HARD_THRESHOLD_COMPLETION_EPS, ValuePair, eval_action_1ply, eval_afterstate_nnue,
-    eval_state_1ply_best, filter_legal_actions_into, hard_threshold_required_quality,
-    has_safe_durability_recovery, is_dominated_rl_action, is_instant_break, is_rng_lethal_gamble,
-    is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
+    HARD_THRESHOLD_COMPLETION_EPS, ValuePair, eval_action_1ply, eval_action_1ply_with_max_steps,
+    eval_afterstate_nnue, eval_state_1ply_best, eval_state_1ply_best_with_max_steps,
+    filter_legal_actions_into, hard_threshold_required_quality, has_safe_durability_recovery,
+    is_dominated_rl_action, is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish,
+    is_unsafe_low_dur_gamble,
 };
 pub use afterstate_v2::{
     AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,
     count_active_orb_outcomes, expand_action_afterstates_into, is_zero_step_free_action,
 };
 pub use features_v2_afterstate::{
-    AFTERSTATE_DYNAMIC_DIM, AFTERSTATE_FEATURE_DIM, AFTERSTATE_STATIC_DIM, AfterstateStaticContext,
-    DynamicSparseFeatures, MAX_DYNAMIC_NONZEROS, MAX_STATIC_NONZEROS, MAX_TOTAL_NONZEROS,
-    OFF_DYN_SENTINELS, SparseFeature, StaticSparseFeatures, UNLOCK_LEVEL_MANIP_INDEX,
-    UNLOCK_LEVELS_35, condition_index_11, encode_afterstate_dense, encode_afterstate_dynamic,
+    AFTERSTATE_DYNAMIC_DIM, AFTERSTATE_DYNAMIC_DIM_V21, AFTERSTATE_FEATURE_DIM,
+    AFTERSTATE_FEATURE_DIM_V21, AFTERSTATE_STATIC_DIM, AfterstateFeatureVersion,
+    AfterstateStaticContext, DynamicSparseFeatures, MAX_AFTERSTATE_FEATURE_DIM,
+    MAX_DYNAMIC_NONZEROS, MAX_STATIC_NONZEROS, MAX_TOTAL_NONZEROS, OFF_DYN_SENTINELS,
+    OFF_V21_G9_FINISH, OFF_V21_G10_QUALITY_UB, OFF_V21_G11_PREVIEWS, OFF_V21_HQ_ECONOMY,
+    OFF_V21_SENTINELS, OFF_V21_STEP_CLOCK, SparseFeature, StaticSparseFeatures,
+    UNLOCK_LEVEL_MANIP_INDEX, UNLOCK_LEVELS_35, condition_index_11, encode_afterstate_dense,
+    encode_afterstate_dense_v21, encode_afterstate_dynamic, encode_afterstate_dynamic_v21,
+    encode_afterstate_dynamic_versioned,
 };
 pub use nnue_v2::{
-    AXV2_FORMAT_VERSION, AXV2_MAGIC, AfterstateActivation, AfterstateNnue, AfterstateNnueGrads,
-    AfterstateValue, Axv2Metadata, ForwardCache, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES,
-    NNUE_H1_DIM, NNUE_H2_DIM, NNUE_H3_DIM, NNUE_IN_DIM, NNUE_MIN_SECONDS, NNUE_OUT_DIM,
-    NNUE_PARAM_COUNT, NNUE_SECONDS_SCALE, PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc,
+    AXV2_FORMAT_VERSION, AXV2_FORMAT_VERSION_V21, AXV2_MAGIC, AfterstateActivation, AfterstateNnue,
+    AfterstateNnueGrads, AfterstateValue, Axv2Metadata, ForwardCache, INITIAL_SECONDS_BIAS,
+    LEAKY_RELU_ALPHA, NNUE_FP32_BYTES, NNUE_FP32_BYTES_V21, NNUE_H1_DIM, NNUE_H2_DIM,
+    NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_IN_DIM, NNUE_IN_DIM_V21, NNUE_MAX_H2_DIM, NNUE_MIN_SECONDS,
+    NNUE_OUT_DIM, NNUE_PARAM_COUNT, NNUE_PARAM_COUNT_V21, NNUE_SECONDS_SCALE,
+    PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc, nnue_param_count,
 };
 
 pub use finish_oracle::{

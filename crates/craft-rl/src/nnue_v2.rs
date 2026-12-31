@@ -26,15 +26,22 @@ use sha2::{Digest, Sha256};
 use wide::f32x4;
 
 use crate::features_v2_afterstate::{
-    AFTERSTATE_FEATURE_DIM, AfterstateStaticContext, DynamicSparseFeatures, SparseFeature,
+    AFTERSTATE_FEATURE_DIM, AFTERSTATE_FEATURE_DIM_V21, AfterstateFeatureVersion,
+    AfterstateStaticContext, DynamicSparseFeatures, SparseFeature,
 };
 use crate::simd_ops::{SimdDispatchOp, dispatch_simd, sigmoid_scalar};
 
-pub const NNUE_IN_DIM: usize = AFTERSTATE_FEATURE_DIM; // 367
+pub const NNUE_IN_DIM: usize = AFTERSTATE_FEATURE_DIM; // 367 (v2.0)
+pub const NNUE_IN_DIM_V21: usize = AFTERSTATE_FEATURE_DIM_V21; // 296 (v2.1)
 pub const NNUE_H1_DIM: usize = 256;
 pub const NNUE_H2_DIM: usize = 32;
+pub const NNUE_H2_DIM_V21: usize = 64;
+pub const NNUE_MAX_H2_DIM: usize = 128;
 pub const NNUE_H3_DIM: usize = 32;
 pub const NNUE_OUT_DIM: usize = 2;
+
+/// Negative-slope leak factor for [`AfterstateActivation::LeakyRelu`].
+pub const LEAKY_RELU_ALPHA: f32 = 0.01;
 
 /// Normalization scale converting raw `o2` output logit to seconds (`Seconds = max(1.0, o2 * 75.0)`).
 pub const NNUE_SECONDS_SCALE: f32 = 75.0;
@@ -48,32 +55,47 @@ pub const PESSIMISTIC_VALUE_BIAS: f32 = -5.0;
 /// Initial bias on seconds output logit (`0.5 * 75.0 = 37.5 s`).
 pub const INITIAL_SECONDS_BIAS: f32 = 0.5;
 
-/// Total FP32 parameter count of the `367 → 256 → 32 → 32 → 2` NNUE.
-pub const NNUE_PARAM_COUNT: usize = NNUE_IN_DIM * NNUE_H1_DIM
-    + NNUE_H1_DIM
-    + NNUE_H1_DIM * NNUE_H2_DIM
-    + NNUE_H2_DIM
-    + NNUE_H2_DIM * NNUE_H3_DIM
-    + NNUE_H3_DIM
-    + NNUE_H3_DIM * NNUE_OUT_DIM
-    + NNUE_OUT_DIM;
+/// Compute total FP32 parameter count for an `(in_dim → 256 → h2_dim → 32 → 2)` NNUE.
+#[inline]
+pub const fn nnue_param_count(in_dim: usize, h2_dim: usize) -> usize {
+    in_dim * NNUE_H1_DIM
+        + NNUE_H1_DIM
+        + NNUE_H1_DIM * h2_dim
+        + h2_dim
+        + h2_dim * NNUE_H3_DIM
+        + NNUE_H3_DIM
+        + NNUE_H3_DIM * NNUE_OUT_DIM
+        + NNUE_OUT_DIM
+}
 
-/// Total FP32 weight size in bytes (`~404.5 KiB`, comfortably inside `512 KiB` L2).
+/// Total FP32 parameter count of the v2.0 `367 → 256 → 32 → 32 → 2` NNUE (`103,554`).
+pub const NNUE_PARAM_COUNT: usize = nnue_param_count(NNUE_IN_DIM, NNUE_H2_DIM);
+
+/// Total FP32 parameter count of the v2.1 `296 → 256 → 64 → 32 → 2` NNUE (`94,626`, `~369.6 KiB`).
+pub const NNUE_PARAM_COUNT_V21: usize = nnue_param_count(NNUE_IN_DIM_V21, NNUE_H2_DIM_V21);
+
+/// Total FP32 weight size in bytes for v2.0 (`~404.5 KiB`, comfortably inside `512 KiB` L2).
 pub const NNUE_FP32_BYTES: usize = NNUE_PARAM_COUNT * std::mem::size_of::<f32>();
+
+/// Total FP32 weight size in bytes for v2.1 (`~369.6 KiB`, comfortably inside `512 KiB` L2).
+pub const NNUE_FP32_BYTES_V21: usize = NNUE_PARAM_COUNT_V21 * std::mem::size_of::<f32>();
 
 /// Magic bytes for the independent experimental `v2-afterstate` checkpoint format.
 pub const AXV2_MAGIC: [u8; 4] = *b"AXV2";
 pub const AXV2_FORMAT_VERSION: u32 = 1;
+pub const AXV2_FORMAT_VERSION_V21: u32 = 2;
 
-/// Single-variable switchable hidden activation for Experiment B1 (`Relu`) vs B2 (`Screlu`).
+/// Single-variable switchable hidden activation (`Relu`, `Screlu`, or `LeakyRelu(0.01)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AfterstateActivation {
     /// Experiment B1 baseline: `max(0, x)`
     #[default]
     Relu,
     /// Experiment B2 ablation: `clamp(x, 0, 1)^2`
     Screlu,
+    /// P1 dead-neuron fix: `x` if `x > 0` else `0.01 * x`
+    LeakyRelu,
 }
 
 impl AfterstateActivation {
@@ -82,6 +104,7 @@ impl AfterstateActivation {
         match self {
             Self::Relu => 0,
             Self::Screlu => 1,
+            Self::LeakyRelu => 2,
         }
     }
 
@@ -90,6 +113,7 @@ impl AfterstateActivation {
         match id {
             0 => Some(Self::Relu),
             1 => Some(Self::Screlu),
+            2 => Some(Self::LeakyRelu),
             _ => None,
         }
     }
@@ -99,6 +123,7 @@ impl AfterstateActivation {
         match self {
             Self::Relu => "relu",
             Self::Screlu => "screlu",
+            Self::LeakyRelu => "leaky-relu",
         }
     }
 
@@ -106,8 +131,9 @@ impl AfterstateActivation {
         match s.trim().to_ascii_lowercase().as_str() {
             "relu" => Ok(Self::Relu),
             "screlu" => Ok(Self::Screlu),
+            "leaky-relu" | "leaky_relu" | "leakyrelu" | "lrelu" => Ok(Self::LeakyRelu),
             other => Err(format!(
-                "unknown activation `{other}` (expected `relu` or `screlu`)"
+                "unknown activation `{other}` (expected `relu`, `screlu`, or `leaky-relu`)"
             )),
         }
     }
@@ -119,6 +145,13 @@ impl AfterstateActivation {
             Self::Screlu => {
                 let c = x.clamp(0.0, 1.0);
                 c * c
+            }
+            Self::LeakyRelu => {
+                if x > 0.0 {
+                    x
+                } else {
+                    LEAKY_RELU_ALPHA * x
+                }
             }
         }
     }
@@ -138,6 +171,13 @@ impl AfterstateActivation {
                     2.0 * x
                 } else {
                     0.0
+                }
+            }
+            Self::LeakyRelu => {
+                if x > 0.0 {
+                    1.0
+                } else {
+                    LEAKY_RELU_ALPHA
                 }
             }
         }
@@ -171,6 +211,10 @@ const _: () = assert!(std::mem::size_of::<StaticHiddenAcc>() == 1024);
 pub struct Axv2Metadata {
     pub activation: String,
     pub feature_dim: usize,
+    #[serde(default)]
+    pub feature_version: String,
+    #[serde(default)]
+    pub h2_dim: usize,
     pub train_rounds: usize,
     pub train_steps: u64,
     pub episodes_seen: u64,
@@ -178,25 +222,30 @@ pub struct Axv2Metadata {
     pub note: String,
 }
 
-/// Pure-value NNUE (`367 → 256 → 32 → 32 → 2`).
+/// Pure-value NNUE (`in_dim → 256 → h2_dim → 32 → 2`), supporting both:
+/// - `v2.0` (`367 → 256 → 32 → 32 → 2`, backwards-compatible with `exp_b1_relu_8000r.axv2`), and
+/// - `v2.1` (`296 → 256 → 64 → 32 → 2`, P1 compacted features + anti-dead-neuron capacity).
 ///
 /// Weight layouts are chosen for zero-horizontal-reduction SIMD execution:
-/// - `w1`: `[NNUE_IN_DIM][256]` (column-major: each active input feature adds a contiguous 256-f32 slice)
-/// - `w2`: `[256][32]` (input-outer: skips dead `a1[i] == 0.0` neurons & accumulates 32 outputs in registers)
-/// - `w3`: `[32][32]` (input-outer: skips dead `a2[i] == 0.0` neurons & accumulates 32 outputs in registers)
+/// - `w1`: `[in_dim][256]` (column-major: each active input feature adds a contiguous 256-f32 slice)
+/// - `w2`: `[256][h2_dim]` (input-outer: skips dead `a1[i] == 0.0` neurons & accumulates `h2_dim` outputs in registers)
+/// - `w3`: `[h2_dim][32]` (input-outer: skips dead `a2[i] == 0.0` neurons & accumulates 32 outputs in registers)
 /// - `w4`: `[32][2]` (`2` scalar outputs)
 #[derive(Debug, Clone)]
 pub struct AfterstateNnue {
+    pub feature_version: AfterstateFeatureVersion,
+    pub in_dim: usize,
+    pub h2_dim: usize,
     pub activation: AfterstateActivation,
-    /// `[NNUE_IN_DIM * NNUE_H1_DIM]`
+    /// `[in_dim * NNUE_H1_DIM]`
     pub w1: Vec<f32>,
     /// `[NNUE_H1_DIM]`
     pub b1: [f32; NNUE_H1_DIM],
-    /// `[NNUE_H1_DIM * NNUE_H2_DIM]`
+    /// `[NNUE_H1_DIM * h2_dim]`
     pub w2: Vec<f32>,
-    /// `[NNUE_H2_DIM]`
-    pub b2: [f32; NNUE_H2_DIM],
-    /// `[NNUE_H2_DIM * NNUE_H3_DIM]`
+    /// `[h2_dim]`
+    pub b2: Vec<f32>,
+    /// `[h2_dim * NNUE_H3_DIM]`
     pub w3: Vec<f32>,
     /// `[NNUE_H3_DIM]`
     pub b3: [f32; NNUE_H3_DIM],
@@ -210,10 +259,12 @@ pub struct AfterstateNnue {
 /// Gradient accumulator matching [`AfterstateNnue`] parameter layout.
 #[derive(Debug, Clone)]
 pub struct AfterstateNnueGrads {
+    pub in_dim: usize,
+    pub h2_dim: usize,
     pub w1: Vec<f32>,
     pub b1: [f32; NNUE_H1_DIM],
     pub w2: Vec<f32>,
-    pub b2: [f32; NNUE_H2_DIM],
+    pub b2: Vec<f32>,
     pub w3: Vec<f32>,
     pub b3: [f32; NNUE_H3_DIM],
     pub w4: [f32; NNUE_H3_DIM * NNUE_OUT_DIM],
@@ -222,16 +273,26 @@ pub struct AfterstateNnueGrads {
 
 impl AfterstateNnueGrads {
     pub fn zeros() -> Self {
+        Self::zeros_for_shape(NNUE_IN_DIM, NNUE_H2_DIM)
+    }
+
+    pub fn zeros_for_shape(in_dim: usize, h2_dim: usize) -> Self {
         Self {
-            w1: vec![0.0; NNUE_IN_DIM * NNUE_H1_DIM],
+            in_dim,
+            h2_dim,
+            w1: vec![0.0; in_dim * NNUE_H1_DIM],
             b1: [0.0; NNUE_H1_DIM],
-            w2: vec![0.0; NNUE_H1_DIM * NNUE_H2_DIM],
-            b2: [0.0; NNUE_H2_DIM],
-            w3: vec![0.0; NNUE_H2_DIM * NNUE_H3_DIM],
+            w2: vec![0.0; NNUE_H1_DIM * h2_dim],
+            b2: vec![0.0; h2_dim],
+            w3: vec![0.0; h2_dim * NNUE_H3_DIM],
             b3: [0.0; NNUE_H3_DIM],
             w4: [0.0; NNUE_H3_DIM * NNUE_OUT_DIM],
             b4: [0.0; NNUE_OUT_DIM],
         }
+    }
+
+    pub fn zeros_for_model(model: &AfterstateNnue) -> Self {
+        Self::zeros_for_shape(model.in_dim, model.h2_dim)
     }
 
     pub fn zero_out(&mut self) {
@@ -332,10 +393,11 @@ impl AfterstateNnueGrads {
 /// Forward pass intermediate activations cached for backpropagation.
 #[derive(Debug, Clone, Copy)]
 pub struct ForwardCache {
+    pub h2_dim: usize,
     pub z1: [f32; NNUE_H1_DIM],
     pub a1: [f32; NNUE_H1_DIM],
-    pub z2: [f32; NNUE_H2_DIM],
-    pub a2: [f32; NNUE_H2_DIM],
+    pub z2: [f32; NNUE_MAX_H2_DIM],
+    pub a2: [f32; NNUE_MAX_H2_DIM],
     pub z3: [f32; NNUE_H3_DIM],
     pub a3: [f32; NNUE_H3_DIM],
     pub out: AfterstateValue,
@@ -369,23 +431,49 @@ impl InitRng {
 }
 
 impl AfterstateNnue {
-    /// Construct a freshly initialized NNUE with pessimistic value output bias (`-5.0`)
-    /// and `0.5` seconds bias (`37.5 s`).
+    /// Construct a freshly initialized v2.0 (`367 → 256 → 32 → 32 → 2`) NNUE with pessimistic
+    /// value output bias (`-5.0`) and `0.5` seconds bias (`37.5 s`).
     pub fn new_random(activation: AfterstateActivation, seed: u64) -> Self {
+        Self::new_random_with_config(
+            AfterstateFeatureVersion::V2_0,
+            NNUE_H2_DIM,
+            activation,
+            seed,
+        )
+    }
+
+    /// Construct a freshly initialized v2.1 (`296 → 256 → h2_dim → 32 → 2`) NNUE.
+    pub fn new_random_v21(h2_dim: usize, activation: AfterstateActivation, seed: u64) -> Self {
+        Self::new_random_with_config(AfterstateFeatureVersion::V2_1, h2_dim, activation, seed)
+    }
+
+    /// Construct a freshly initialized NNUE with explicit `(feature_version, h2_dim, activation)`.
+    /// `h2_dim` must be a multiple of 8 in `16..=NNUE_MAX_H2_DIM` (e.g. `32` or `64`).
+    pub fn new_random_with_config(
+        feature_version: AfterstateFeatureVersion,
+        h2_dim: usize,
+        activation: AfterstateActivation,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            (16..=NNUE_MAX_H2_DIM).contains(&h2_dim) && h2_dim.is_multiple_of(8),
+            "h2_dim must be a multiple of 8 in 16..={NNUE_MAX_H2_DIM}, got {h2_dim}"
+        );
+        let in_dim = feature_version.feature_dim();
         let mut rng = InitRng::new(seed);
-        // Active sparse fan-in at L1 is ~45 features (static + dynamic); scale He/Kaiming accordingly.
+        // Active sparse fan-in at L1 is ~45-65 features; scale He/Kaiming accordingly.
         let std1 = (2.0f32 / 48.0).sqrt() * 0.5;
         let std2 = (2.0f32 / NNUE_H1_DIM as f32).sqrt();
-        let std3 = (2.0f32 / NNUE_H2_DIM as f32).sqrt();
+        let std3 = (2.0f32 / h2_dim as f32).sqrt();
         let std4 = (1.0f32 / NNUE_H3_DIM as f32).sqrt() * 0.25;
 
-        let w1: Vec<f32> = (0..NNUE_IN_DIM * NNUE_H1_DIM)
+        let w1: Vec<f32> = (0..in_dim * NNUE_H1_DIM)
             .map(|_| rng.next_normal() * std1)
             .collect();
-        let w2: Vec<f32> = (0..NNUE_H1_DIM * NNUE_H2_DIM)
+        let w2: Vec<f32> = (0..NNUE_H1_DIM * h2_dim)
             .map(|_| rng.next_normal() * std2)
             .collect();
-        let w3: Vec<f32> = (0..NNUE_H2_DIM * NNUE_H3_DIM)
+        let w3: Vec<f32> = (0..h2_dim * NNUE_H3_DIM)
             .map(|_| rng.next_normal() * std3)
             .collect();
         let mut w4 = [0.0f32; NNUE_H3_DIM * NNUE_OUT_DIM];
@@ -394,18 +482,23 @@ impl AfterstateNnue {
         }
 
         Self {
+            feature_version,
+            in_dim,
+            h2_dim,
             activation,
             w1,
             b1: [0.0; NNUE_H1_DIM],
             w2,
-            b2: [0.0; NNUE_H2_DIM],
+            b2: vec![0.0; h2_dim],
             w3,
             b3: [0.0; NNUE_H3_DIM],
             w4,
             b4: [PESSIMISTIC_VALUE_BIAS, INITIAL_SECONDS_BIAS],
             metadata: Axv2Metadata {
                 activation: activation.name().to_string(),
-                feature_dim: NNUE_IN_DIM,
+                feature_dim: in_dim,
+                feature_version: feature_version.name().to_string(),
+                h2_dim,
                 train_rounds: 0,
                 train_steps: 0,
                 episodes_seen: 0,
@@ -415,16 +508,28 @@ impl AfterstateNnue {
         }
     }
 
-    /// Total FP32 parameter count (`103,554`).
+    /// Total FP32 parameter count of legacy v2.0 shape (`103,554`).
     #[inline]
     pub const fn param_count() -> usize {
         NNUE_PARAM_COUNT
     }
 
-    /// Total FP32 weights size in bytes (`~404.5 KiB`).
+    /// Total FP32 parameter count of this model instance.
+    #[inline]
+    pub const fn instance_param_count(&self) -> usize {
+        nnue_param_count(self.in_dim, self.h2_dim)
+    }
+
+    /// Total FP32 weights size in bytes of legacy v2.0 shape (`~404.5 KiB`).
     #[inline]
     pub const fn fp32_weight_bytes() -> usize {
         NNUE_FP32_BYTES
+    }
+
+    /// Total FP32 weights size in bytes of this model instance.
+    #[inline]
+    pub const fn instance_fp32_weight_bytes(&self) -> usize {
+        self.instance_param_count() * std::mem::size_of::<f32>()
     }
 
     /// Pre-accumulate the static 4 blocks once per craft into a `1 KiB` (`256 × f32`) hidden base.
@@ -454,10 +559,12 @@ impl AfterstateNnue {
         })
     }
 
-    /// Reference dense forward pass over all `367` features (for exact numerical parity tests).
-    pub fn eval_dense(&self, features: &[f32; NNUE_IN_DIM]) -> AfterstateValue {
+    /// Reference dense forward pass over all `self.in_dim` features (for exact numerical parity tests).
+    pub fn eval_dense(&self, features: &[f32]) -> AfterstateValue {
+        debug_assert_eq!(features.len(), self.in_dim);
+        let h2_dim = self.h2_dim;
         let mut h1 = self.b1;
-        for (i, &x) in features.iter().enumerate() {
+        for (i, &x) in features.iter().take(self.in_dim).enumerate() {
             if x != 0.0 {
                 let row = &self.w1[i * NNUE_H1_DIM..(i + 1) * NNUE_H1_DIM];
                 for j in 0..NNUE_H1_DIM {
@@ -466,12 +573,14 @@ impl AfterstateNnue {
             }
         }
 
-        let mut h2 = self.b2;
+        let mut h2_buf = [0.0f32; NNUE_MAX_H2_DIM];
+        let h2 = &mut h2_buf[..h2_dim];
+        h2.copy_from_slice(&self.b2);
         for (i, &z) in h1.iter().enumerate() {
             let a = self.activation.eval_scalar(z);
             if a != 0.0 {
-                let row = &self.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
-                for j in 0..NNUE_H2_DIM {
+                let row = &self.w2[i * h2_dim..(i + 1) * h2_dim];
+                for j in 0..h2_dim {
                     h2[j] += a * row[j];
                 }
             }
@@ -504,6 +613,7 @@ impl AfterstateNnue {
     /// Training forward pass from a combined sparse feature slice `(static + dynamic)`,
     /// returning cached pre-activations and activations for backpropagation.
     pub fn forward_train_sparse(&self, features: &[SparseFeature]) -> ForwardCache {
+        let h2_dim = self.h2_dim;
         let mut z1 = self.b1;
         for e in features {
             let row =
@@ -515,21 +625,22 @@ impl AfterstateNnue {
         }
 
         let mut a1 = [0.0f32; NNUE_H1_DIM];
-        let mut z2 = self.b2;
+        let mut z2 = [0.0f32; NNUE_MAX_H2_DIM];
+        z2[..h2_dim].copy_from_slice(&self.b2);
         for i in 0..NNUE_H1_DIM {
             let a = self.activation.eval_scalar(z1[i]);
             a1[i] = a;
             if a != 0.0 {
-                let row = &self.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
-                for j in 0..NNUE_H2_DIM {
+                let row = &self.w2[i * h2_dim..(i + 1) * h2_dim];
+                for j in 0..h2_dim {
                     z2[j] += a * row[j];
                 }
             }
         }
 
-        let mut a2 = [0.0f32; NNUE_H2_DIM];
+        let mut a2 = [0.0f32; NNUE_MAX_H2_DIM];
         let mut z3 = self.b3;
-        for i in 0..NNUE_H2_DIM {
+        for i in 0..h2_dim {
             let a = self.activation.eval_scalar(z2[i]);
             a2[i] = a;
             if a != 0.0 {
@@ -553,6 +664,7 @@ impl AfterstateNnue {
         }
 
         ForwardCache {
+            h2_dim,
             z1,
             a1,
             z2,
@@ -573,6 +685,10 @@ impl AfterstateNnue {
         d_o1: f32,
         grads: &mut AfterstateNnueGrads,
     ) {
+        let h2_dim = self.h2_dim;
+        debug_assert_eq!(grads.in_dim, self.in_dim);
+        debug_assert_eq!(grads.h2_dim, h2_dim);
+
         // Layer 4: [32 -> 2]
         grads.b4[0] += d_o0;
         grads.b4[1] += d_o1;
@@ -587,11 +703,12 @@ impl AfterstateNnue {
             *dz3_slot = d_a3 * self.activation.deriv_scalar(cache.z3[i]);
         }
 
-        // Layer 3: [32 -> 32]
+        // Layer 3: [h2_dim -> 32]
         for (gb, &dz) in grads.b3.iter_mut().zip(d_z3.iter()) {
             *gb += dz;
         }
-        let mut d_z2 = [0.0f32; NNUE_H2_DIM];
+        let mut d_z2_buf = [0.0f32; NNUE_MAX_H2_DIM];
+        let d_z2 = &mut d_z2_buf[..h2_dim];
         for (i, dz2_slot) in d_z2.iter_mut().enumerate() {
             let a = cache.a2[i];
             let w_row = &self.w3[i * NNUE_H3_DIM..(i + 1) * NNUE_H3_DIM];
@@ -607,7 +724,7 @@ impl AfterstateNnue {
             *dz2_slot = d_a2 * self.activation.deriv_scalar(cache.z2[i]);
         }
 
-        // Layer 2: [256 -> 32]
+        // Layer 2: [256 -> h2_dim]
         for (gb, &dz) in grads.b2.iter_mut().zip(d_z2.iter()) {
             *gb += dz;
         }
@@ -615,11 +732,11 @@ impl AfterstateNnue {
         for (i, dz1_slot) in d_z1.iter_mut().enumerate() {
             let a = cache.a1[i];
             let deriv = self.activation.deriv_scalar(cache.z1[i]);
-            let w_row = &self.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
-            let g_row = &mut grads.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
+            let w_row = &self.w2[i * h2_dim..(i + 1) * h2_dim];
+            let g_row = &mut grads.w2[i * h2_dim..(i + 1) * h2_dim];
             if a != 0.0 || deriv != 0.0 {
                 let mut d_a1 = 0.0f32;
-                for j in 0..NNUE_H2_DIM {
+                for j in 0..h2_dim {
                     let dz = d_z2[j];
                     d_a1 += w_row[j] * dz;
                     if a != 0.0 {
@@ -630,7 +747,7 @@ impl AfterstateNnue {
             }
         }
 
-        // Layer 1: sparse [367 -> 256]
+        // Layer 1: sparse [in_dim -> 256]
         for (gb, &dz) in grads.b1.iter_mut().zip(d_z1.iter()) {
             *gb += dz;
         }
@@ -668,24 +785,47 @@ impl AfterstateNnue {
     }
 
     /// Serialize to independent experimental `AXV2` binary format with SHA-256 integrity trailer.
+    /// Legacy `v2.0` (`367d / h2=32 / Relu|Screlu`) writes `version=1` for full backwards compat;
+    /// `v2.1` or non-legacy shapes/activations write `version=2` with explicit `feature_version` in `reserved0`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut meta = self.metadata.clone();
         meta.activation = self.activation.name().to_string();
-        meta.feature_dim = NNUE_IN_DIM;
+        meta.feature_dim = self.in_dim;
+        meta.feature_version = self.feature_version.name().to_string();
+        meta.h2_dim = self.h2_dim;
         let meta_bytes =
             serde_json::to_vec(&meta).map_err(|e| format!("serialize axv2 metadata: {e}"))?;
 
-        let total_cap = 44 + meta_bytes.len() + NNUE_FP32_BYTES + 32;
+        let is_legacy_v1 = self.feature_version == AfterstateFeatureVersion::V2_0
+            && self.in_dim == NNUE_IN_DIM
+            && self.h2_dim == NNUE_H2_DIM
+            && matches!(
+                self.activation,
+                AfterstateActivation::Relu | AfterstateActivation::Screlu
+            );
+        let fmt_version = if is_legacy_v1 {
+            AXV2_FORMAT_VERSION
+        } else {
+            AXV2_FORMAT_VERSION_V21
+        };
+        let feat_ver_field = if is_legacy_v1 {
+            0u32
+        } else {
+            self.feature_version.id()
+        };
+        let fp32_bytes = self.instance_fp32_weight_bytes();
+
+        let total_cap = 44 + meta_bytes.len() + fp32_bytes + 32;
         let mut buf = Vec::with_capacity(total_cap);
         buf.extend_from_slice(&AXV2_MAGIC);
-        buf.extend_from_slice(&AXV2_FORMAT_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(NNUE_IN_DIM as u32).to_le_bytes());
+        buf.extend_from_slice(&fmt_version.to_le_bytes());
+        buf.extend_from_slice(&(self.in_dim as u32).to_le_bytes());
         buf.extend_from_slice(&(NNUE_H1_DIM as u32).to_le_bytes());
-        buf.extend_from_slice(&(NNUE_H2_DIM as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.h2_dim as u32).to_le_bytes());
         buf.extend_from_slice(&(NNUE_H3_DIM as u32).to_le_bytes());
         buf.extend_from_slice(&(NNUE_OUT_DIM as u32).to_le_bytes());
         buf.extend_from_slice(&self.activation.id().to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&feat_ver_field.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(&meta_bytes);
@@ -709,8 +849,9 @@ impl AfterstateNnue {
         Ok(buf)
     }
 
-    /// Deserialize and verify an `AXV2` checkpoint buffer (checking magic, dimensions, SHA-256,
-    /// and finiteness of every weight).
+    /// Deserialize and verify an `AXV2` checkpoint buffer (supports both legacy `v2.0` `version=1`
+    /// checkpoints such as `exp_b1_relu_8000r.axv2` AND `v2.1` `version=2` checkpoints with
+    /// `h2=64` and `LeakyRelu`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 44 + 32 {
             return Err("AXV2 checkpoint truncated".to_string());
@@ -730,7 +871,7 @@ impl AfterstateNnue {
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
         let version = read_u32(4);
-        if version != AXV2_FORMAT_VERSION {
+        if version != AXV2_FORMAT_VERSION && version != AXV2_FORMAT_VERSION_V21 {
             return Err(format!("unsupported AXV2 version: {version}"));
         }
         let in_dim = read_u32(8) as usize;
@@ -738,41 +879,66 @@ impl AfterstateNnue {
         let h2_dim = read_u32(16) as usize;
         let h3_dim = read_u32(20) as usize;
         let out_dim = read_u32(24) as usize;
-        if (in_dim, h1_dim, h2_dim, h3_dim, out_dim)
-            != (
-                NNUE_IN_DIM,
-                NNUE_H1_DIM,
-                NNUE_H2_DIM,
-                NNUE_H3_DIM,
-                NNUE_OUT_DIM,
-            )
-        {
-            return Err(format!(
-                "AXV2 shape mismatch: got ({in_dim},{h1_dim},{h2_dim},{h3_dim},{out_dim}), expected ({NNUE_IN_DIM},{NNUE_H1_DIM},{NNUE_H2_DIM},{NNUE_H3_DIM},{NNUE_OUT_DIM})"
-            ));
-        }
         let act_id = read_u32(28);
-        let activation = AfterstateActivation::from_id(act_id)
-            .ok_or_else(|| format!("unknown AXV2 activation id: {act_id}"))?;
+        let feat_ver_id = read_u32(32);
         let meta_len = read_u32(40) as usize;
 
+        if h1_dim != NNUE_H1_DIM || h3_dim != NNUE_H3_DIM || out_dim != NNUE_OUT_DIM {
+            return Err(format!(
+                "AXV2 unsupported layer dims: h1={h1_dim} h3={h3_dim} out={out_dim} (expected 256/32/2)"
+            ));
+        }
+        if !(16..=NNUE_MAX_H2_DIM).contains(&h2_dim) || !h2_dim.is_multiple_of(8) {
+            return Err(format!(
+                "AXV2 unsupported h2_dim={h2_dim} (expected multiple of 8 in 16..={NNUE_MAX_H2_DIM})"
+            ));
+        }
+        let feature_version = if version == AXV2_FORMAT_VERSION {
+            if in_dim != NNUE_IN_DIM {
+                return Err(format!(
+                    "AXV2 v1 expects in_dim={NNUE_IN_DIM}, got {in_dim}"
+                ));
+            }
+            AfterstateFeatureVersion::V2_0
+        } else {
+            let fv = AfterstateFeatureVersion::from_id(feat_ver_id)
+                .ok_or_else(|| format!("unknown AXV2 feature_version id: {feat_ver_id}"))?;
+            if in_dim != fv.feature_dim() {
+                return Err(format!(
+                    "AXV2 v2 feature_version {} expects in_dim={}, got {in_dim}",
+                    fv.name(),
+                    fv.feature_dim()
+                ));
+            }
+            fv
+        };
+        let activation = AfterstateActivation::from_id(act_id)
+            .ok_or_else(|| format!("unknown AXV2 activation id: {act_id}"))?;
+
+        let expected_fp32_bytes = nnue_param_count(in_dim, h2_dim) * std::mem::size_of::<f32>();
         let weights_start = 44usize
             .checked_add(meta_len)
             .ok_or_else(|| "AXV2 metadata length overflow".to_string())?;
-        if weights_start + NNUE_FP32_BYTES != payload_end {
+        if weights_start + expected_fp32_bytes != payload_end {
             return Err(format!(
                 "AXV2 payload size mismatch: expected {} bytes of weights, got {}",
-                NNUE_FP32_BYTES,
+                expected_fp32_bytes,
                 payload_end.saturating_sub(weights_start)
             ));
         }
 
-        let metadata: Axv2Metadata = if meta_len > 0 {
+        let mut metadata: Axv2Metadata = if meta_len > 0 {
             serde_json::from_slice(&bytes[44..weights_start])
                 .map_err(|e| format!("parse AXV2 metadata: {e}"))?
         } else {
             Axv2Metadata::default()
         };
+        if metadata.feature_version.is_empty() {
+            metadata.feature_version = feature_version.name().to_string();
+        }
+        if metadata.h2_dim == 0 {
+            metadata.h2_dim = h2_dim;
+        }
 
         let mut cursor = weights_start;
         let mut read_f32s = |count: usize| -> Result<Vec<f32>, String> {
@@ -793,19 +959,17 @@ impl AfterstateNnue {
             Ok(out)
         };
 
-        let w1 = read_f32s(NNUE_IN_DIM * NNUE_H1_DIM)?;
+        let w1 = read_f32s(in_dim * NNUE_H1_DIM)?;
         let b1_vec = read_f32s(NNUE_H1_DIM)?;
-        let w2 = read_f32s(NNUE_H1_DIM * NNUE_H2_DIM)?;
-        let b2_vec = read_f32s(NNUE_H2_DIM)?;
-        let w3 = read_f32s(NNUE_H2_DIM * NNUE_H3_DIM)?;
+        let w2 = read_f32s(NNUE_H1_DIM * h2_dim)?;
+        let b2 = read_f32s(h2_dim)?;
+        let w3 = read_f32s(h2_dim * NNUE_H3_DIM)?;
         let b3_vec = read_f32s(NNUE_H3_DIM)?;
         let w4_vec = read_f32s(NNUE_H3_DIM * NNUE_OUT_DIM)?;
         let b4_vec = read_f32s(NNUE_OUT_DIM)?;
 
         let mut b1 = [0.0f32; NNUE_H1_DIM];
         b1.copy_from_slice(&b1_vec);
-        let mut b2 = [0.0f32; NNUE_H2_DIM];
-        b2.copy_from_slice(&b2_vec);
         let mut b3 = [0.0f32; NNUE_H3_DIM];
         b3.copy_from_slice(&b3_vec);
         let mut w4 = [0.0f32; NNUE_H3_DIM * NNUE_OUT_DIM];
@@ -814,6 +978,9 @@ impl AfterstateNnue {
         b4.copy_from_slice(&b4_vec);
 
         Ok(Self {
+            feature_version,
+            in_dim,
+            h2_dim,
             activation,
             w1,
             b1,
@@ -924,6 +1091,12 @@ fn eval_act_simd<S: Simd>(simd: S, act: AfterstateActivation, x: S::f32s) -> S::
             let clamped = simd.min_f32s(simd.max_f32s(x, zero), simd.splat_f32s(1.0));
             simd.mul_f32s(clamped, clamped)
         }
+        AfterstateActivation::LeakyRelu => {
+            let alpha = simd.splat_f32s(LEAKY_RELU_ALPHA);
+            let pos = simd.max_f32s(x, zero);
+            let neg = simd.min_f32s(x, zero);
+            simd.mul_add_e_f32s(neg, alpha, pos)
+        }
     }
 }
 
@@ -934,8 +1107,9 @@ impl SimdDispatchOp for EvalSparseOp<'_> {
     fn run_simd<S: Simd>(self, simd: S) -> AfterstateValue {
         let m = self.model;
         let act = m.activation;
+        let h2_dim = m.h2_dim;
 
-        // 1. Copy 1 KiB static base + sparse dynamic accumulation (L1: ~20 active features -> 256)
+        // 1. Copy 1 KiB static base + sparse dynamic accumulation (L1: ~20-45 active features -> 256)
         let mut h1 = self.static_acc.h1;
         {
             let (dst, _) = S::as_mut_simd_f32s(h1.as_mut_slice());
@@ -960,26 +1134,34 @@ impl SimdDispatchOp for EvalSparseOp<'_> {
             }
         }
 
-        // 2. Layer 2: [256 -> 32] with zero-skipping & zero horizontal reduction
-        let mut h2 = m.b2;
+        // 2. Layer 2: [256 -> h2_dim] with zero-skipping & zero horizontal reduction
+        let mut h2_buf = [0.0f32; NNUE_MAX_H2_DIM];
+        let h2 = &mut h2_buf[..h2_dim];
+        h2.copy_from_slice(&m.b2);
         {
-            let (dst2, _) = S::as_mut_simd_f32s(h2.as_mut_slice());
+            let (dst2, dst2_tail) = S::as_mut_simd_f32s(h2);
             for (i, &a) in h1.iter().enumerate() {
                 if a != 0.0 {
                     let av = simd.splat_f32s(a);
-                    let row = &m.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
-                    let (src, _) = S::as_simd_f32s(row);
+                    let row = &m.w2[i * h2_dim..(i + 1) * h2_dim];
+                    let (src, src_tail) = S::as_simd_f32s(row);
                     for (d, &s) in dst2.iter_mut().zip(src.iter()) {
                         *d = simd.mul_add_e_f32s(s, av, *d);
+                    }
+                    for (d, &s) in dst2_tail.iter_mut().zip(src_tail.iter()) {
+                        *d += a * s;
                     }
                 }
             }
             for d in dst2.iter_mut() {
                 *d = eval_act_simd(simd, act, *d);
             }
+            for d in dst2_tail.iter_mut() {
+                *d = act.eval_scalar(*d);
+            }
         }
 
-        // 3. Layer 3: [32 -> 32] with zero-skipping & zero horizontal reduction
+        // 3. Layer 3: [h2_dim -> 32] with zero-skipping & zero horizontal reduction
         let mut h3 = m.b3;
         {
             let (dst3, _) = S::as_mut_simd_f32s(h3.as_mut_slice());
@@ -1015,6 +1197,7 @@ impl SimdDispatchOp for EvalSparseOp<'_> {
     fn run_sse2(self) -> AfterstateValue {
         let m = self.model;
         let act = m.activation;
+        let h2_dim = m.h2_dim;
 
         let mut h1 = self.static_acc.h1;
         for e in self.dyn_entries {
@@ -1031,14 +1214,16 @@ impl SimdDispatchOp for EvalSparseOp<'_> {
             }
         }
 
-        let mut h2 = m.b2;
+        let mut h2_buf = [0.0f32; NNUE_MAX_H2_DIM];
+        let h2 = &mut h2_buf[..h2_dim];
+        h2.copy_from_slice(&m.b2);
         for (i, &z) in h1.iter().enumerate() {
             let a = act.eval_scalar(z);
             if a != 0.0 {
                 let av = f32x4::splat(a);
-                let row = &m.w2[i * NNUE_H2_DIM..(i + 1) * NNUE_H2_DIM];
+                let row = &m.w2[i * h2_dim..(i + 1) * h2_dim];
                 let mut j = 0usize;
-                while j < NNUE_H2_DIM {
+                while j < h2_dim {
                     let d = f32x4::from([h2[j], h2[j + 1], h2[j + 2], h2[j + 3]]);
                     let s = f32x4::from([row[j], row[j + 1], row[j + 2], row[j + 3]]);
                     let out: [f32; 4] = s.mul_add(av, d).into();

@@ -4,7 +4,10 @@ use eframe::egui;
 use rl_models::{CompatibilityStatus, ModelCapabilities, ModelEntry};
 use updater::{UpdateChannel, current_platform_key};
 
-use crate::config::{HudDockSide, HudMode, MirrorPreference, OverlayPresetMode, ThemeMode};
+use crate::config::{
+    HudDockSide, HudMode, MirrorPreference, OverlayPresetMode, ThemeMode, UI_ZOOM_PRESETS,
+    sanitize_ui_zoom,
+};
 use crate::overlay_builders::{
     HUD_SYNTHESIS_GAP, HUD_VIEWPORT_MARGIN, HudPlacementInput, VirtualHudElementKind,
     VirtualHudObstacle, collect_virtual_hud_elements, free_anchor_from_top_left,
@@ -15,10 +18,11 @@ use crate::state::{
     format_character_button_label, friendly_model_display_name,
 };
 use crate::theme::{
-    Palette, accent_frame, alt_frame, card_frame, chip_button, danger_button, danger_frame,
-    danger_outline_button, disabled_button, disabled_frame, flat_slider, metric_progress_bar,
-    pill_badge, primary_button, secondary_button, segmented_toggle_2, segmented_toggle_2_ex,
-    segmented_toggle_3, segmented_toggle_4, segmented_toggle_5_with_dots, toggle_switch,
+    Palette, accent_frame, alt_frame, bold_text, card_frame, chip_button, danger_button,
+    danger_frame, danger_outline_button, disabled_button, disabled_frame, flat_slider,
+    metric_progress_bar, pill_badge, primary_button, secondary_button, segmented_toggle_2,
+    segmented_toggle_2_ex, segmented_toggle_3, segmented_toggle_4, segmented_toggle_5_with_dots,
+    toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
@@ -67,13 +71,8 @@ pub(crate) fn settings_header_bar(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("设置")
-                            .size(15.5)
-                            .strong()
-                            .color(p.text),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                    egui::Label::new(bold_text("设置", 16.0, p.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 ui.add_space(4.0);
 
@@ -117,13 +116,8 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("外观主题")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("外观主题", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             let active_idx = match state.config.theme_mode {
                 ThemeMode::Light => 0,
@@ -166,18 +160,120 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
                 }
             });
         });
+        ui.add_space(7.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+            ui.add(
+                egui::Label::new(bold_text("界面缩放", 13.0, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            let cur_zoom = sanitize_ui_zoom(state.config.ui_zoom);
+            let zoom_idx = UI_ZOOM_PRESETS
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    ((*a - cur_zoom).abs())
+                        .partial_cmp(&((*b - cur_zoom).abs()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(1);
+            if let Some(clicked) = segmented_toggle_5_with_dots(
+                ui,
+                "settings_ui_zoom_toggle",
+                ["90%", "100%", "110%", "125%", "150%"],
+                zoom_idx,
+                [false; 5],
+                [None; 5],
+                25.0,
+                p,
+            ) {
+                actions.push(Message::SetUiZoom(UI_ZOOM_PRESETS[clicked]));
+            }
+            ui.label(
+                egui::RichText::new("低分屏或高分屏下可微调主界面文字与控件尺寸")
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+        });
+        ui.add_space(7.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+            ui.add(
+                egui::Label::new(bold_text("界面字体", 13.0, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            let default_label = match crate::theme::default_cjk_font_family() {
+                Some(name) => format!("跟随系统默认（{name}）"),
+                None => "跟随系统默认".to_string(),
+            };
+            let families = crate::theme::available_system_font_families();
+            let selected_text = match state.config.ui_font_family.as_deref() {
+                Some(fam) => {
+                    if families.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
+                        fam.to_string()
+                    } else {
+                        format!("{fam}（未安装，已回退默认）")
+                    }
+                }
+                None => default_label.clone(),
+            };
+            let combo_w = (ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    selected_text.clone(),
+                    egui::FontId::proportional(12.5),
+                    p.text,
+                )
+                .size()
+                .x
+            }) + 32.0)
+                .clamp(210.0, 320.0);
+            egui::ComboBox::from_id_salt("settings_ui_font_combo")
+                .width(combo_w)
+                .selected_text(egui::RichText::new(&selected_text).size(12.5).color(p.text))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(combo_w.max(240.0));
+                    if ui
+                        .selectable_label(
+                            state.config.ui_font_family.is_none(),
+                            egui::RichText::new(&default_label).size(12.5),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Message::SetUiFontFamily(None));
+                    }
+                    for fam in families {
+                        let is_sel = state
+                            .config
+                            .ui_font_family
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(fam));
+                        if ui
+                            .selectable_label(is_sel, egui::RichText::new(fam).size(12.5))
+                            .clicked()
+                        {
+                            actions.push(Message::SetUiFontFamily(Some(fam.clone())));
+                        }
+                    }
+                });
+            ui.label(
+                egui::RichText::new("同步作用于主界面与悬浮浮层")
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+        });
         ui.add_space(5.0);
         let cfg_hint = if state.sim_mode {
             "沙盒演示模式：主题与所有设置修改仅保留在内存中，不会写入本地配置文件"
         } else {
             "更改即时保存"
         };
-        ui.label(egui::RichText::new(cfg_hint).size(12.0).color(p.text_muted));
+        ui.label(egui::RichText::new(cfg_hint).size(12.5).color(p.text_muted));
         if state.config.theme_mode == ThemeMode::System && state.detected_system_dark.is_none() {
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new("当前桌面环境未能读取系统主题，默认使用浅色外观")
-                    .size(11.5)
+                    .size(12.2)
                     .color(p.text_muted),
             );
         }
@@ -198,13 +294,8 @@ fn overlay_player_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("悬浮浮层")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("悬浮浮层", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
 
             if toggle_switch(
@@ -239,7 +330,7 @@ fn overlay_player_card(
             }
             ui.label(
                 egui::RichText::new(state.config.overlay_preset.description())
-                    .size(11.5)
+                    .size(12.2)
                     .color(p.text_muted),
             );
         });
@@ -254,7 +345,7 @@ fn overlay_player_card(
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                     ui.label(
                         egui::RichText::new(format!("浮层启动异常：{ovl_err}"))
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.danger),
                     );
                     if secondary_button(ui, "重试启动浮层", p).clicked() {
@@ -397,12 +488,7 @@ fn overlay_player_card(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-                    ui.label(
-                        egui::RichText::new("卡片位置")
-                            .size(12.5)
-                            .strong()
-                            .color(p.text),
-                    );
+                    ui.label(bold_text("卡片位置", 13.0, p.text));
                     let mode_idx = HudMode::ALL
                         .iter()
                         .position(|&m| m == state.config.hud_mode)
@@ -425,7 +511,7 @@ fn overlay_player_card(
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                             ui.label(
                                 egui::RichText::new("停靠方向")
-                                    .size(12.0)
+                                    .size(12.5)
                                     .color(p.text_muted),
                             );
                             let side_idx = HudDockSide::ALL
@@ -456,7 +542,7 @@ fn overlay_player_card(
                         };
                         ui.label(
                             egui::RichText::new(dock_note)
-                                .size(11.5)
+                                .size(12.2)
                                 .color(p.text_muted),
                         );
                     }
@@ -465,7 +551,7 @@ fn overlay_player_card(
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                             ui.label(
                                 egui::RichText::new("相对坐标")
-                                    .size(12.0)
+                                    .size(12.5)
                                     .color(p.text_muted),
                             );
                             let ax = state.config.hud_free_anchor[0].clamp(0.0, 1.0) * 100.0;
@@ -484,14 +570,14 @@ fn overlay_player_card(
                             egui::RichText::new(
                                 "直接在画布上拖动预览条即可调整，靠近边缘或制作窗自动吸附",
                             )
-                            .size(11.5)
+                            .size(12.2)
                             .color(p.text_muted),
                         );
                     }
                     HudMode::Hidden => {
                         ui.label(
                             egui::RichText::new("已隐藏决策卡片，仅保留热键栏高亮与关键识别读数")
-                                .size(11.5)
+                                .size(12.2)
                                 .color(p.text_muted),
                         );
                     }
@@ -501,7 +587,7 @@ fn overlay_player_card(
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                     ui.label(
                         egui::RichText::new("不透明度")
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.text_muted),
                     );
                     let mut opacity = state.config.overlay_opacity;
@@ -524,7 +610,7 @@ fn overlay_player_card(
                             "{:.0}%",
                             state.config.overlay_opacity * 100.0
                         ))
-                        .size(11.5)
+                        .size(12.2)
                         .monospace()
                         .color(p.text_secondary),
                     );
@@ -545,7 +631,7 @@ fn overlay_player_card(
                             let (r, _) =
                                 ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 3.0, dot_col);
-                            ui.label(egui::RichText::new(label).size(11.0).color(p.text_muted));
+                            ui.label(egui::RichText::new(label).size(11.8).color(p.text_muted));
                         });
                     }
                 });
@@ -1106,13 +1192,8 @@ fn ffxiv_paths_and_dat_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("FFXIV 目录与角色档案")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("FFXIV 目录与角色档案", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             let (badge_fg, badge_bg) =
                 if state.dat_snapshot.is_some() || state.dat_mapped_skill_count > 0 {
@@ -1147,7 +1228,7 @@ fn ffxiv_paths_and_dat_card(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!("⚠ {err}"))
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.danger),
                     )
                     .wrap(),
@@ -1166,12 +1247,11 @@ fn ffxiv_paths_and_dat_card(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("提示：检测到游戏当前设为「全屏模式（独占全屏）」")
-                                .size(12.0)
-                                .strong()
-                                .color(p.warning_text),
-                        )
+                        egui::Label::new(bold_text(
+                            "提示：检测到游戏当前设为「全屏模式（独占全屏）」",
+                            12.5,
+                            p.warning_text,
+                        ))
                         .wrap(),
                     );
                     ui.add_space(2.0);
@@ -1180,7 +1260,7 @@ fn ffxiv_paths_and_dat_card(
                             egui::RichText::new(
                                 "纯外置工具无法在独占全屏下抓帧或叠加浮层，建议在游戏「系统设置 → 显示设置」中切换为「窗口全屏模式（无边框）」或「普通窗口模式」。",
                             )
-                            .size(11.5)
+                            .size(12.2)
                             .color(p.warning_text),
                         )
                         .wrap(),
@@ -1199,12 +1279,11 @@ fn ffxiv_paths_and_dat_card(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("提示：当前角色为手柄模式")
-                                .size(12.0)
-                                .strong()
-                                .color(p.warning_text),
-                        )
+                        egui::Label::new(bold_text(
+                            "提示：当前角色为手柄模式",
+                            12.5,
+                            p.warning_text,
+                        ))
                         .wrap(),
                     );
                     ui.add_space(2.0);
@@ -1213,7 +1292,7 @@ fn ffxiv_paths_and_dat_card(
                             egui::RichText::new(
                                 "暂未适配手柄十字热键栏，热键栏高亮与键位提示目前仅支持键鼠模式。",
                             )
-                            .size(11.5)
+                            .size(12.2)
                             .color(p.warning_text),
                         )
                         .wrap(),
@@ -1232,19 +1311,18 @@ fn ffxiv_paths_and_dat_card(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("提示：未激活游戏原生字体（请配置游戏安装目录）")
-                                .size(12.0)
-                                .strong()
-                                .color(p.warning_text),
-                        )
+                        egui::Label::new(bold_text(
+                            "提示：未激活游戏原生字体（请配置游戏安装目录）",
+                            12.5,
+                            p.warning_text,
+                        ))
                         .wrap(),
                     );
                     ui.add_space(2.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(font_warn)
-                                .size(11.5)
+                                .size(12.2)
                                 .color(p.warning_text),
                         )
                         .wrap(),
@@ -1260,13 +1338,8 @@ fn ffxiv_paths_and_dat_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0, 2.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("FF14 游戏安装目录")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("FF14 游戏安装目录", 13.0, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if state.config.ffxiv_game_dir_override.is_some() {
                 pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
@@ -1307,7 +1380,7 @@ fn ffxiv_paths_and_dat_card(
                 egui::RichText::new(
                     "指向含 game/sqpack 的安装目录，自动加载原版字体、配方库与物品图标",
                 )
-                .size(11.5)
+                .size(12.2)
                 .color(p.text_muted),
             );
         });
@@ -1342,13 +1415,8 @@ fn ffxiv_paths_and_dat_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0, 2.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("角色配置目录（可选覆盖）")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("角色配置目录（可选覆盖）", 13.0, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if state.config.ffxiv_config_dir_override.is_some() {
                 pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
@@ -1366,7 +1434,7 @@ fn ffxiv_paths_and_dat_card(
                 egui::RichText::new(
                     "留空自动从游戏目录推导；也可手动指定配置根目录或 FFXIV_CHR* 角色文件夹",
                 )
-                .size(11.5)
+                .size(12.2)
                 .color(p.text_muted),
             );
         });
@@ -1409,7 +1477,7 @@ fn ffxiv_paths_and_dat_card(
             } else {
                 ui.label(
                     egui::RichText::new("支持粘贴带引号路径，按 Enter 也可直接保存")
-                        .size(11.5)
+                        .size(12.2)
                         .color(p.text_muted),
                 );
             }
@@ -1430,12 +1498,7 @@ fn ffxiv_paths_and_dat_card(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-                ui.label(
-                    egui::RichText::new("角色档案")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                );
+                ui.label(bold_text("角色档案", 13.0, p.text));
                 for (idx, ch) in state.characters.iter().enumerate() {
                     let active = state.active_character_id.as_deref() == Some(ch.id.as_str());
                     let label = format_character_button_label(idx, ch);
@@ -1465,18 +1528,13 @@ fn ffxiv_paths_and_dat_card(
             ui.add_space(9.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                ui.label(
-                    egui::RichText::new("热键栏键位核对")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                );
+                ui.label(bold_text("热键栏键位核对", 13.0, p.text));
                 let mut preview_job = state.config.selected_job;
                 egui::ComboBox::from_id_salt("settings_dat_job_preview_combo")
                     .width(96.0)
                     .selected_text(
                         egui::RichText::new(preview_job.full_name_cn())
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.text),
                     )
                     .show_ui(ui, |ui| {
@@ -1489,7 +1547,7 @@ fn ffxiv_paths_and_dat_card(
                 }
                 ui.label(
                     egui::RichText::new("切换可预览任意生产职业的快捷栏绑定")
-                        .size(11.5)
+                        .size(12.2)
                         .color(p.text_muted),
                 );
             });
@@ -1502,25 +1560,20 @@ fn ffxiv_paths_and_dat_card(
                     .striped(true)
                     .show(ui, |ui| {
                         for hdr in ["技能", "热键栏位置", "快捷键", "状态"] {
-                            ui.label(
-                                egui::RichText::new(hdr)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(p.text_muted),
-                            );
+                            ui.label(bold_text(hdr, 11.8, p.text_muted));
                         }
                         ui.end_row();
                         for d in &state.dat_diagnostics {
-                            ui.label(egui::RichText::new(&d.action_cn).size(12.0).color(p.text));
+                            ui.label(egui::RichText::new(&d.action_cn).size(12.5).color(p.text));
                             ui.label(
                                 egui::RichText::new(&d.hotbar)
-                                    .size(11.5)
+                                    .size(12.2)
                                     .monospace()
                                     .color(p.text_muted),
                             );
                             ui.label(
                                 egui::RichText::new(&d.keybind)
-                                    .size(11.5)
+                                    .size(12.2)
                                     .monospace()
                                     .color(p.accent_text),
                             );
@@ -1566,13 +1619,8 @@ fn capture_backend_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("抓帧方案")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("抓帧方案", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
 
             let options = platform::available_capture_backends();
@@ -1600,7 +1648,7 @@ fn capture_backend_card(
 
             egui::ComboBox::from_id_salt("settings_capture_backend_combo")
                 .width(combo_w)
-                .selected_text(egui::RichText::new(selected_label).size(12.0).color(p.text))
+                .selected_text(egui::RichText::new(selected_label).size(12.5).color(p.text))
                 .show_ui(ui, |ui| {
                     ui.set_min_width(combo_w.max(260.0));
                     for opt in &options {
@@ -1628,7 +1676,7 @@ fn capture_backend_card(
             egui::RichText::new(
                 "默认推荐「自动选择」；独占全屏模式不可抓帧或叠加浮层，推荐在游戏中使用「窗口全屏」或「普通窗口」模式；若遇到黑屏或闪烁，可在此即时切换兼容抓帧方案（无需重启）",
             )
-            .size(11.5)
+            .size(12.2)
             .color(p.text_muted),
         );
     });
@@ -1642,13 +1690,8 @@ fn solver_goal_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &m
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("多档收藏目标")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("多档收藏目标", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             let is_multi = state.config.collectible_goal_mode == CollectibleGoalMode::MultiTier;
             let (multi_r, top_r) = segmented_toggle_2(
@@ -1680,7 +1723,7 @@ fn solver_goal_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &m
                 "冲最高档模式，按单最高档门槛优化以提升满档率；常规 HQ 与单一硬门槛配方不受影响"
             }
         };
-        ui.label(egui::RichText::new(hint).size(12.0).color(p.text_muted));
+        ui.label(egui::RichText::new(hint).size(12.5).color(p.text_muted));
     });
 }
 
@@ -1692,13 +1735,8 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("模型")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("模型", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if active.loaded_in_memory {
                 pill_badge(ui, "已启用", p.progress, p.progress_soft)
@@ -1720,17 +1758,12 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                ui.label(
-                    egui::RichText::new(active.compact_badge())
-                        .size(13.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .on_hover_text(active.tech_summary());
+                ui.label(bold_text(active.compact_badge(), 14.0, p.text))
+                    .on_hover_text(active.tech_summary());
                 if active.size_bytes > 0 {
                     ui.label(
                         egui::RichText::new(format!("{:.0} KB", active.size_bytes as f64 / 1024.0))
-                            .size(11.5)
+                            .size(12.2)
                             .monospace()
                             .color(p.text_muted),
                     )
@@ -1782,7 +1815,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                     ui.label(
                         egui::RichText::new("尚未下载模型，可获取模型列表后下载")
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.accent_text),
                     );
                     if state.manifest_refreshing {
@@ -1841,14 +1874,11 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(friendly_model_display_name(
-                                            &entry.display_name,
-                                        ))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(p.disabled_text),
-                                    )
+                                    egui::Label::new(bold_text(
+                                        friendly_model_display_name(&entry.display_name),
+                                        13.0,
+                                        p.disabled_text,
+                                    ))
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_text(&tech_tip);
@@ -1872,14 +1902,11 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(friendly_model_display_name(
-                                            &entry.display_name,
-                                        ))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(p.text),
-                                    )
+                                    egui::Label::new(bold_text(
+                                        friendly_model_display_name(&entry.display_name),
+                                        13.0,
+                                        p.text,
+                                    ))
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_text(&tech_tip);
@@ -1891,7 +1918,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                 };
                                 ui.label(
                                     egui::RichText::new(size_label)
-                                        .size(11.0)
+                                        .size(11.8)
                                         .monospace()
                                         .color(p.text_muted),
                                 );
@@ -1959,13 +1986,8 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("应用更新")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("应用更新", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             let version_badge = state.version_badge_text();
             let mut version_tip =
@@ -2014,7 +2036,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
             ui.label(
                 egui::RichText::new("更新通道")
-                    .size(12.0)
+                    .size(12.5)
                     .color(p.text_muted),
             );
             let (stable_r, dev_r) = segmented_toggle_2(
@@ -2034,7 +2056,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             }
 
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("下载源").size(12.0).color(p.text_muted));
+            ui.label(egui::RichText::new("下载源").size(12.5).color(p.text_muted));
             let (cn_r, gh_r) = segmented_toggle_2(
                 ui,
                 "updater_mirror_toggle",
@@ -2057,14 +2079,14 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             UpdaterUiState::Idle => {
                 ui.label(
                     egui::RichText::new("自动选择最快下载源，更新包自动校验完整性")
-                        .size(11.5)
+                        .size(12.2)
                         .color(p.text_muted),
                 );
             }
             UpdaterUiState::Checking => {
                 ui.label(
                     egui::RichText::new("正在检查新版本…")
-                        .size(12.0)
+                        .size(12.5)
                         .color(p.accent_text),
                 );
             }
@@ -2099,7 +2121,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                                 "{source_label} · {:.1} MB",
                                 *size_bytes as f64 / (1024.0 * 1024.0)
                             ))
-                            .size(11.5)
+                            .size(12.2)
                             .monospace()
                             .color(p.text_muted),
                         );
@@ -2117,7 +2139,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                     });
                     if !notes.trim().is_empty() {
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(notes).size(12.0).color(p.text));
+                        ui.label(egui::RichText::new(notes).size(12.5).color(p.text));
                     }
                 });
             }
@@ -2188,7 +2210,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                            ui.label(egui::RichText::new(err).size(12.0).color(p.danger));
+                            ui.label(egui::RichText::new(err).size(12.5).color(p.danger));
                             if let Some(dir) = dir_opt
                                 && secondary_button(ui, "打开下载目录手动替换", p).clicked()
                             {
@@ -2241,7 +2263,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                         egui::RichText::new(format!(
                             "新版本已替换完成，自动启动失败：{error}，请点击重试启动或手动重新打开"
                         ))
-                        .size(12.0)
+                        .size(12.5)
                         .color(p.danger),
                     );
                 });
@@ -2254,12 +2276,12 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                     p.winrate_soft,
                 );
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(reason).size(12.0).color(p.text));
+                ui.label(egui::RichText::new(reason).size(12.5).color(p.text));
             }
             UpdaterUiState::Error(err) => {
                 ui.label(
                     egui::RichText::new(format!("检查更新失败：{err}"))
-                        .size(12.0)
+                        .size(12.5)
                         .color(p.danger),
                 );
             }
@@ -2290,13 +2312,8 @@ fn experimental_features_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("实验性功能")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("实验性功能", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if enabled {
                 pill_badge(ui, "已开启", p.winrate, p.winrate_soft);
@@ -2328,7 +2345,7 @@ fn experimental_features_card(
                 "• 不读取透明目的列表（_ToDoList），也不依赖任务倒计时，无需手动打开「当前任务」窗口。",
             ] {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(line).size(11.5).color(p.text_secondary))
+                    egui::Label::new(egui::RichText::new(line).size(12.2).color(p.text_secondary))
                         .wrap(),
                 );
             }
@@ -2352,13 +2369,8 @@ fn history_storage_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("本地制作记录")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("本地制作记录", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if state.config.history_enabled {
                 pill_badge(ui, "记录中", p.progress, p.progress_soft);
@@ -2401,7 +2413,7 @@ fn history_storage_card(
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(
                 egui::RichText::new("保留天数")
-                    .size(12.0)
+                    .size(12.5)
                     .color(p.text_muted),
             );
             let days_idx = match state.config.history_max_days {
@@ -2433,7 +2445,7 @@ fn history_storage_card(
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new("容量上限")
-                    .size(12.0)
+                    .size(12.5)
                     .color(p.text_muted),
             );
             let mb_idx = match state.config.history_max_mb {
@@ -2478,7 +2490,7 @@ fn history_storage_card(
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                    ui.label(egui::RichText::new(desc).size(12.0).color(p.danger));
+                    ui.label(egui::RichText::new(desc).size(12.5).color(p.danger));
                     if danger_button(ui, "确认裁剪", p).clicked() {
                         actions.push(Message::ConfirmRetentionChange);
                     }
@@ -2497,7 +2509,7 @@ fn history_storage_card(
                     "已记录 {} 炉 · 占用 {:.1} MB",
                     stats.total_sessions, size_mb
                 ))
-                .size(12.0)
+                .size(12.5)
                 .monospace()
                 .color(p.text_secondary),
             );
@@ -2531,13 +2543,8 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("匿名数据反馈（可选）")
-                        .size(14.0)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text("匿名数据反馈（可选）", 14.5, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if state.telemetry_endpoint_error.is_some() {
                 pill_badge(ui, "端点无效 · 已关闭", p.danger, p.danger_soft);
@@ -2554,7 +2561,7 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
 
         if let Some(ref err_msg) = state.telemetry_endpoint_error {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(err_msg).size(11.5).color(p.danger));
+            ui.label(egui::RichText::new(err_msg).size(12.2).color(p.danger));
         }
 
         ui.add_space(6.0);
@@ -2578,7 +2585,7 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
                     "待上传：{} 条 · 已上传：{} 条",
                     telemetry_status.pending_count, telemetry_status.uploaded_count
                 ))
-                .size(11.5)
+                .size(12.2)
                 .monospace()
                 .color(p.text_muted),
             );
@@ -2610,7 +2617,7 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(sample_json)
-                                    .size(11.0)
+                                    .size(11.8)
                                     .monospace()
                                     .color(p.text_secondary),
                             )
@@ -2636,13 +2643,8 @@ fn advanced_debug_and_api_card(
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(
-            egui::Label::new(
-                egui::RichText::new("高级与调试")
-                    .size(14.0)
-                    .strong()
-                    .color(p.text),
-            )
-            .wrap_mode(egui::TextWrapMode::Extend),
+            egui::Label::new(bold_text("高级与调试", 14.5, p.text))
+                .wrap_mode(egui::TextWrapMode::Extend),
         );
 
         ui.add_space(7.0);
@@ -2688,7 +2690,7 @@ fn advanced_debug_and_api_card(
                     "识别位置微调 X={:+.1}px  Y={:+.1}px",
                     state.config.roi_calibration.dx, state.config.roi_calibration.dy
                 ))
-                .size(12.0)
+                .size(12.5)
                 .monospace()
                 .color(p.text_secondary),
             );
@@ -2755,12 +2757,7 @@ fn advanced_debug_and_api_card(
         ui.add_space(9.0);
         alt_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new("诊断与运行参数")
-                    .size(11.5)
-                    .strong()
-                    .color(p.text_secondary),
-            );
+            ui.label(bold_text("诊断与运行参数", 12.2, p.text_secondary));
             ui.add_space(3.0);
             ui.label(
                 egui::RichText::new(format!(
@@ -2769,13 +2766,13 @@ fn advanced_debug_and_api_card(
                     state.live.capture_backend_label,
                     state.live.buffer_to_game_scale
                 ))
-                .size(11.0)
+                .size(11.8)
                 .monospace()
                 .color(p.text_muted),
             );
             ui.label(
                 egui::RichText::new(format!("模型参数：{}", state.active_model.tech_summary()))
-                    .size(11.0)
+                    .size(11.8)
                     .monospace()
                     .color(p.text_muted),
             );

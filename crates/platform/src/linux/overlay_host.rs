@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use overlay::{DirtyRect, LayerMask, OverlayHostStatus, OverlayScene, RenderedFrame};
+use overlay::{
+    DirtyRect, LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene, RenderedFrame,
+};
 
 use crate::linux::capture::HyprlandWindowInspector;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -282,6 +284,10 @@ impl OverlayHost {
 
     pub fn set_font_bytes(&self, font_bytes: Arc<[u8]>) {
         self.coordinator.set_font_bytes(Some(font_bytes));
+    }
+
+    pub fn set_font_set(&self, fonts: OverlayFontSet) {
+        self.coordinator.set_font_set(fonts);
     }
 
     pub fn set_target_foreground(&self, is_foreground: bool) {

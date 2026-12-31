@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use ::overlay::{LayerMask, OverlayHostStatus, OverlayScene};
+use ::overlay::{LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -204,6 +204,10 @@ impl OverlayBackend for WindowsOverlayBackend {
 
     fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>) {
         self.coordinator.set_font_bytes(bytes);
+    }
+
+    fn set_font_set(&self, fonts: OverlayFontSet) {
+        self.coordinator.set_font_set(fonts);
     }
 
     fn set_target_foreground(&self, is_foreground: bool) {

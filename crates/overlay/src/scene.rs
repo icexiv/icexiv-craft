@@ -349,6 +349,12 @@ pub enum OverlayPrimitive {
         font_size: f32,
         padding: (f32, f32),
         radius: f32,
+        /// 可选独立边框颜色（为空时默认回退到 `text_color.with_alpha(175)`）
+        #[serde(default)]
+        border_color: Option<Color>,
+        /// 是否使用粗体/中等字重（推荐热键标签等核心高亮文字设为 `true`）
+        #[serde(default)]
+        bold: bool,
     },
     /// 规则网格（热键栏 12 格：支持 1×12 / 2×6 / 3×4 / 4×3 / 6×2 / 12×1、单元格高亮与角标）
     Grid {

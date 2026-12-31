@@ -1,7 +1,7 @@
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont, point};
 use tiny_skia::{
     Color as SkiaColor, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke,
     StrokeDash, Transform,
@@ -291,9 +291,36 @@ fn is_rect_fully_transparent(pixmap: &Pixmap, rect: DirtyRect) -> bool {
     true
 }
 
+/// 单个字体面的原始字节与 `.ttc` 集合索引（避免丢弃多面字体索引）
+#[derive(Debug, Clone)]
+pub struct OverlayFontFace {
+    pub bytes: Arc<[u8]>,
+    pub face_index: u32,
+}
+
+impl OverlayFontFace {
+    pub fn new(bytes: Arc<[u8]>, face_index: u32) -> Self {
+        Self { bytes, face_index }
+    }
+}
+
+/// 浮层渲染器使用的双字重字体配置（Regular + 可选 Bold/Medium）
+#[derive(Debug, Clone, Default)]
+pub struct OverlayFontSet {
+    pub regular: Option<OverlayFontFace>,
+    pub bold: Option<OverlayFontFace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextWeight {
+    Regular,
+    Bold,
+}
+
 /// 后端无关软件渲染器（基于 `tiny-skia` + `ab_glyph` + 内置 5×7 位图 ASCII 回退）
 pub struct OverlayRenderer {
     font: Option<FontArc>,
+    font_bold: Option<FontArc>,
     cache: Mutex<RendererCache>,
 }
 
@@ -301,6 +328,7 @@ impl Clone for OverlayRenderer {
     fn clone(&self) -> Self {
         Self {
             font: self.font.clone(),
+            font_bold: self.font_bold.clone(),
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -313,11 +341,12 @@ impl Default for OverlayRenderer {
 }
 
 impl OverlayRenderer {
-    /// 创建渲染器并尝试自动探测本机常见无衬线 / CJK 字体；未找到时静默回退至内置位图字体
+    /// 创建渲染器并尝试自动探测本机常见无衬线 / CJK 字体（含常规与粗体面）；未找到时静默回退至内置位图字体
     pub fn new_with_system_fonts() -> Self {
-        let font = discover_system_font();
+        let (font, font_bold) = discover_system_fonts();
         Self {
             font,
+            font_bold,
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -326,32 +355,91 @@ impl OverlayRenderer {
     pub fn new_bitmap_only() -> Self {
         Self {
             font: None,
+            font_bold: None,
             cache: Mutex::new(RendererCache::default()),
         }
     }
 
-    /// 使用调用方提供的 TTF/OTF 字体字节构造渲染器（如应用内嵌的无衬线 CJK 字体）
+    /// 使用调用方提供的 TTF/OTF/TTC 字体字节构造渲染器（默认 `face_index = 0`）
     pub fn with_font_bytes(bytes: Arc<[u8]>) -> Self {
-        let font = FontArc::try_from_vec(bytes.to_vec()).ok();
+        let font = parse_font_face(&bytes, 0);
         Self {
             font,
+            font_bold: None,
             cache: Mutex::new(RendererCache::default()),
         }
     }
 
-    /// 运行时替换字体数据
+    /// 使用调用方提供的 Regular / Bold 双字重字体集构造渲染器（保留 `.ttc` `face_index`）
+    pub fn with_font_set(fonts: &OverlayFontSet) -> Self {
+        let font = fonts
+            .regular
+            .as_ref()
+            .and_then(|f| parse_font_face(&f.bytes, f.face_index));
+        let font_bold = fonts
+            .bold
+            .as_ref()
+            .and_then(|f| parse_font_face(&f.bytes, f.face_index));
+        Self {
+            font,
+            font_bold,
+            cache: Mutex::new(RendererCache::default()),
+        }
+    }
+
+    /// 运行时替换常规字体数据（默认 `face_index = 0`）
     pub fn set_font_bytes(&mut self, bytes: &[u8]) -> bool {
-        match FontArc::try_from_vec(bytes.to_vec()) {
-            Ok(f) => {
+        self.set_font_face(bytes, 0)
+    }
+
+    /// 运行时替换常规字体数据并保留 `.ttc` `face_index`
+    pub fn set_font_face(&mut self, bytes: &[u8], face_index: u32) -> bool {
+        match parse_font_face(bytes, face_index) {
+            Some(f) => {
                 self.font = Some(f);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
+    }
+
+    /// 运行时替换粗体/中等字重字体数据并保留 `.ttc` `face_index`
+    pub fn set_bold_font_face(&mut self, bytes: &[u8], face_index: u32) -> bool {
+        match parse_font_face(bytes, face_index) {
+            Some(f) => {
+                self.font_bold = Some(f);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 运行时一次性替换 Regular / Bold 双字重字体集（保留 `.ttc` `face_index`）
+    pub fn set_font_set(&mut self, fonts: &OverlayFontSet) -> bool {
+        let mut applied = false;
+        if let Some(ref reg) = fonts.regular
+            && let Some(f) = parse_font_face(&reg.bytes, reg.face_index)
+        {
+            self.font = Some(f);
+            applied = true;
+        }
+        if let Some(ref bold) = fonts.bold {
+            if let Some(f) = parse_font_face(&bold.bytes, bold.face_index) {
+                self.font_bold = Some(f);
+                applied = true;
+            }
+        } else if applied {
+            self.font_bold = None;
+        }
+        applied
     }
 
     pub fn has_vector_font(&self) -> bool {
         self.font.is_some()
+    }
+
+    pub fn has_bold_font(&self) -> bool {
+        self.font_bold.is_some()
     }
 
     /// 最近一次渲染中非空图元的紧致像素包围盒（若上一帧全透明则为 `None`）
@@ -642,9 +730,9 @@ impl OverlayRenderer {
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
-                let (_, title_h) = self.measure_text(title, title_sz);
-                let (_, hero_h) = self.measure_text("Ag", hero_sz);
-                let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
+                let (_, title_h) = self.measure_text_weighted(title, title_sz, TextWeight::Bold);
+                let (_, hero_h) = self.measure_text_weighted("Ag", hero_sz, TextWeight::Bold);
+                let (_, keycap_h) = self.measure_text_weighted("Ag", keycap_sz, TextWeight::Bold);
                 let (_, row_h) = self.measure_text("Ag", row_sz);
                 let (_, muted_h) = self.measure_text("Ag", muted_sz);
                 let (_, legend_h) = self.measure_text("Ag", legend_sz);
@@ -968,6 +1056,8 @@ impl OverlayRenderer {
                 font_size,
                 padding,
                 radius,
+                border_color,
+                bold,
             } => {
                 if text.is_empty() {
                     return None;
@@ -976,10 +1066,15 @@ impl OverlayRenderer {
                 if !lx.is_finite() || !ly.is_finite() {
                     return None;
                 }
+                let weight = if *bold {
+                    TextWeight::Bold
+                } else {
+                    TextWeight::Regular
+                };
                 let px_size = (*font_size * ui_scale).clamp(8.0, 48.0);
                 let pad_x = (padding.0 * ui_scale).max(2.0);
                 let pad_y = (padding.1 * ui_scale).max(1.0);
-                let (tw, th) = self.measure_text(text, px_size);
+                let (tw, th) = self.measure_text_weighted(text, px_size, weight);
                 let box_w = tw + pad_x * 2.0;
                 let box_h = th + pad_y * 2.0;
 
@@ -991,7 +1086,9 @@ impl OverlayRenderer {
                 let by = ly.clamp(edge_pad, (ch - box_h - edge_pad).max(edge_pad));
 
                 let r = (*radius * ui_scale).max(0.0);
-                let stroke_w = (1.2 * ui_scale).max(1.0);
+                let stroke_w = (1.3 * ui_scale).max(1.0);
+                let resolved_border = border_color.unwrap_or_else(|| text_color.with_alpha(175));
+                let text_op = text_opacity(opacity);
                 fill_rounded_rect(
                     pixmap,
                     bx,
@@ -1008,17 +1105,25 @@ impl OverlayRenderer {
                     box_w,
                     box_h,
                     r,
-                    text_color.with_alpha(175).scale_alpha(opacity),
+                    resolved_border.scale_alpha(opacity),
                     stroke_w,
                     StrokeStyle::Solid,
                 );
-                self.draw_text(
+                let tx = (bx + pad_x).round();
+                // Optically center CJK/Latin glyphs inside the pill when font ascent includes
+                // extra internal leading (e.g. Microsoft YaHei height_unscaled / upem ≈ 1.32).
+                let optical_dy = -((th - px_size).max(0.0) * 0.25);
+                let ty = (by + pad_y + optical_dy).round();
+                self.draw_text_outlined(
                     pixmap,
                     text,
-                    bx + pad_x,
-                    by + pad_y,
+                    tx,
+                    ty,
                     px_size,
-                    text_color.scale_alpha(opacity),
+                    text_color.scale_alpha(text_op),
+                    weight,
+                    ui_scale,
+                    text_op,
                 );
                 DirtyRect::from_bounds_clamped(
                     bx,
@@ -1132,7 +1237,7 @@ impl OverlayRenderer {
                 // 单元格角标（仅当单元格足够容纳时绘制，保持简洁）
                 if cell_w >= 14.0 && cell_h >= 12.0 {
                     let font_sz = (cell_h * 0.28).clamp(8.5, 13.0);
-                    let label_fg = Color::WHITE.scale_alpha(opacity);
+                    let label_fg = Color::WHITE.scale_alpha(text_opacity(opacity));
                     let label_bg = Color::rgba(10, 14, 20, 196).scale_alpha(opacity);
                     let total = usize::from(rows) * usize::from(cols);
                     for (idx, text) in cell_labels.iter().take(total).enumerate() {
@@ -1181,9 +1286,9 @@ impl OverlayRenderer {
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
-                let (_, title_h) = self.measure_text(title, title_sz);
-                let (_, hero_h) = self.measure_text("Ag", hero_sz);
-                let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
+                let (_, title_h) = self.measure_text_weighted(title, title_sz, TextWeight::Bold);
+                let (_, hero_h) = self.measure_text_weighted("Ag", hero_sz, TextWeight::Bold);
+                let (_, keycap_h) = self.measure_text_weighted("Ag", keycap_sz, TextWeight::Bold);
                 let (_, row_h) = self.measure_text("Ag", row_sz);
                 let (_, muted_h) = self.measure_text("Ag", muted_sz);
                 let (_, legend_h) = self.measure_text("Ag", legend_sz);
@@ -1301,14 +1406,17 @@ impl OverlayRenderer {
                 );
 
                 // 标题与极细分隔线（超宽时省略号截断防溢出）
-                let title_fit = self.truncate_text_to_width(title, title_sz, inner_w_pre);
-                self.draw_text(
+                let text_op = text_opacity(opacity);
+                let title_fit =
+                    self.truncate_text_to_width_weighted(title, title_sz, inner_w_pre, TextWeight::Bold);
+                self.draw_text_weighted(
                     pixmap,
                     &title_fit,
                     x + pad_x,
                     y + pad_y,
                     title_sz,
-                    title_color.scale_alpha(opacity),
+                    title_color.scale_alpha(text_op),
+                    TextWeight::Bold,
                 );
                 let sep_y = y + pad_y + title_h + 7.0 * ui_scale;
                 draw_line(
@@ -1325,8 +1433,8 @@ impl OverlayRenderer {
                 // 渲染各样式行（为底部 Sparkline 预留专属空间，绝不重叠贴死）
                 let rows_limit_y = y + card_h - pad_y * 0.65 - spark_section_h;
                 let mut cur_y = sep_y + 8.0 * ui_scale;
-                let key_col = Color::rgba(154, 166, 186, 232).scale_alpha(opacity);
-                let default_val_col = Color::rgb(236, 240, 248).scale_alpha(opacity);
+                let key_col = Color::rgba(164, 176, 196, 238).scale_alpha(text_op);
+                let default_val_col = Color::rgb(240, 244, 252).scale_alpha(text_op);
                 let inner_w = card_w - pad_x * 2.0;
 
                 for (row, &rh) in rows.iter().zip(row_heights.iter()) {
@@ -1380,22 +1488,22 @@ impl OverlayRenderer {
 
                             let text_x = x + pad_x + 11.0 * ui_scale;
                             let name_y = cur_y + (rh - hero_h) * 0.5;
-                            let name_col = Color::rgb(252, 254, 255).scale_alpha(opacity);
-                            // 轻微半像素双描增强大号推荐技能清晰度
-                            self.draw_text(pixmap, action_name, text_x, name_y, hero_sz, name_col);
-                            self.draw_text(
+                            let name_col = Color::rgb(254, 254, 255).scale_alpha(text_op);
+                            self.draw_text_weighted(
                                 pixmap,
                                 action_name,
-                                text_x + 0.5,
+                                text_x,
                                 name_y,
                                 hero_sz,
-                                name_col.with_alpha((f32::from(name_col.a) * 0.65) as u8),
+                                name_col,
+                                TextWeight::Bold,
                             );
 
                             // 右侧独立高对比键帽 + 策略标签
                             let mut right_cursor = x + card_w - pad_x - 8.0 * ui_scale;
                             if let Some(kc) = keycap.as_deref().filter(|s| !s.is_empty()) {
-                                let (kw, _) = self.measure_text(kc, keycap_sz);
+                                let (kw, _) =
+                                    self.measure_text_weighted(kc, keycap_sz, TextWeight::Bold);
                                 let kc_pad_x = 8.0 * ui_scale;
                                 let kc_w = kw + kc_pad_x * 2.0;
                                 let kc_h = keycap_h + 7.0 * ui_scale;
@@ -1421,20 +1529,22 @@ impl OverlayRenderer {
                                     (1.2 * ui_scale).max(1.0),
                                     StrokeStyle::Solid,
                                 );
-                                self.draw_text(
+                                self.draw_text_weighted(
                                     pixmap,
                                     kc,
                                     kc_x + kc_pad_x,
                                     kc_y + 3.5 * ui_scale,
                                     keycap_sz,
-                                    accent.scale_alpha(opacity),
+                                    accent.scale_alpha(text_op),
+                                    TextWeight::Bold,
                                 );
                                 right_cursor = kc_x - 6.0 * ui_scale;
                             }
 
                             if let Some(tag) = strategy_tag.as_deref().filter(|s| !s.is_empty()) {
                                 let (tw, _) = self.measure_text(tag, legend_sz);
-                                let (aw, _) = self.measure_text(action_name, hero_sz);
+                                let (aw, _) =
+                                    self.measure_text_weighted(action_name, hero_sz, TextWeight::Bold);
                                 let tag_pad_x = 6.0 * ui_scale;
                                 let tag_w = tw + tag_pad_x * 2.0;
                                 let tag_x = right_cursor - tag_w;
@@ -1456,7 +1566,7 @@ impl OverlayRenderer {
                                         tag_x + tag_pad_x,
                                         tag_y + 2.5 * ui_scale,
                                         legend_sz,
-                                        accent.scale_alpha(opacity),
+                                        accent.scale_alpha(text_op),
                                     );
                                 }
                             }
@@ -1477,7 +1587,7 @@ impl OverlayRenderer {
                                 val_x,
                                 cur_y,
                                 muted_sz,
-                                Color::rgb(226, 232, 242).scale_alpha(opacity),
+                                Color::rgb(230, 236, 246).scale_alpha(text_op),
                             );
 
                             let bar_y = cur_y + muted_h + 4.0 * ui_scale;
@@ -1555,7 +1665,7 @@ impl OverlayRenderer {
                                     x + pad_x + 8.0 * ui_scale,
                                     cur_y + 5.0 * ui_scale + (li as f32) * (muted_h + line_gap),
                                     muted_sz,
-                                    col.scale_alpha(opacity),
+                                    col.scale_alpha(text_op),
                                 );
                             }
                         }
@@ -1571,15 +1681,15 @@ impl OverlayRenderer {
                                     x + pad_x,
                                     cur_y,
                                     muted_sz,
-                                    Color::rgba(134, 146, 168, 225).scale_alpha(opacity),
+                                    Color::rgba(146, 158, 178, 232).scale_alpha(text_op),
                                 );
                                 let (kw, _) = self.measure_text(key_text, muted_sz);
                                 x + pad_x + kw + 8.0 * ui_scale
                             };
                             let val_col = row
                                 .value_color
-                                .unwrap_or(Color::rgb(176, 186, 202))
-                                .scale_alpha(opacity);
+                                .unwrap_or(Color::rgb(184, 194, 210))
+                                .scale_alpha(text_op);
                             let val_max_w = (x + card_w - pad_x - val_x).max(40.0);
                             let lines = self.wrap_text_lines(&row.value, muted_sz, val_max_w, 2);
                             for (li, line) in lines.iter().enumerate() {
@@ -1601,7 +1711,7 @@ impl OverlayRenderer {
                             let val_x = x + pad_x + kw + 8.0 * ui_scale;
                             let val_col = row
                                 .value_color
-                                .map(|c| c.scale_alpha(opacity))
+                                .map(|c| c.scale_alpha(text_op))
                                 .unwrap_or(default_val_col);
                             let val_max_w = (x + card_w - pad_x - val_x).max(40.0);
                             let lines = self.wrap_text_lines(&row.value, row_sz, val_max_w, 2);
@@ -1661,7 +1771,7 @@ impl OverlayRenderer {
                                 leg_x,
                                 leg_y,
                                 legend_sz,
-                                Color::rgba(196, 206, 222, 232).scale_alpha(opacity),
+                                Color::rgba(204, 214, 230, 238).scale_alpha(text_op),
                             );
                             let (lw, _) = self.measure_text(&s.label, legend_sz);
                             leg_x += lw + 10.0 * ui_scale;
@@ -1677,7 +1787,7 @@ impl OverlayRenderer {
                                     right_x,
                                     leg_y,
                                     legend_sz,
-                                    Color::AMBER.scale_alpha(opacity),
+                                    Color::AMBER.scale_alpha(text_op),
                                 );
                             }
                         }
@@ -1827,13 +1937,15 @@ impl OverlayRenderer {
             accent_color.scale_alpha(opacity),
         );
 
+        let text_op = text_opacity(opacity);
+
         // 2. 待机单行极简胶囊模式（~36px 高）
         if is_idle_pill {
             let left_x = sx + 13.0 * s;
             let right_limit = sx + sw - 12.0 * s;
             let title_sz = (13.0 * s).clamp(10.0, 22.0);
             let tag_sz = (11.5 * s).clamp(9.0, 19.0);
-            let (_, title_h) = self.measure_text("Ag", title_sz);
+            let (_, title_h) = self.measure_text_weighted("Ag", title_sz, TextWeight::Bold);
             let (_, tag_h) = self.measure_text("Ag", tag_sz);
 
             let mut reserved_right = 0.0f32;
@@ -1850,7 +1962,7 @@ impl OverlayRenderer {
                         tx,
                         sy + (sh - tag_h) * 0.5,
                         tag_sz,
-                        Color::rgb(164, 176, 196).scale_alpha(opacity),
+                        Color::rgb(176, 188, 208).scale_alpha(text_op),
                     );
                     reserved_right = (right_limit - tx) + 10.0 * s;
                 } else {
@@ -1859,14 +1971,20 @@ impl OverlayRenderer {
             }
 
             let title_avail = (right_limit - left_x - reserved_right).max(36.0 * s);
-            let title_fit = self.truncate_text_to_width(action_name, title_sz, title_avail);
-            self.draw_text(
+            let title_fit = self.truncate_text_to_width_weighted(
+                action_name,
+                title_sz,
+                title_avail,
+                TextWeight::Bold,
+            );
+            self.draw_text_weighted(
                 pixmap,
                 &title_fit,
                 left_x,
                 sy + (sh - title_h) * 0.5,
                 title_sz,
-                Color::rgb(238, 244, 252).scale_alpha(opacity),
+                Color::rgb(244, 248, 255).scale_alpha(text_op),
+                TextWeight::Bold,
             );
             return DirtyRect::from_bounds_clamped(sx, sy, sx + sw, sy + sh, dirty_pad, cw_u, ch_u);
         }
@@ -1895,13 +2013,13 @@ impl OverlayRenderer {
         };
         let left_w = (left_right - left_x).max(60.0 * s);
 
-        let action_sz = (19.0 * s).clamp(13.0, 32.0);
-        let keycap_sz = (12.5 * s).clamp(9.5, 20.0);
+        let action_sz = (18.0 * s).clamp(13.0, 30.0);
+        let keycap_sz = (12.0 * s).clamp(9.5, 19.0);
         let tag_sz = (10.5 * s).clamp(8.5, 17.0);
-        let metrics_sz = (11.8 * s).clamp(9.0, 19.0);
+        let metrics_sz = (11.5 * s).clamp(9.0, 18.5);
 
-        let (_, action_h) = self.measure_text("坚信Ag", action_sz);
-        let (_, kc_h) = self.measure_text("Ag", keycap_sz);
+        let (_, action_h) = self.measure_text_weighted("坚信Ag", action_sz, TextWeight::Bold);
+        let (_, kc_h) = self.measure_text_weighted("Ag", keycap_sz, TextWeight::Bold);
         let (_, tag_h) = self.measure_text("Ag", tag_sz);
         let (_, met_h) = self.measure_text("Ag", metrics_sz);
 
@@ -1909,31 +2027,23 @@ impl OverlayRenderer {
         let kc_pad_y = 2.5 * s;
         let kc_box_h = kc_h + kc_pad_y * 2.0;
         let top_row_h = action_h.max(kc_box_h);
-        let block_gap = 7.5 * s;
+        let block_gap = 6.5 * s;
         let total_content_h = if metrics_line.is_empty() {
             top_row_h
         } else {
             top_row_h + block_gap + met_h
         };
-        let top_row_y = sy + ((sh - total_content_h) * 0.5).max(8.0 * s);
+        let top_row_y = sy + ((sh - total_content_h) * 0.5).max(7.0 * s);
 
         // 若无右侧走势图但有胜率读数，将其精致右对齐在顶部行最右侧
         let mut top_row_right = left_right;
         if !has_right && let Some(win_txt) = winrate_label.filter(|t| !t.is_empty()) {
-            let win_sz = (15.5 * s).clamp(11.0, 26.0);
-            let (ww, wh) = self.measure_text(win_txt, win_sz);
+            let win_sz = (15.0 * s).clamp(11.0, 25.0);
+            let (ww, wh) = self.measure_text_weighted(win_txt, win_sz, TextWeight::Bold);
             let wx = (top_row_right - ww).max(left_x + 80.0 * s);
             let wy = top_row_y + (top_row_h - wh) * 0.5;
-            let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(opacity);
-            self.draw_text(pixmap, win_txt, wx, wy, win_sz, wcol);
-            self.draw_text(
-                pixmap,
-                win_txt,
-                wx + 0.45,
-                wy,
-                win_sz,
-                wcol.with_alpha((f32::from(wcol.a) * 0.55) as u8),
-            );
+            let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(text_op);
+            self.draw_text_weighted(pixmap, win_txt, wx, wy, win_sz, wcol, TextWeight::Bold);
             top_row_right = wx - 10.0 * s;
         }
 
@@ -1941,7 +2051,9 @@ impl OverlayRenderer {
         let kc_clean = keycap.filter(|k| !k.is_empty());
         let kc_gap = 7.0 * s;
         let kc_w = kc_clean
-            .map(|kc| self.measure_text(kc, keycap_sz).0 + kc_pad_x * 2.0)
+            .map(|kc| {
+                self.measure_text_weighted(kc, keycap_sz, TextWeight::Bold).0 + kc_pad_x * 2.0
+            })
             .unwrap_or(0.0);
         let kc_reserved = if kc_clean.is_some() {
             kc_gap + kc_w
@@ -1949,18 +2061,23 @@ impl OverlayRenderer {
             0.0
         };
         let action_avail = ((top_row_right - left_x) - kc_reserved).max(40.0 * s);
-        let action_fit = self.truncate_text_to_width(action_name, action_sz, action_avail);
-        let (action_w, _) = self.measure_text(&action_fit, action_sz);
+        let action_fit = self.truncate_text_to_width_weighted(
+            action_name,
+            action_sz,
+            action_avail,
+            TextWeight::Bold,
+        );
+        let (action_w, _) = self.measure_text_weighted(&action_fit, action_sz, TextWeight::Bold);
         let action_y = top_row_y + (top_row_h - action_h) * 0.5;
-        let name_col = Color::rgb(252, 254, 255).scale_alpha(opacity);
-        self.draw_text(pixmap, &action_fit, left_x, action_y, action_sz, name_col);
-        self.draw_text(
+        let name_col = Color::rgb(254, 254, 255).scale_alpha(text_op);
+        self.draw_text_weighted(
             pixmap,
             &action_fit,
-            left_x + 0.45,
+            left_x,
             action_y,
             action_sz,
-            name_col.with_alpha((f32::from(name_col.a) * 0.60) as u8),
+            name_col,
+            TextWeight::Bold,
         );
 
         let mut cursor_x = left_x + action_w;
@@ -1987,13 +2104,14 @@ impl OverlayRenderer {
                 (1.1 * s).max(1.0),
                 StrokeStyle::Solid,
             );
-            self.draw_text(
+            self.draw_text_weighted(
                 pixmap,
                 kc,
                 kc_x + kc_pad_x,
                 kc_y + kc_pad_y,
                 keycap_sz,
-                accent_color.scale_alpha(opacity),
+                accent_color.scale_alpha(text_op),
+                TextWeight::Bold,
             );
             cursor_x = kc_x + kc_w;
         }
@@ -2029,7 +2147,7 @@ impl OverlayRenderer {
                     tag_x + tag_pad_x,
                     tag_y + tag_pad_y,
                     tag_sz,
-                    accent_color.with_alpha(230).scale_alpha(opacity),
+                    accent_color.with_alpha(238).scale_alpha(text_op),
                 );
             }
         }
@@ -2041,8 +2159,8 @@ impl OverlayRenderer {
             let metrics_y = top_row_y + top_row_h + block_gap;
             let metrics_fit = self.truncate_text_to_width(metrics_line, metrics_sz, left_w);
             let met_col = metrics_color
-                .unwrap_or(Color::rgb(206, 214, 228))
-                .scale_alpha(opacity);
+                .unwrap_or(Color::rgb(214, 222, 236))
+                .scale_alpha(text_op);
             self.draw_text(pixmap, &metrics_fit, left_x, metrics_y, metrics_sz, met_col);
             drawn_max_y = drawn_max_y.max(metrics_y + met_h);
         }
@@ -2053,26 +2171,18 @@ impl OverlayRenderer {
             let right_right = sx + sw - 12.0 * s;
             let right_w = (right_right - right_x).max(60.0 * s);
 
-            let hdr_y = sy + 9.0 * s;
-            let win_sz = (14.5 * s).clamp(10.5, 24.0);
+            let hdr_y = sy + 8.0 * s;
+            let win_sz = (14.0 * s).clamp(10.5, 23.0);
             let leg_sz = (10.0 * s).clamp(8.5, 16.0);
-            let (_, win_h) = self.measure_text("94%", win_sz);
+            let (_, win_h) = self.measure_text_weighted("94%", win_sz, TextWeight::Bold);
             let (_, leg_h) = self.measure_text("胜率", leg_sz);
 
             let mut max_leg_x = right_right;
             if let Some(win_txt) = winrate_label.filter(|t| !t.is_empty()) {
-                let (ww, _) = self.measure_text(win_txt, win_sz);
+                let (ww, _) = self.measure_text_weighted(win_txt, win_sz, TextWeight::Bold);
                 let wx = (right_right - ww).max(right_x + 40.0 * s);
-                let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(opacity);
-                self.draw_text(pixmap, win_txt, wx, hdr_y, win_sz, wcol);
-                self.draw_text(
-                    pixmap,
-                    win_txt,
-                    wx + 0.45,
-                    hdr_y,
-                    win_sz,
-                    wcol.with_alpha((f32::from(wcol.a) * 0.55) as u8),
-                );
+                let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(text_op);
+                self.draw_text_weighted(pixmap, win_txt, wx, hdr_y, win_sz, wcol, TextWeight::Bold);
                 max_leg_x = wx - 7.0 * s;
             }
 
@@ -2106,7 +2216,7 @@ impl OverlayRenderer {
                     leg_x,
                     leg_y,
                     leg_sz,
-                    Color::rgba(176, 188, 206, 222).scale_alpha(opacity),
+                    Color::rgba(190, 202, 220, 232).scale_alpha(text_op),
                 );
                 leg_x += lw + 8.0 * s;
             }
@@ -2130,8 +2240,25 @@ impl OverlayRenderer {
         DirtyRect::from_bounds_clamped(sx, sy, sx + sw, drawn_max_y, dirty_pad, cw_u, ch_u)
     }
 
+    fn font_for_weight(&self, weight: TextWeight) -> Option<&FontArc> {
+        match weight {
+            TextWeight::Bold => self.font_bold.as_ref().or(self.font.as_ref()),
+            TextWeight::Regular => self.font.as_ref(),
+        }
+    }
+
     fn truncate_text_to_width(&self, text: &str, px_size: f32, max_width: f32) -> String {
-        if self.measure_text(text, px_size).0 <= max_width || max_width <= 12.0 {
+        self.truncate_text_to_width_weighted(text, px_size, max_width, TextWeight::Regular)
+    }
+
+    fn truncate_text_to_width_weighted(
+        &self,
+        text: &str,
+        px_size: f32,
+        max_width: f32,
+        weight: TextWeight,
+    ) -> String {
+        if self.measure_text_weighted(text, px_size, weight).0 <= max_width || max_width <= 12.0 {
             return text.to_string();
         }
         let chars: Vec<char> = text.chars().collect();
@@ -2140,7 +2267,7 @@ impl OverlayRenderer {
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             let cand: String = chars[..mid].iter().chain(std::iter::once(&'…')).collect();
-            if self.measure_text(&cand, px_size).0 <= max_width {
+            if self.measure_text_weighted(&cand, px_size, weight).0 <= max_width {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -2218,8 +2345,13 @@ impl OverlayRenderer {
     }
 
     fn measure_text(&self, text: &str, px_size: f32) -> (f32, f32) {
-        if let Some(font) = &self.font {
-            let scaled = font.as_scaled(PxScale::from(px_size));
+        self.measure_text_weighted(text, px_size, TextWeight::Regular)
+    }
+
+    fn measure_text_weighted(&self, text: &str, px_size: f32, weight: TextWeight) -> (f32, f32) {
+        if let Some(font) = self.font_for_weight(weight) {
+            let scale = em_px_scale(font, px_size);
+            let scaled = font.as_scaled(scale);
             let mut width = 0.0f32;
             let mut prev = None;
             for ch in text.chars() {
@@ -2250,25 +2382,105 @@ impl OverlayRenderer {
         px_size: f32,
         color: Color,
     ) {
+        self.draw_text_weighted(pixmap, text, x, y, px_size, color, TextWeight::Regular);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_weighted(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        px_size: f32,
+        color: Color,
+        weight: TextWeight,
+    ) {
         if color.a == 0 || text.is_empty() {
             return;
         }
-        if let Some(font) = &self.font {
-            let scaled = font.as_scaled(PxScale::from(px_size));
+        let use_synthetic_bold = weight == TextWeight::Bold && self.font_bold.is_none();
+        self.draw_text_raw(pixmap, text, x, y, px_size, color, weight, true);
+        if use_synthetic_bold {
+            // 无系统粗体面时的轻度半像素双描兜底
+            let ghost_a = (f32::from(color.a) * 0.58).round().clamp(0.0, 255.0) as u8;
+            self.draw_text_raw(
+                pixmap,
+                text,
+                x + 0.45,
+                y,
+                px_size,
+                color.with_alpha(ghost_a),
+                TextWeight::Regular,
+                true,
+            );
+        }
+    }
+
+    /// 带 1px 深色描边 + 轻投影的高可读文字绘制（用于贴在复杂游戏背景上的浮层推荐标签）
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_outlined(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        px_size: f32,
+        color: Color,
+        weight: TextWeight,
+        ui_scale: f32,
+        text_op: f32,
+    ) {
+        if color.a == 0 || text.is_empty() {
+            return;
+        }
+        // 整像素偏移的 4 向 1px 深色描边 + 下方轻投影，清晰不糊边
+        let d = (1.0 * ui_scale).round().clamp(1.0, 2.0);
+        let outline_col = Color::rgba(4, 6, 12, 195).scale_alpha(text_op);
+        let shadow_col = Color::rgba(2, 4, 8, 225).scale_alpha(text_op);
+        for (ox, oy, col) in [
+            (-d, 0.0, outline_col),
+            (d, 0.0, outline_col),
+            (0.0, -d, outline_col),
+            (0.0, d, shadow_col),
+        ] {
+            self.draw_text_raw(pixmap, text, x + ox, y + oy, px_size, col, weight, false);
+        }
+        self.draw_text_weighted(pixmap, text, x, y, px_size, color, weight);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_raw(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        px_size: f32,
+        color: Color,
+        weight: TextWeight,
+        allow_gamma_brighten: bool,
+    ) {
+        if color.a == 0 || text.is_empty() {
+            return;
+        }
+        if let Some(font) = self.font_for_weight(weight) {
+            let scale = em_px_scale(font, px_size);
+            let scaled = font.as_scaled(scale);
             let baseline = y + scaled.ascent();
             let mut caret_x = x;
             let mut prev = None;
             let pw = pixmap.width() as i32;
             let ph = pixmap.height() as i32;
             let buf = pixmap.data_mut();
+            let brighten = allow_gamma_brighten && is_light_text_color(color);
 
             for ch in text.chars() {
                 let gid = scaled.glyph_id(ch);
                 if let Some(p) = prev {
                     caret_x += scaled.kern(p, gid);
                 }
-                let glyph =
-                    gid.with_scale_and_position(PxScale::from(px_size), point(caret_x, baseline));
+                let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline));
                 if let Some(outlined) = font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     let min_x = bounds.min.x.floor() as i32;
@@ -2280,8 +2492,12 @@ impl OverlayRenderer {
                         let px = min_x + gx as i32;
                         let py = min_y + gy as i32;
                         if px >= 0 && py >= 0 && px < pw && py < ph {
+                            let c = cov.clamp(0.0, 1.0);
+                            // 暗底浅色文字覆盖率提亮（对齐 epaint TwoCoverageMinusCoverageSq: 2c - c²），
+                            // 抵消 sRGB 空间直接混合在 γ=2.2 显示器上半覆盖细笔画亮度腰斩问题。
+                            let eff_cov = if brighten { 2.0 * c - c * c } else { c };
                             let idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
-                            blend_premul_pixel(&mut buf[idx..idx + 4], color, cov.clamp(0.0, 1.0));
+                            blend_premul_pixel(&mut buf[idx..idx + 4], color, eff_cov);
                         }
                     });
                 }
@@ -2292,6 +2508,47 @@ impl OverlayRenderer {
             draw_bitmap_text(pixmap, text, x, y, px_size, color);
         }
     }
+}
+
+/// 按 `units_per_em` 换算 `ab_glyph::PxScale`（对齐 `epaint` / CSS em 口径），
+/// 避免微软雅黑等高行距字体在 `PxScale::from(px_size)` 下缩水约 24%。
+#[inline]
+fn em_px_scale(font: &FontArc, px_size: f32) -> PxScale {
+    if let Some(upem) = font.units_per_em()
+        && upem > 0.0
+    {
+        let height_unscaled = font.height_unscaled();
+        if height_unscaled > 0.0 {
+            return PxScale::from(px_size * (height_unscaled / upem));
+        }
+    }
+    PxScale::from(px_size)
+}
+
+/// 全局不透明度主要控制底板与边框，文字在 `opacity > 0` 时保留高不透明度下限（`>= 0.95`），
+/// 防止半透底板下文字本身发透发灰。
+#[inline]
+fn text_opacity(opacity: f32) -> f32 {
+    if opacity <= 0.0 {
+        0.0
+    } else {
+        opacity.sqrt().clamp(0.95, 1.0)
+    }
+}
+
+/// 判断前景色是否为暗底浅色/彩色文字（排除深色描边与投影），用于决定是否启用暗底覆盖率提亮
+#[inline]
+fn is_light_text_color(color: Color) -> bool {
+    let luma = 0.2126 * f32::from(color.r)
+        + 0.7152 * f32::from(color.g)
+        + 0.0722 * f32::from(color.b);
+    luma >= 64.0
+}
+
+fn parse_font_face(bytes: &[u8], face_index: u32) -> Option<FontArc> {
+    FontVec::try_from_vec_and_index(bytes.to_vec(), face_index)
+        .ok()
+        .map(FontArc::new)
 }
 
 fn is_finite_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -2658,21 +2915,28 @@ fn blend_premul_pixel(dst: &mut [u8], src: Color, coverage: f32) {
     dst[3] = out_a_u8;
 }
 
-/// 探测本机常见无衬线 / CJK TrueType 字体路径（纯文件只读，无外部进程调用）
-fn discover_system_font() -> Option<FontArc> {
-    let mut dynamic_candidates: Vec<std::path::PathBuf> = Vec::new();
+/// 探测本机常见无衬线 / CJK TrueType 字体路径（Regular + Bold 双字重，纯文件只读，无外部进程调用）
+fn discover_system_fonts() -> (Option<FontArc>, Option<FontArc>) {
+    let mut regular_dynamic: Vec<std::path::PathBuf> = Vec::new();
+    let mut bold_dynamic: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         let h = std::path::PathBuf::from(&home);
-        dynamic_candidates.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
-        dynamic_candidates
+        regular_dynamic.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
+        regular_dynamic
             .push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Regular.ttf"));
+        bold_dynamic.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Bold.ttf"));
+        bold_dynamic.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Medium.ttf"));
+        bold_dynamic.push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Bold.ttf"));
+        bold_dynamic
+            .push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Medium.ttf"));
     }
     if let Ok(user) = std::env::var("USER") {
-        dynamic_candidates.push(
-            std::path::PathBuf::from("/etc/profiles/per-user")
-                .join(user)
-                .join("share/fonts/truetype/HarmonyOS_Sans_SC_Regular.ttf"),
-        );
+        let per_user = std::path::PathBuf::from("/etc/profiles/per-user")
+            .join(user)
+            .join("share/fonts/truetype");
+        regular_dynamic.push(per_user.join("HarmonyOS_Sans_SC_Regular.ttf"));
+        bold_dynamic.push(per_user.join("HarmonyOS_Sans_SC_Bold.ttf"));
+        bold_dynamic.push(per_user.join("HarmonyOS_Sans_SC_Medium.ttf"));
     }
     if let Some(sys_root) = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
@@ -2680,17 +2944,14 @@ fn discover_system_font() -> Option<FontArc> {
         .or_else(|| cfg!(target_os = "windows").then(|| std::path::PathBuf::from(r"C:\Windows")))
     {
         let fonts_dir = sys_root.join("Fonts");
-        dynamic_candidates.push(fonts_dir.join("msyh.ttc"));
-        dynamic_candidates.push(fonts_dir.join("simhei.ttf"));
-        dynamic_candidates.push(fonts_dir.join("msyhbd.ttc"));
-    }
-    for path in &dynamic_candidates {
-        if let Some(font) = try_load_font_path(path) {
-            return Some(font);
-        }
+        regular_dynamic.push(fonts_dir.join("msyh.ttc"));
+        regular_dynamic.push(fonts_dir.join("simhei.ttf"));
+        regular_dynamic.push(fonts_dir.join("msyhbd.ttc"));
+        bold_dynamic.push(fonts_dir.join("msyhbd.ttc"));
+        bold_dynamic.push(fonts_dir.join("simhei.ttf"));
     }
 
-    const CANDIDATES: &[&str] = &[
+    const REGULAR_CANDIDATES: &[&str] = &[
         // NixOS / Linux 常见 CJK 与无衬线单面 TTF 字体路径
         "/run/current-system/sw/share/X11/fonts/HarmonyOS_Sans_SC_Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
@@ -2707,12 +2968,36 @@ fn discover_system_font() -> Option<FontArc> {
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/Library/Fonts/Arial Unicode.ttf",
     ];
-    for path in CANDIDATES {
-        if let Some(font) = try_load_font_path(FsPath::new(path)) {
-            return Some(font);
-        }
-    }
-    None
+    const BOLD_CANDIDATES: &[&str] = &[
+        "/run/current-system/sw/share/X11/fonts/HarmonyOS_Sans_SC_Bold.ttf",
+        "/run/current-system/sw/share/X11/fonts/HarmonyOS_Sans_SC_Medium.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Bold.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ];
+
+    let regular = regular_dynamic
+        .iter()
+        .find_map(|p| try_load_font_path(p))
+        .or_else(|| {
+            REGULAR_CANDIDATES
+                .iter()
+                .find_map(|p| try_load_font_path(FsPath::new(p)))
+        });
+    let bold = bold_dynamic
+        .iter()
+        .find_map(|p| try_load_font_path(p))
+        .or_else(|| {
+            BOLD_CANDIDATES
+                .iter()
+                .find_map(|p| try_load_font_path(FsPath::new(p)))
+        });
+    (regular, bold)
 }
 
 fn try_load_font_path(path: &FsPath) -> Option<FontArc> {
@@ -2720,7 +3005,7 @@ fn try_load_font_path(path: &FsPath) -> Option<FontArc> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    FontArc::try_from_vec(bytes).ok()
+    parse_font_face(&bytes, 0)
 }
 
 // ═══════════════════════════════════════════════════════════

@@ -1051,6 +1051,8 @@ pub enum Message {
     ToggleLocalApi(bool),
     // Settings, Paths, History Storage & Updater
     SetThemeMode(ThemeMode),
+    SetUiZoom(f32),
+    SetUiFontFamily(Option<String>),
     SelectCharacter(String),
     SetConfigDirOverride(String),
     SetGameDirOverride(String),
@@ -1353,7 +1355,9 @@ impl AppState {
         overlay_backend.set_target(ffxiv_window_selector());
         overlay_backend.set_opacity(config.overlay_opacity);
         overlay_backend.set_layer_mask(config.overlay_layers.to_mask());
-        overlay_backend.set_font_bytes(crate::theme::overlay_cjk_font_bytes());
+        overlay_backend.set_font_set(crate::theme::overlay_font_set_for(
+            config.ui_font_family.as_deref(),
+        ));
 
         let model_store = Arc::new(ActiveModelStore::new());
         let runtime = LiveCraftRuntime::new(Arc::clone(&model_store));
@@ -4190,7 +4194,9 @@ impl AppState {
     }
 
     pub fn build_live_overlay_scene(&self) -> OverlayScene {
-        let mut scene = OverlayScene::new().with_opacity(self.config.overlay_opacity);
+        // Keep scene opacity at 1.0: global user opacity is applied exactly once by
+        // `overlay_backend.set_opacity(config.overlay_opacity)` to prevent `opacity²` darkening.
+        let mut scene = OverlayScene::new();
         let layers = self.config.overlay_layers;
         let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
         let synthesis_open = self
@@ -5219,6 +5225,30 @@ impl AppState {
             Message::SetThemeMode(mode) => {
                 self.config.theme_mode = mode;
                 self.persist_config();
+            }
+            Message::SetUiZoom(zoom) => {
+                let next = crate::config::sanitize_ui_zoom(zoom);
+                if (self.config.ui_zoom - next).abs() > 1e-4 {
+                    self.config.ui_zoom = next;
+                    if let Some(ref ctx) = self.egui_ctx {
+                        ctx.set_zoom_factor(next);
+                    }
+                    self.persist_config();
+                }
+            }
+            Message::SetUiFontFamily(raw) => {
+                let next = crate::config::sanitize_ui_font_family(raw.as_deref());
+                if self.config.ui_font_family != next {
+                    self.config.ui_font_family = next;
+                    if let Some(ref ctx) = self.egui_ctx {
+                        crate::theme::apply_fonts(ctx, self.config.ui_font_family.as_deref());
+                    }
+                    self.overlay_backend
+                        .set_font_set(crate::theme::overlay_font_set_for(
+                            self.config.ui_font_family.as_deref(),
+                        ));
+                    self.persist_config();
+                }
             }
             Message::SelectCharacter(char_id) => {
                 if let Some(dir) = self.active_config_dir.clone() {

@@ -1,5 +1,8 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use ab_glyph::{Font as _, FontRef};
 use craft_sim::CraftCondition;
 use eframe::egui;
 
@@ -140,145 +143,516 @@ impl Palette {
     }
 }
 
-static OVERLAY_CJK_FONT: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
-static CACHED_FONTS: OnceLock<LoadedSystemFonts> = OnceLock::new();
+pub const BOLD_FONT_FAMILY: &str = "bold";
+pub const BOLD_MONO_FONT_FAMILY: &str = "bold_mono";
 
+pub fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name(Arc::from(BOLD_FONT_FAMILY))
+}
+
+pub fn bold_mono_family() -> egui::FontFamily {
+    egui::FontFamily::Name(Arc::from(BOLD_MONO_FONT_FAMILY))
+}
+
+pub fn bold_font_id(size: f32) -> egui::FontId {
+    egui::FontId::new(size, bold_family())
+}
+
+pub fn bold_mono_font_id(size: f32) -> egui::FontId {
+    egui::FontId::new(size, bold_mono_family())
+}
+
+/// Real Bold/Medium proportional `RichText` (backed by system Bold/Medium font family).
+pub fn bold_text(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(bold_font_id(size))
+        .color(color)
+}
+
+/// Real Bold/Medium monospace `RichText` (backed by system Bold/Medium mono + CJK fallback).
+pub fn bold_mono_text(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(bold_mono_font_id(size))
+        .color(color)
+}
+
+static FONT_CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
+
+#[derive(Clone)]
 struct LoadedFontFace {
     bytes: Arc<[u8]>,
     face_index: u32,
 }
 
-struct LoadedSystemFonts {
-    cjk: Option<LoadedFontFace>,
+#[derive(Clone)]
+struct ResolvedCjkFaces {
+    regular: Option<LoadedFontFace>,
+    bold: Option<LoadedFontFace>,
+}
+
+struct SystemFontCatalog {
+    db: fontdb::Database,
+    explicit_override: Option<ResolvedCjkFaces>,
+    default_cjk_family: Option<String>,
+    default_cjk: ResolvedCjkFaces,
     mono: Option<LoadedFontFace>,
+    mono_bold: Option<LoadedFontFace>,
+    family_cache: Mutex<HashMap<String, Option<ResolvedCjkFaces>>>,
+    available_cjk_families: OnceLock<Vec<String>>,
 }
 
-pub fn overlay_cjk_font_bytes() -> Option<Arc<[u8]>> {
-    let _ = loaded_system_fonts();
-    OVERLAY_CJK_FONT.get().cloned().flatten()
+/// Ordered CJK UI font fallback & recommendation chain.
+/// Static single-face CJK sans-serif fonts come ahead of variable OTF-TTC fonts.
+const CJK_CANDIDATES: &[&str] = &[
+    "HarmonyOS Sans SC",
+    "Sarasa UI SC",
+    "Sarasa Gothic SC",
+    "MiSans",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "STHeiti",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Noto Sans CJK SC",
+    "PingFang TC",
+    "PingFang HK",
+    "Songti SC",
+];
+
+const MONO_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "SF Mono",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+];
+
+/// Minimum file size in bytes to consider a font file a candidate for CJK glyph coverage
+/// (quickly skips tiny Latin/symbol/icon fonts without reading them from disk).
+const MIN_CJK_FONT_FILE_BYTES: u64 = 180_000;
+
+fn find_clean_regular(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
+    let mut matching: Vec<(i32, fontdb::ID)> = db
+        .faces()
+        .filter(|face| {
+            face.families
+                .iter()
+                .any(|(f, _)| f.eq_ignore_ascii_case(family))
+        })
+        .filter(|face| face.style == fontdb::Style::Normal)
+        .map(|face| {
+            let path_str = match &face.source {
+                fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let mut score = 0;
+            if face.weight == fontdb::Weight::NORMAL {
+                score += 100;
+            } else if face.weight == fontdb::Weight::MEDIUM {
+                score += 60;
+            }
+            if path_str.ends_with(".ttf") {
+                score += 40;
+            }
+            if path_str.contains("regular") {
+                score += 30;
+            }
+            if path_str.contains("-vf") || path_str.contains("variable") {
+                score -= 80;
+            }
+            if path_str.contains("thin")
+                || path_str.contains("light")
+                || path_str.contains("black")
+                || path_str.contains("bold")
+            {
+                score -= 60;
+            }
+            (score, face.id)
+        })
+        .collect();
+    matching.sort_by_key(|b| std::cmp::Reverse(b.0));
+    matching.first().map(|(_, id)| *id)
 }
 
-fn loaded_system_fonts() -> &'static LoadedSystemFonts {
-    CACHED_FONTS.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        let explicit = std::env::var_os("ICEXIV_CRAFT_HELPER_FONT")
-            .or_else(|| std::env::var_os("ICEXIV_APP_FONT"))
-            .and_then(|p| std::fs::read(p).ok());
-        if let Some(bytes) = explicit {
-            db.load_font_data(bytes);
-        } else {
-            db.load_system_fonts();
-        }
+/// Select genuine Bold / SemiBold / Medium face (500..=750) avoiding variable fonts & Black/Light.
+fn find_clean_bold(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
+    let mut matching: Vec<(i32, fontdb::ID)> = db
+        .faces()
+        .filter(|face| {
+            face.families
+                .iter()
+                .any(|(f, _)| f.eq_ignore_ascii_case(family))
+        })
+        .filter(|face| {
+            face.style == fontdb::Style::Normal
+                && face.weight.0 >= fontdb::Weight::MEDIUM.0
+                && face.weight.0 <= 750
+        })
+        .map(|face| {
+            let path_str = match &face.source {
+                fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let mut score = 0;
+            if face.weight == fontdb::Weight::BOLD {
+                score += 100;
+            } else if face.weight == fontdb::Weight::SEMIBOLD {
+                score += 95;
+            } else if face.weight == fontdb::Weight::MEDIUM {
+                score += 80;
+            }
+            if path_str.ends_with(".ttf") || path_str.ends_with(".ttc") {
+                score += 35;
+            }
+            if path_str.contains("bold")
+                || path_str.contains("msyhbd")
+                || path_str.contains("semibold")
+                || path_str.contains("medium")
+            {
+                score += 25;
+            }
+            if path_str.contains("-vf")
+                || path_str.contains("variable")
+                || path_str.contains("[wght]")
+            {
+                score -= 90;
+            }
+            if path_str.contains("thin")
+                || path_str.contains("light")
+                || path_str.contains("black")
+                || path_str.contains("heavy")
+                || path_str.contains("extrabold")
+            {
+                score -= 80;
+            }
+            (score, face.id)
+        })
+        .collect();
+    matching.sort_by_key(|b| std::cmp::Reverse(b.0));
+    matching.first().map(|(_, id)| *id)
+}
 
-        // Prefer static single-face Regular CJK TTFs ahead of variable OTF-TTC fonts
-        // (such as NotoSansCJK-VF.otf.ttc) to avoid bold overlap / shaping artifacts
-        // and share the exact same crisp CJK face with `overlay` (`ab_glyph`).
-        let cjk_candidates = [
-            "HarmonyOS Sans SC",
-            "Noto Sans SC",
-            "Source Han Sans SC",
-            "Microsoft YaHei",
-            "PingFang SC",
-            "Hiragino Sans GB",
-            "Heiti SC",
-            "STHeiti",
-            "WenQuanYi Micro Hei",
-            "WenQuanYi Zen Hei",
-            "Noto Sans CJK SC",
-            "PingFang TC",
-            "PingFang HK",
-            "Songti SC",
-        ];
-
-        let find_clean_regular = |db: &fontdb::Database, family: &str| -> Option<fontdb::ID> {
-            let mut matching: Vec<(i32, fontdb::ID)> = db
-                .faces()
-                .filter(|face| {
-                    face.families
-                        .iter()
-                        .any(|(f, _)| f.eq_ignore_ascii_case(family))
-                })
-                .filter(|face| face.style == fontdb::Style::Normal)
-                .map(|face| {
-                    let path_str = match &face.source {
-                        fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
-                        _ => String::new(),
-                    };
-                    let mut score = 0;
-                    if face.weight == fontdb::Weight::NORMAL {
-                        score += 100;
-                    } else if face.weight == fontdb::Weight::MEDIUM {
-                        score += 60;
-                    }
-                    if path_str.ends_with(".ttf") {
-                        score += 40;
-                    }
-                    if path_str.contains("regular") {
-                        score += 30;
-                    }
-                    if path_str.contains("-vf") || path_str.contains("variable") {
-                        score -= 80;
-                    }
-                    if path_str.contains("thin")
-                        || path_str.contains("light")
-                        || path_str.contains("black")
-                        || path_str.contains("bold")
-                    {
-                        score -= 60;
-                    }
-                    (score, face.id)
-                })
-                .collect();
-            matching.sort_by_key(|b| std::cmp::Reverse(b.0));
-            matching.first().map(|(_, id)| *id)
-        };
-
-        let cjk_id = cjk_candidates
-            .iter()
-            .find_map(|name| find_clean_regular(&db, name))
-            .or_else(|| {
-                std::env::var_os("ICEXIV_CRAFT_HELPER_FONT")
-                    .and_then(|_| db.faces().next().map(|f| f.id))
-            });
-
-        let cjk: Option<LoadedFontFace> = cjk_id
-            .and_then(|id| {
-                db.with_face_data(id, |d, face_index| LoadedFontFace {
-                    bytes: Arc::<[u8]>::from(d),
-                    face_index,
-                })
-            })
-            .inspect(|face| {
-                let _ = OVERLAY_CJK_FONT.set(Some(Arc::clone(&face.bytes)));
-            });
-
-        let mono_candidates = [
-            "JetBrains Mono",
-            "Cascadia Mono",
-            "SF Mono",
-            "Noto Sans Mono",
-            "DejaVu Sans Mono",
-        ];
-        let mono_id = mono_candidates
-            .iter()
-            .find_map(|name| find_clean_regular(&db, name));
-        let mono: Option<LoadedFontFace> = mono_id.and_then(|id| {
-            db.with_face_data(id, |d, face_index| LoadedFontFace {
-                bytes: Arc::<[u8]>::from(d),
-                face_index,
-            })
-        });
-
-        LoadedSystemFonts { cjk, mono }
+fn load_face_from_db(db: &fontdb::Database, id: fontdb::ID) -> Option<LoadedFontFace> {
+    db.with_face_data(id, |d, face_index| LoadedFontFace {
+        bytes: Arc::<[u8]>::from(d),
+        face_index,
     })
 }
 
-/// Install crisp system CJK + monospace fonts into `egui::Context` (preserving `.ttc` `face_index`).
-pub fn setup_fonts(ctx: &egui::Context) {
-    let loaded = loaded_system_fonts();
+fn face_supports_cjk_sample(bytes: &[u8], face_index: u32) -> bool {
+    let Ok(font) = FontRef::try_from_slice_and_index(bytes, face_index) else {
+        return false;
+    };
+    // Require representative simplified Chinese characters (`中`, `掌`) to exclude pure Latin,
+    // emoji, icon, and symbol fonts from the UI font picker.
+    font.glyph_id('中').0 != 0 && font.glyph_id('掌').0 != 0
+}
+
+fn font_catalog() -> &'static SystemFontCatalog {
+    FONT_CATALOG.get_or_init(|| {
+        let explicit_bytes = std::env::var_os("ICEXIV_CRAFT_HELPER_FONT")
+            .or_else(|| std::env::var_os("ICEXIV_APP_FONT"))
+            .and_then(|p| std::fs::read(p).ok());
+        let explicit_bold_bytes = std::env::var_os("ICEXIV_CRAFT_HELPER_BOLD_FONT")
+            .or_else(|| std::env::var_os("ICEXIV_APP_BOLD_FONT"))
+            .and_then(|p| std::fs::read(p).ok());
+
+        let mut db = fontdb::Database::new();
+        let explicit_override = if let Some(bytes) = explicit_bytes {
+            let mut explicit_db = fontdb::Database::new();
+            explicit_db.load_font_data(bytes);
+            if let Some(bold_bytes) = explicit_bold_bytes {
+                explicit_db.load_font_data(bold_bytes);
+            }
+            let cjk_match = CJK_CANDIDATES
+                .iter()
+                .find_map(|&name| find_clean_regular(&explicit_db, name).map(|id| (Some(name), id)))
+                .or_else(|| explicit_db.faces().next().map(|f| (None, f.id)));
+            let cjk_family = cjk_match.and_then(|(name, _)| name);
+            let cjk_id = cjk_match.map(|(_, id)| id);
+            let regular = cjk_id.and_then(|id| load_face_from_db(&explicit_db, id));
+            let bold_id = cjk_family
+                .and_then(|name| find_clean_bold(&explicit_db, name))
+                .or_else(|| {
+                    CJK_CANDIDATES
+                        .iter()
+                        .find_map(|name| find_clean_bold(&explicit_db, name))
+                })
+                .or_else(|| {
+                    explicit_db
+                        .faces()
+                        .find(|f| f.weight.0 >= fontdb::Weight::MEDIUM.0)
+                        .map(|f| f.id)
+                })
+                .filter(|id| Some(*id) != cjk_id);
+            let bold = bold_id.and_then(|id| load_face_from_db(&explicit_db, id));
+            // Also load system fonts into `db` so Settings font enumeration still works cleanly.
+            db.load_system_fonts();
+            Some(ResolvedCjkFaces { regular, bold })
+        } else {
+            db.load_system_fonts();
+            None
+        };
+
+        let default_match = CJK_CANDIDATES
+            .iter()
+            .find_map(|&name| find_clean_regular(&db, name).map(|id| (name, id)));
+        let default_cjk_family = default_match.map(|(name, _)| name.to_string());
+        let default_cjk_id = default_match.map(|(_, id)| id);
+        let default_regular = default_cjk_id.and_then(|id| load_face_from_db(&db, id));
+        let default_bold_id = default_match
+            .and_then(|(name, _)| find_clean_bold(&db, name))
+            .or_else(|| {
+                CJK_CANDIDATES
+                    .iter()
+                    .find_map(|name| find_clean_bold(&db, name))
+            })
+            .filter(|id| Some(*id) != default_cjk_id);
+        let default_bold = default_bold_id.and_then(|id| load_face_from_db(&db, id));
+
+        let mono_match = MONO_CANDIDATES
+            .iter()
+            .find_map(|&name| find_clean_regular(&db, name).map(|id| (name, id)));
+        let mono_id = mono_match.map(|(_, id)| id);
+        let mono = mono_id.and_then(|id| load_face_from_db(&db, id));
+        let mono_bold_id = mono_match
+            .and_then(|(name, _)| find_clean_bold(&db, name))
+            .or_else(|| {
+                MONO_CANDIDATES
+                    .iter()
+                    .find_map(|name| find_clean_bold(&db, name))
+            })
+            .filter(|id| Some(*id) != mono_id);
+        let mono_bold = mono_bold_id.and_then(|id| load_face_from_db(&db, id));
+
+        SystemFontCatalog {
+            db,
+            explicit_override,
+            default_cjk_family,
+            default_cjk: ResolvedCjkFaces {
+                regular: default_regular,
+                bold: default_bold,
+            },
+            mono,
+            mono_bold,
+            family_cache: Mutex::new(HashMap::new()),
+            available_cjk_families: OnceLock::new(),
+        }
+    })
+}
+
+fn resolve_cjk_faces_for(preferred_family: Option<&str>) -> ResolvedCjkFaces {
+    let catalog = font_catalog();
+    // Explicit env override always takes precedence when configured.
+    if let Some(ref ov) = catalog.explicit_override {
+        return ov.clone();
+    }
+    let Some(family) = preferred_family.map(str::trim).filter(|s| !s.is_empty()) else {
+        return catalog.default_cjk.clone();
+    };
+    let cache_key = family.to_ascii_lowercase();
+    if let Ok(guard) = catalog.family_cache.lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return cached
+            .clone()
+            .unwrap_or_else(|| catalog.default_cjk.clone());
+    }
+
+    let resolved = find_clean_regular(&catalog.db, family).and_then(|reg_id| {
+        let regular = load_face_from_db(&catalog.db, reg_id)?;
+        let bold = find_clean_bold(&catalog.db, family)
+            .filter(|&id| id != reg_id)
+            .and_then(|id| load_face_from_db(&catalog.db, id));
+        Some(ResolvedCjkFaces {
+            regular: Some(regular),
+            bold,
+        })
+    });
+
+    if let Ok(mut guard) = catalog.family_cache.lock() {
+        guard.insert(cache_key, resolved.clone());
+    }
+    resolved.unwrap_or_else(|| catalog.default_cjk.clone())
+}
+
+/// Name of the system CJK font family chosen automatically when `ui_font_family` is `None`.
+pub fn default_cjk_font_family() -> Option<&'static str> {
+    font_catalog().default_cjk_family.as_deref()
+}
+
+/// Return cached, deduplicated system font families that support Simplified Chinese glyphs
+/// (`中`, `掌`), sorted with recommended CJK UI families first and remaining families alphabetically.
+pub fn available_system_font_families() -> &'static [String] {
+    let catalog = font_catalog();
+    catalog.available_cjk_families.get_or_init(|| {
+        // 1. Collect one representative clean Normal-style face per unique family name.
+        let mut unique_families: BTreeMap<String, String> = BTreeMap::new();
+        for face in catalog.db.faces() {
+            if face.style != fontdb::Style::Normal {
+                continue;
+            }
+            for (fam, _) in &face.families {
+                let trimmed = fam.trim();
+                if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.starts_with('@') {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("emoji")
+                    || lower.contains("symbol")
+                    || lower.contains("wingdings")
+                    || lower.contains("webdings")
+                    || lower.contains("dingbat")
+                    || lower.contains("math")
+                    || lower.contains("nerd font")
+                {
+                    continue;
+                }
+                // Skip weight-suffixed sub-family aliases (e.g. "HarmonyOS Sans SC Thin/Light/Black")
+                // when the base family exists or when it's explicitly a Thin/Light/Black sub-face.
+                if lower.ends_with(" thin")
+                    || lower.ends_with(" light")
+                    || lower.ends_with(" extralight")
+                    || lower.ends_with(" ultralight")
+                    || lower.ends_with(" black")
+                    || lower.ends_with(" heavy")
+                    || lower.ends_with(" extrabold")
+                    || lower.ends_with(" semibold")
+                    || lower.ends_with(" bold")
+                    || lower.ends_with(" medium")
+                {
+                    continue;
+                }
+                unique_families
+                    .entry(lower)
+                    .or_insert_with(|| trimmed.to_string());
+            }
+        }
+
+        // 2. Group candidate family checks by backing file path so each large font file is read
+        //    at most once into a temporary buffer and immediately released.
+        let mut file_groups: HashMap<PathBuf, Vec<(String, u32)>> = HashMap::new();
+        let mut in_memory_checks: Vec<(String, fontdb::ID)> = Vec::new();
+        for display_name in unique_families.values() {
+            let Some(id) = find_clean_regular(&catalog.db, display_name) else {
+                continue;
+            };
+            let Some(face) = catalog.db.face(id) else {
+                continue;
+            };
+            match &face.source {
+                fontdb::Source::File(path) => {
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        continue;
+                    };
+                    if meta.len() < MIN_CJK_FONT_FILE_BYTES {
+                        continue;
+                    }
+                    file_groups
+                        .entry(path.clone())
+                        .or_default()
+                        .push((display_name.clone(), face.index));
+                }
+                fontdb::Source::Binary(_) | fontdb::Source::SharedFile(_, _) => {
+                    in_memory_checks.push((display_name.clone(), id));
+                }
+            }
+        }
+
+        let mut supported: Vec<String> = Vec::new();
+        for (path, entries) in file_groups {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            for (display_name, face_index) in entries {
+                if face_supports_cjk_sample(&bytes, face_index) {
+                    supported.push(display_name);
+                }
+            }
+        }
+        for (display_name, id) in in_memory_checks {
+            let ok = catalog
+                .db
+                .with_face_data(id, face_supports_cjk_sample)
+                .unwrap_or(false);
+            if ok {
+                supported.push(display_name);
+            }
+        }
+
+        // 3. Sort: recommended CJK UI families first in priority order, then alphabetically.
+        let priority_rank = |name: &str| -> usize {
+            CJK_CANDIDATES
+                .iter()
+                .position(|&cand| cand.eq_ignore_ascii_case(name))
+                .unwrap_or(usize::MAX)
+        };
+        supported.sort_by(|a, b| {
+            priority_rank(a)
+                .cmp(&priority_rank(b))
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+        });
+        supported.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        supported
+    })
+}
+
+#[allow(dead_code)]
+pub fn overlay_cjk_font_bytes() -> Option<Arc<[u8]>> {
+    resolve_cjk_faces_for(None)
+        .regular
+        .map(|face| Arc::clone(&face.bytes))
+}
+
+/// Return Regular + optional Bold system CJK font faces for `preferred_family` (`None` = system default),
+/// preserving `.ttc` `face_index`.
+pub fn overlay_font_set_for(preferred_family: Option<&str>) -> overlay::OverlayFontSet {
+    let resolved = resolve_cjk_faces_for(preferred_family);
+    overlay::OverlayFontSet {
+        regular: resolved
+            .regular
+            .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index)),
+        bold: resolved
+            .bold
+            .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index)),
+    }
+}
+
+/// Return Regular + optional Bold system CJK font faces for the default system font chain.
+#[allow(dead_code)]
+pub fn overlay_font_set() -> overlay::OverlayFontSet {
+    overlay_font_set_for(None)
+}
+
+/// Construct an [`overlay::OverlayRenderer`] using the discovered Regular + Bold system CJK fonts
+/// for `preferred_family` (`None` = system default), falling back to built-in discovery if unavailable.
+pub fn build_overlay_renderer_for(preferred_family: Option<&str>) -> overlay::OverlayRenderer {
+    let font_set = overlay_font_set_for(preferred_family);
+    if font_set.regular.is_some() {
+        overlay::OverlayRenderer::with_font_set(&font_set)
+    } else {
+        overlay::OverlayRenderer::new_with_system_fonts()
+    }
+}
+
+/// Construct an [`overlay::OverlayRenderer`] using the default system CJK font set.
+pub fn build_overlay_renderer() -> overlay::OverlayRenderer {
+    build_overlay_renderer_for(None)
+}
+
+/// Install crisp system CJK + monospace fonts (Regular + Bold/Medium) into `egui::Context`
+/// for `preferred_family` (`None` = system default), preserving `.ttc` `face_index` and
+/// triggering a repaint for immediate hot-reload.
+pub fn apply_fonts(ctx: &egui::Context, preferred_family: Option<&str>) {
+    let catalog = font_catalog();
+    let cjk_faces = resolve_cjk_faces_for(preferred_family);
     let mut fonts = egui::FontDefinitions::default();
 
-    if let Some(ref cjk) = loaded.cjk {
+    if let Some(ref cjk) = cjk_faces.regular {
         let mut data = egui::FontData::from_owned(cjk.bytes.to_vec());
         data.index = cjk.face_index;
         fonts
@@ -292,7 +666,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
         }
     }
 
-    if let Some(ref mono_face) = loaded.mono {
+    if let Some(ref mono_face) = catalog.mono {
         let mut data = egui::FontData::from_owned(mono_face.bytes.to_vec());
         data.index = mono_face.face_index;
         fonts
@@ -303,7 +677,54 @@ pub fn setup_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Register real Bold/Medium proportional family (`FontFamily::Name("bold")`), falling back
+    // seamlessly to `Proportional` (including the selected regular face) if no bold face exists.
+    let mut bold_chain = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(ref cjk_bold) = cjk_faces.bold {
+        let mut data = egui::FontData::from_owned(cjk_bold.bytes.to_vec());
+        data.index = cjk_bold.face_index;
+        fonts
+            .font_data
+            .insert("icexiv_cjk_bold".to_string(), Arc::new(data));
+        bold_chain.insert(0, "icexiv_cjk_bold".to_string());
+    }
+    fonts.families.insert(bold_family(), bold_chain);
+
+    // Register real Bold/Medium monospace family (`FontFamily::Name("bold_mono")`).
+    let mut bold_mono_chain = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    if cjk_faces.bold.is_some() {
+        if let Some(pos) = bold_mono_chain.iter().position(|n| n == "icexiv_cjk") {
+            bold_mono_chain.insert(pos, "icexiv_cjk_bold".to_string());
+        } else {
+            bold_mono_chain.push("icexiv_cjk_bold".to_string());
+        }
+    }
+    if let Some(ref mono_bold) = catalog.mono_bold {
+        let mut data = egui::FontData::from_owned(mono_bold.bytes.to_vec());
+        data.index = mono_bold.face_index;
+        fonts
+            .font_data
+            .insert("icexiv_mono_bold".to_string(), Arc::new(data));
+        bold_mono_chain.insert(0, "icexiv_mono_bold".to_string());
+    }
+    fonts.families.insert(bold_mono_family(), bold_mono_chain);
+
     ctx.set_fonts(fonts);
+    ctx.request_repaint();
+}
+
+/// Install default system CJK + monospace fonts into `egui::Context`.
+#[allow(dead_code)]
+pub fn setup_fonts(ctx: &egui::Context) {
+    apply_fonts(ctx, None);
 }
 
 /// Install both Light and Dark precision-instrument styles into `egui::Context`.
@@ -353,6 +774,12 @@ fn build_visuals(p: Palette) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
+
+    // Light mode at 1x DPI: gently darken sub-pixel unhinted coverage so thin CJK strokes
+    // (such as Microsoft YaHei Regular on Windows 100%/125% scaling) look crisp instead of grey.
+    if !p.dark {
+        v.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.75);
+    }
 
     let ctrl_r = egui::CornerRadius::same(RADIUS_CONTROL);
     let card_r = egui::CornerRadius::same(RADIUS_CARD);
@@ -546,7 +973,7 @@ pub fn pill_badge(
     fg: egui::Color32,
     bg: egui::Color32,
 ) -> egui::Response {
-    let font_id = egui::FontId::proportional(11.5);
+    let font_id = egui::FontId::proportional(12.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
     let pad_x = 8.0;
     let pad_y = 3.0;
@@ -572,7 +999,7 @@ pub fn legend_toggle_chip(
     active: bool,
     p: Palette,
 ) -> egui::Response {
-    let font_id = egui::FontId::proportional(11.5);
+    let font_id = egui::FontId::proportional(12.0);
     let fg = if active { p.text } else { p.text_muted };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
     let pad_x = 7.5;
@@ -1145,7 +1572,7 @@ pub fn custom_checkbox_ex(
 ) -> egui::Response {
     let box_sz = 14.5_f32;
     let gap = if label.is_empty() { 0.0 } else { 6.0 };
-    let font_id = egui::FontId::proportional(11.5);
+    let font_id = egui::FontId::proportional(12.0);
     let disabled_fg = if p.dark {
         egui::Color32::from_rgb(0x63, 0x6E, 0x7E)
     } else {
@@ -1243,7 +1670,7 @@ pub fn dot_badge(
     fg: egui::Color32,
     bg: egui::Color32,
 ) -> egui::Response {
-    let font_id = egui::FontId::proportional(11.5);
+    let font_id = egui::FontId::proportional(12.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
     let pad_x = 8.0;
     let pad_y = 3.0;
@@ -1271,11 +1698,15 @@ pub fn dot_badge(
 /// Atomic single-line monospace keycap badge.
 pub fn keycap_badge(ui: &mut egui::Ui, text: &str, p: Palette, prominent: bool) -> egui::Response {
     let (bg, border, fg, font_size, pad_x, pad_y) = if prominent {
-        (p.keycap_bg, p.keycap_border, p.keycap_text, 13.0, 9.0, 4.0)
+        (p.keycap_bg, p.keycap_border, p.keycap_text, 13.5, 9.0, 4.0)
     } else {
-        (p.surface, p.border_strong, p.text_secondary, 11.5, 6.0, 2.5)
+        (p.surface, p.border_strong, p.text_secondary, 12.0, 6.0, 2.5)
     };
-    let font_id = egui::FontId::monospace(font_size);
+    let font_id = if prominent {
+        bold_mono_font_id(font_size)
+    } else {
+        egui::FontId::monospace(font_size)
+    };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
     let desired = egui::vec2(
         (galley.size().x + pad_x * 2.0).ceil(),
@@ -1303,7 +1734,7 @@ pub fn missing_hotbar_badge(ui: &mut egui::Ui, p: Palette, prominent: bool) -> e
             p.warning_solid,
             p.warning_border,
             egui::Color32::WHITE,
-            12.0,
+            12.5,
             8.0,
             3.5,
         )
@@ -1312,12 +1743,16 @@ pub fn missing_hotbar_badge(ui: &mut egui::Ui, p: Palette, prominent: bool) -> e
             p.warning_bg,
             p.warning_border,
             p.warning_text,
-            11.0,
+            11.5,
             6.0,
             2.5,
         )
     };
-    let font_id = egui::FontId::proportional(font_size);
+    let font_id = if prominent {
+        bold_font_id(font_size)
+    } else {
+        egui::FontId::proportional(font_size)
+    };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap("未在快捷栏".to_string(), font_id, fg));
     let desired = egui::vec2(
         (galley.size().x + pad_x * 2.0).ceil(),
@@ -1914,7 +2349,7 @@ pub fn compact_u8_stepper(
         // Centered monospace numeric readout
         let val_col = if enabled { p.text } else { disabled_fg };
         let val_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(value.to_string(), egui::FontId::monospace(11.5), val_col)
+            f.layout_no_wrap(value.to_string(), egui::FontId::monospace(12.0), val_col)
         });
         ui.painter().galley(
             egui::pos2(
@@ -1940,12 +2375,13 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Respo
     atomic_button(
         ui,
         label,
-        12.5,
+        13.0,
         p.accent_solid,
         egui::Stroke::NONE,
         egui::Color32::WHITE,
         true,
         false,
+        true,
     )
 }
 
@@ -1954,11 +2390,12 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Res
     atomic_button(
         ui,
         label,
-        12.0,
+        12.5,
         p.surface,
         egui::Stroke::new(1.0_f32, p.border),
         p.text,
         true,
+        false,
         false,
     )
 }
@@ -1968,11 +2405,12 @@ pub fn danger_outline_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui
     atomic_button(
         ui,
         label,
-        12.0,
+        12.5,
         p.surface,
         egui::Stroke::new(1.0_f32, p.danger.gamma_multiply(0.65)),
         p.danger,
         true,
+        false,
         false,
     )
 }
@@ -1987,12 +2425,13 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Respon
     atomic_button(
         ui,
         label,
-        12.0,
+        12.5,
         fill,
         egui::Stroke::NONE,
         egui::Color32::WHITE,
         true,
         false,
+        true,
     )
 }
 
@@ -2008,12 +2447,13 @@ pub fn chip_button(
     atomic_button(
         ui,
         label,
-        11.5,
+        12.0,
         bg,
         egui::Stroke::new(1.0_f32, border),
         fg,
         true,
         mono,
+        false,
     )
 }
 
@@ -2022,10 +2462,11 @@ pub fn disabled_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Resp
     atomic_button(
         ui,
         label,
-        12.0,
+        12.5,
         p.disabled_bg,
         egui::Stroke::new(1.0_f32, p.border),
         p.disabled_text,
+        false,
         false,
         false,
     )
@@ -2247,11 +2688,13 @@ fn atomic_button(
     fg: egui::Color32,
     enabled: bool,
     mono: bool,
+    bold: bool,
 ) -> egui::Response {
-    let font_id = if mono {
-        egui::FontId::monospace(font_size)
-    } else {
-        egui::FontId::proportional(font_size)
+    let font_id = match (mono, bold) {
+        (true, true) => bold_mono_font_id(font_size),
+        (true, false) => egui::FontId::monospace(font_size),
+        (false, true) => bold_font_id(font_size),
+        (false, false) => egui::FontId::proportional(font_size),
     };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
     let pad_x = 11.0;
@@ -2375,8 +2818,8 @@ pub fn draw_kpi_block(
     value_color: egui::Color32,
     p: Palette,
 ) {
-    let label_font = egui::FontId::proportional(11.0);
-    let value_font = egui::FontId::monospace(14.0);
+    let label_font = egui::FontId::proportional(11.5);
+    let value_font = bold_mono_font_id(14.5);
     let label_galley =
         ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), label_font, p.text_muted));
     let value_galley =
@@ -2441,16 +2884,14 @@ pub fn collapsible_drawer<R>(
                         ));
                     }
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title).size(13.0).strong().color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text(title, 13.5, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     if !summary.is_empty() {
                         ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(summary).size(11.5).color(p.text_muted),
+                                egui::RichText::new(summary).size(12.0).color(p.text_muted),
                             )
                             .truncate(),
                         );

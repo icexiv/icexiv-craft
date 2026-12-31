@@ -217,6 +217,8 @@ pub fn build_addon_layout_scene_with_visibility(
                 font_size: 12.0,
                 padding: (5.0, 2.5),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
     }
@@ -264,6 +266,8 @@ pub fn build_addon_layout_scene_with_visibility(
                 font_size: 11.0,
                 padding: (4.5, 2.0),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
 
@@ -333,6 +337,8 @@ pub fn build_addon_layout_scene_with_visibility(
                         font_size: 10.5,
                         padding: (3.5, 1.5),
                         radius: 2.5,
+                        border_color: None,
+                        bold: false,
                     },
                 );
             }
@@ -456,6 +462,8 @@ pub fn build_addon_layout_scene_with_visibility(
                 font_size: 10.5,
                 padding: (3.5, 1.5),
                 radius: 2.5,
+                border_color: None,
+                bold: false,
             },
         );
     }
@@ -772,6 +780,8 @@ pub fn build_vision_roi_scene(
             font_size: 12.0,
             padding: (6.0, 2.5),
             radius: 3.0,
+            border_color: None,
+            bold: false,
         },
     );
 
@@ -902,6 +912,8 @@ pub fn build_auxiliary_vision_roi_scene(
                 font_size: 11.5,
                 padding: (4.5, 2.0),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
 
@@ -970,6 +982,8 @@ pub fn build_auxiliary_vision_roi_scene(
                 font_size: 11.5,
                 padding: (4.5, 2.0),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
 
@@ -1119,6 +1133,8 @@ fn push_cosmic_debug_roi_box_positioned(
             font_size: 10.5,
             padding: (3.5, 1.5),
             radius: 2.5,
+            border_color: None,
+            bold: false,
         },
     );
 }
@@ -1226,6 +1242,8 @@ pub fn build_cosmic_windows_debug_scene(
                 font_size: 11.5,
                 padding: (5.0, 2.0),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
 
@@ -1325,6 +1343,8 @@ pub fn build_cosmic_windows_debug_scene(
                 font_size: 11.5,
                 padding: (5.0, 2.0),
                 radius: 3.0,
+                border_color: None,
+                bold: false,
             },
         );
 
@@ -2005,8 +2025,16 @@ pub fn build_expert_copilot_scene_with_placement(
                 Some(kc) if !kc.is_empty() => format!("{}  [{}]", top1.name_cn, kc),
                 _ => top1.name_cn.clone(),
             };
-            let label_y = if rect.y >= 46.0 {
-                rect.y - 34.0
+            let label_text_color = if break_risk {
+                Color::rgb(255, 224, 224)
+            } else if hud.in_deterministic_kill_zone {
+                Color::rgb(218, 255, 228)
+            } else {
+                Color::rgb(255, 253, 245)
+            };
+            let label_clearance = (38.0 * hud.buffer_to_game_scale.clamp(1.0, 2.5)).max(44.0);
+            let label_y = if rect.y >= label_clearance + 10.0 {
+                rect.y - label_clearance
             } else {
                 rect.y + rect.height + 8.0
             };
@@ -2017,11 +2045,13 @@ pub fn build_expert_copilot_scene_with_placement(
                     x: (rect.x - 6.0).max(6.0),
                     y: label_y,
                     text: badge_text,
-                    text_color: hl_color,
-                    bg_color: Color::rgba(13, 17, 25, 242),
+                    text_color: label_text_color,
+                    bg_color: Color::rgba(11, 15, 23, 248),
                     font_size: 15.0,
-                    padding: (9.0, 4.5),
+                    padding: (9.5, 4.5),
                     radius: 5.0,
+                    border_color: Some(hl_color.with_alpha(236)),
+                    bold: true,
                 },
             );
         }
@@ -2487,6 +2517,8 @@ pub fn build_custom_rect_scene(name: &str, rect: PixelRect, color: Color) -> Ove
             font_size: 11.5,
             padding: (4.5, 2.0),
             radius: 3.0,
+            border_color: None,
+            bold: false,
         },
     );
     scene
@@ -2543,6 +2575,8 @@ fn push_key_reading_box_muted_below(
             font_size: 10.0,
             padding: (3.5, 1.5),
             radius: 2.5,
+            border_color: None,
+            bold: false,
         },
     );
 }
@@ -2579,6 +2613,8 @@ fn push_key_reading_box_with_label_y(
             font_size: 10.5,
             padding: (3.5, 1.5),
             radius: 2.5,
+            border_color: None,
+            bold: false,
         },
     );
 }
@@ -2636,6 +2672,8 @@ fn push_roi_box_with_label_y(
             font_size: 11.0,
             padding: (3.5, 1.5),
             radius: 2.5,
+            border_color: None,
+            bold: false,
         },
     );
 }

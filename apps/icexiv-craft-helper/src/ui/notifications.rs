@@ -12,8 +12,8 @@ use crate::changelog::{
 };
 use crate::state::{AppState, ChangelogModalTab, Message, UpdaterUiState};
 use crate::theme::{
-    Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, danger_button, disabled_button, pill_badge,
-    primary_button, secondary_button, segmented_toggle_2,
+    Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, bold_font_id, bold_text, danger_button,
+    disabled_button, pill_badge, primary_button, secondary_button, segmented_toggle_2,
 };
 use crate::ui::{DESKTOP_SCROLL_SOURCE, STATUS_BAR_HEIGHT};
 
@@ -246,13 +246,8 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&title)
-                            .size(13.0)
-                            .strong()
-                            .color(p.text),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                    egui::Label::new(bold_text(&title, 13.5, p.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 if is_staged {
                     pill_badge(ui, "已就绪", p.progress, p.progress_soft);
@@ -332,7 +327,7 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new("正在替换程序并准备重启，请稍候…")
-                                .size(11.6)
+                                .size(12.2)
                                 .color(p.text_secondary),
                         )
                         .wrap(),
@@ -345,7 +340,7 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                             egui::RichText::new(format!(
                                 "新版本已替换完成，自动启动失败：{error}，请点击重试启动或手动重新打开"
                             ))
-                            .size(11.6)
+                            .size(12.2)
                             .color(p.danger),
                         )
                         .wrap(),
@@ -356,7 +351,7 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(reason)
-                                .size(11.6)
+                                .size(12.2)
                                 .color(p.text_secondary),
                         )
                         .wrap(),
@@ -380,7 +375,7 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(line)
-                                                .size(11.6)
+                                                .size(12.2)
                                                 .color(p.text_secondary),
                                         )
                                         .wrap(),
@@ -392,7 +387,7 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                         ui.add_space(5.0);
                         ui.label(
                             egui::RichText::new("点击「更新内容」查看本次变更详情")
-                                .size(11.6)
+                                .size(12.2)
                                 .color(p.text_muted),
                         );
                     }
@@ -636,13 +631,8 @@ pub fn show_changelog_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("更新日志")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Label::new(bold_text("更新日志", 15.5, p.text))
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         );
 
                         let header_badge = if active_tab == ChangelogModalTab::IncomingUpdate
@@ -901,13 +891,8 @@ fn render_versioned_changelog_split(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&selected_entry.title)
-                                            .size(14.5)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Label::new(bold_text(&selected_entry.title, 15.0, p.text))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                 );
                                 if is_running {
                                     pill_badge(ui, "当前版本", p.progress, p.progress_soft);
@@ -1112,12 +1097,7 @@ fn render_changelog_blocks(ui: &mut egui::Ui, blocks: &[ChangelogBlock], p: Pale
                     let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
-                    ui.label(
-                        egui::RichText::new(heading)
-                            .size(12.6)
-                            .strong()
-                            .color(p.text),
-                    );
+                    ui.label(bold_text(heading, 13.2, p.text));
                 });
                 ui.add_space(4.0);
             }
@@ -1210,17 +1190,17 @@ fn render_bullet_row(ui: &mut egui::Ui, spans: &[InlineSpan], p: Palette) {
 fn build_inline_layout_job(spans: &[InlineSpan], p: Palette) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let normal_fmt = egui::TextFormat {
-        font_id: egui::FontId::proportional(12.2),
+        font_id: egui::FontId::proportional(12.6),
         color: p.text,
         ..Default::default()
     };
     let bold_fmt = egui::TextFormat {
-        font_id: egui::FontId::proportional(12.2),
+        font_id: bold_font_id(12.6),
         color: p.text,
         ..Default::default()
     };
     let code_fmt = egui::TextFormat {
-        font_id: egui::FontId::monospace(11.4),
+        font_id: egui::FontId::monospace(11.8),
         color: p.accent_text,
         background: p.surface_alt,
         ..Default::default()
@@ -1244,14 +1224,11 @@ fn render_inline_spans_flow(ui: &mut egui::Ui, spans: &[InlineSpan], p: Palette)
             match span {
                 InlineSpan::Text(t) => {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(t).size(12.2).color(p.text)).wrap(),
+                        egui::Label::new(egui::RichText::new(t).size(12.6).color(p.text)).wrap(),
                     );
                 }
                 InlineSpan::Bold(b) => {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(b).size(12.2).strong().color(p.text))
-                            .wrap(),
-                    );
+                    ui.add(egui::Label::new(bold_text(b, 12.6, p.text)).wrap());
                 }
                 InlineSpan::Code(c) => {
                     pill_badge(ui, c, p.accent_text, p.surface_alt);

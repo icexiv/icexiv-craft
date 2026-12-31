@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use overlay::{
-    LayerMask, OverlayHostStatus, OverlayRenderer, OverlayScene, OverlayViewport, RenderedFrame,
+    LayerMask, OverlayFontFace, OverlayFontSet, OverlayHostStatus, OverlayRenderer, OverlayScene,
+    OverlayViewport, RenderedFrame,
 };
 
 use crate::primitives::{
@@ -1339,6 +1340,7 @@ pub struct OverlayCoordinatorInput {
     pub frame_size_hint: Option<(u32, u32)>,
     pub target_foreground_hint: Option<bool>,
     pub font_bytes: Option<Arc<[u8]>>,
+    pub font_set: Option<OverlayFontSet>,
     pub font_generation: u64,
 }
 
@@ -1354,6 +1356,7 @@ impl Default for OverlayCoordinatorInput {
             frame_size_hint: None,
             target_foreground_hint: None,
             font_bytes: None,
+            font_set: None,
             font_generation: 0,
         }
     }
@@ -1593,6 +1596,7 @@ impl OverlayCoordinatorCore {
             frame_size_hint: input.frame_size_hint,
             target_foreground_hint: input.target_foreground_hint,
             font_bytes: input.font_bytes.as_deref(),
+            font_set: input.font_set.as_ref(),
             font_generation: input.font_generation,
         };
         self.step_view(inspector, surface, view, discovery_backoff)
@@ -1609,7 +1613,9 @@ impl OverlayCoordinatorCore {
         let target_label = input.target_selector.display_label();
 
         if input.font_generation != self.applied_font_gen {
-            if let Some(bytes) = input.font_bytes {
+            if let Some(font_set) = input.font_set {
+                self.renderer.set_font_set(font_set);
+            } else if let Some(bytes) = input.font_bytes {
                 self.renderer.set_font_bytes(bytes);
             }
             self.applied_font_gen = input.font_generation;
@@ -1836,6 +1842,7 @@ struct CoordinatorStepView<'a> {
     frame_size_hint: Option<(u32, u32)>,
     target_foreground_hint: Option<bool>,
     font_bytes: Option<&'a [u8]>,
+    font_set: Option<&'a OverlayFontSet>,
     font_generation: u64,
 }
 
@@ -1859,6 +1866,7 @@ struct SharedCoordinatorInput {
     frame_size_hint: Option<(u32, u32)>,
     target_foreground_hint: Option<bool>,
     font_bytes: Option<Arc<[u8]>>,
+    font_set: Option<OverlayFontSet>,
     font_generation: u64,
 }
 
@@ -1876,6 +1884,7 @@ impl SharedCoordinatorInput {
             frame_size_hint: None,
             target_foreground_hint: None,
             font_bytes: None,
+            font_set: None,
             font_generation: 0,
         }
     }
@@ -2189,7 +2198,21 @@ impl OverlayBackend for OverlayCoordinator {
 
     fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>) {
         if let Ok(mut g) = self.shared.lock() {
-            g.input.font_bytes = bytes;
+            g.input.font_bytes = bytes.clone();
+            g.input.font_set = bytes.map(|b| OverlayFontSet {
+                regular: Some(OverlayFontFace::new(b, 0)),
+                bold: None,
+            });
+            g.input.font_generation = g.input.font_generation.wrapping_add(1);
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
+        }
+    }
+
+    fn set_font_set(&self, fonts: OverlayFontSet) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.input.font_bytes = fonts.regular.as_ref().map(|f| Arc::clone(&f.bytes));
+            g.input.font_set = Some(fonts);
             g.input.font_generation = g.input.font_generation.wrapping_add(1);
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
             self.wake.notify_all();
@@ -2448,6 +2471,7 @@ fn run_coordinator_loop(
             frame_size_hint: input.frame_size_hint,
             target_foreground_hint: input.target_foreground_hint,
             font_bytes: input.font_bytes.as_deref(),
+            font_set: input.font_set.as_ref(),
             font_generation: input.font_generation,
         };
         let status = core.step_view(inspector.as_ref(), surf, view, discovery_backoff);

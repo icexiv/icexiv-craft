@@ -21,10 +21,10 @@ use crate::state::{
     SettingsTab, SimGearsetPreset, format_history_timestamp,
 };
 use crate::theme::{
-    Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, alt_frame, chip_button,
-    condition_colors, condition_dot_color, condition_effect_cn, condition_label_cn, dot_badge,
-    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_3,
-    sidebar_icon_button_at,
+    Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, alt_frame, bold_font_id,
+    bold_text, chip_button, condition_colors, condition_dot_color, condition_effect_cn,
+    condition_label_cn, dot_badge, paint_update_red_dot, pill_badge, primary_button,
+    secondary_button, segmented_toggle_3, sidebar_icon_button_at,
 };
 
 /// Official IceXIV product homepage opened when clicking the top-left sidebar brand link.
@@ -257,7 +257,7 @@ fn render_status_bar(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(ms_txt)
-                        .size(10.8)
+                        .size(11.2)
                         .monospace()
                         .color(p.text_muted),
                 )
@@ -271,7 +271,7 @@ fn render_status_bar(
             let notice_max_w = (ui.available_width() - 310.0).max(0.0);
             if notice_max_w >= 80.0 {
                 ui.add(
-                    egui::Label::new(egui::RichText::new("·").size(10.8).color(p.text_muted))
+                    egui::Label::new(egui::RichText::new("·").size(11.2).color(p.text_muted))
                         .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 let fg = if notice.is_error {
@@ -297,7 +297,7 @@ fn render_status_bar(
                         let resp = ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new(&notice.text).size(10.8).color(fg),
+                                    egui::RichText::new(&notice.text).size(11.2).color(fg),
                                 )
                                 .truncate()
                                 .sense(sense),
@@ -509,7 +509,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     let measured_title = layout_truncated_single_line(
         ui,
         "icexiv-craft-helper",
-        egui::FontId::proportional(title_font_sz),
+        bold_font_id(title_font_sz),
         p.text,
         max_title_w,
     );
@@ -554,7 +554,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             layout_truncated_single_line(
                 ui,
                 "icexiv-craft-helper",
-                egui::FontId::proportional(title_font_sz),
+                bold_font_id(title_font_sz),
                 title_color,
                 max_title_w,
             )
@@ -786,7 +786,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(empty_msg)
-                                .size(11.5)
+                                .size(12.0)
                                 .color(p.text_muted),
                         )
                         .truncate(),
@@ -816,7 +816,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                             egui::RichText::new(format!(
                                 "已显示 {loaded_count} / 共 {total_sessions} 炉"
                             ))
-                            .size(10.0)
+                            .size(10.6)
                             .color(p.text_muted),
                         )
                         .truncate(),
@@ -1244,7 +1244,7 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
             && state.live.active_buffs.is_empty()
         {
             ui.add(
-                egui::Label::new(egui::RichText::new("无增益").size(10.0).color(p.text_muted))
+                egui::Label::new(egui::RichText::new("无增益").size(10.6).color(p.text_muted))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         }
@@ -1256,13 +1256,8 @@ fn render_sidebar_identifying_craft(ui: &mut egui::Ui, state: &AppState, card_w:
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.5);
         ui.add(
-            egui::Label::new(
-                egui::RichText::new("正在识别配方…")
-                    .size(11.8)
-                    .strong()
-                    .color(p.text),
-            )
-            .wrap_mode(egui::TextWrapMode::Extend),
+            egui::Label::new(bold_text("正在识别配方…", 12.2, p.text))
+                .wrap_mode(egui::TextWrapMode::Extend),
         );
         sidebar_compact_badge(ui, "识别中", p.accent_text, p.surface, false);
         if state.live.step > 0 {
@@ -1852,7 +1847,7 @@ fn render_sidebar_profile_summary(
     if sync_pulse {
         ui.add_space(1.5);
         ui.add(
-            egui::Label::new(egui::RichText::new("✓ 已同步").size(9.8).color(p.progress))
+            egui::Label::new(egui::RichText::new("✓ 已同步").size(10.5).color(p.progress))
                 .truncate(),
         );
     } else if is_stats_override {
@@ -1860,7 +1855,7 @@ fn render_sidebar_profile_summary(
         ui.add(
             egui::Label::new(
                 egui::RichText::new("手动修正生效中")
-                    .size(9.8)
+                    .size(10.5)
                     .color(p.winrate),
             )
             .truncate(),
@@ -1870,7 +1865,7 @@ fn render_sidebar_profile_summary(
         ui.add(
             egui::Label::new(
                 egui::RichText::new("未同步 · 按 C 同步")
-                    .size(9.8)
+                    .size(10.5)
                     .color(p.winrate),
             )
             .truncate(),
@@ -2158,13 +2153,8 @@ fn render_profile_editor_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("角色属性与职业设置")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Label::new(bold_text("角色属性与职业设置", 15.0, p.text))
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         );
                         if is_override {
                             pill_badge(ui, "手动修正", p.winrate, p.winrate_soft);
@@ -2188,24 +2178,14 @@ fn render_profile_editor_modal(
                     // Job selector row
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("生产职业")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Label::new(bold_text("生产职业", 13.0, p.text_secondary))
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut selected_job = job;
                             egui::ComboBox::from_id_salt("live_doh_job_selector")
                                 .width(156.0)
-                                .selected_text(
-                                    egui::RichText::new(job.full_name_cn())
-                                        .size(12.5)
-                                        .strong()
-                                        .color(p.text),
-                                )
+                                .selected_text(bold_text(job.full_name_cn(), 13.0, p.text))
                                 .show_ui(ui, |ui| {
                                     for j in DoHJob::ALL {
                                         ui.selectable_value(&mut selected_job, j, j.full_name_cn());
@@ -2230,7 +2210,7 @@ fn render_profile_editor_modal(
                             ui.set_width(col_w);
                             ui.label(
                                 egui::RichText::new("等级")
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(p.text_secondary),
                             );
                             ui.add_space(3.0);
@@ -2251,7 +2231,7 @@ fn render_profile_editor_modal(
                             ui.set_width(col_w);
                             ui.label(
                                 egui::RichText::new("制作力 (CP)")
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(p.text_secondary),
                             );
                             ui.add_space(3.0);
@@ -2278,7 +2258,7 @@ fn render_profile_editor_modal(
                             ui.set_width(col_w);
                             ui.label(
                                 egui::RichText::new("作业精度")
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(p.text_secondary),
                             );
                             ui.add_space(3.0);
@@ -2299,7 +2279,7 @@ fn render_profile_editor_modal(
                             ui.set_width(col_w);
                             ui.label(
                                 egui::RichText::new("加工精度")
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(p.text_secondary),
                             );
                             ui.add_space(3.0);
@@ -2355,13 +2335,8 @@ fn render_profile_editor_modal(
                             // Good multiplier override: Auto / 1.75× / 1.50×
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new("高品质倍率")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Label::new(bold_text("高品质倍率", 13.0, p.text))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_text(
                                     "选择高品质球品质倍率：自动模式读取 GEARSET.DAT 同步主手（卓越/宇宙肝武为 1.75×，常规工具为 1.50×），手动覆盖始终优先",
@@ -2834,7 +2809,7 @@ fn render_sim_sandbox_bar(
 
         // Instant condition orb selector
         ui.add(
-            egui::Label::new(egui::RichText::new("球色").size(11.5).color(p.text_muted))
+            egui::Label::new(egui::RichText::new("球色").size(12.0).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
@@ -2847,7 +2822,7 @@ fn render_sim_sandbox_bar(
                 .width(78.0)
                 .selected_text(
                     egui::RichText::new(sim_condition_label_cn(cur_cond))
-                        .size(11.5)
+                        .size(12.0)
                         .color(if can_step { p.text } else { p.disabled_text }),
                 )
                 .show_ui(ui, |ui| {
@@ -2868,7 +2843,7 @@ fn render_sim_sandbox_bar(
             .width(82.0)
             .selected_text(
                 egui::RichText::new(gs_preset.label())
-                    .size(11.5)
+                    .size(12.0)
                     .color(p.text),
             )
             .show_ui(ui, |ui| {

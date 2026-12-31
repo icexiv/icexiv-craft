@@ -313,6 +313,8 @@ fn renderer_transparent_empty_and_premultiplied_pixels_and_bounds_safety() {
             font_size: 12.0,
             padding: (4.0, 2.0),
             radius: 3.0,
+            border_color: None,
+            bold: false,
         },
     );
     scene.push(
@@ -757,4 +759,82 @@ fn hud_strip_dirty_rect_caching_zero_ghosting_and_pixmap_reuse() {
     assert_eq!(renderer.last_dirty_rect(), None);
     assert_eq!(dmg4, Some(dirty3));
     assert!(frame4.rgba_premul.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn label_decouples_text_opacity_from_bg_and_renders_border_and_outline() {
+    let renderer = OverlayRenderer::new_with_system_fonts();
+    let vp = OverlayViewport::for_offline_preview(320, 120, 320, 120);
+
+    let mut scene = OverlayScene::new();
+    scene.push(
+        LAYER_0,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: 20.0,
+            y: 20.0,
+            text: "掌握  [Alt+2]".to_string(),
+            text_color: Color::rgb(255, 253, 245),
+            bg_color: Color::rgba(11, 15, 23, 248),
+            font_size: 15.0,
+            padding: (9.5, 4.5),
+            radius: 5.0,
+            border_color: Some(Color::rgb(248, 198, 76).with_alpha(236)),
+            bold: true,
+        },
+    );
+
+    let mut frame = overlay::RenderedFrame::transparent(320, 120);
+    let (dirty, _) = renderer.render_to_size_with_opacity_into(
+        &scene,
+        0.50,
+        LayerMask::all(),
+        &vp,
+        (320, 120),
+        &mut frame,
+    );
+    assert!(!frame.is_fully_transparent);
+    let dirty = dirty.expect("label dirty rect");
+
+    // 1. Strict premultiplied RGBA invariant across entire canvas
+    for px in frame.rgba_premul.as_chunks::<4>().0 {
+        assert!(px[0] <= px[3], "premul R<=A violated: {px:?}");
+        assert!(px[1] <= px[3], "premul G<=A violated: {px:?}");
+        assert!(px[2] <= px[3], "premul B<=A violated: {px:?}");
+    }
+
+    // 2. Background pixels inside pill scale with opacity=0.50 (alpha ~ 124),
+    //    while bright warm-white text pixels retain high opacity floor (>= 240)!
+    let mut bg_alpha_samples = 0usize;
+    let mut high_opacity_text_pixels = 0usize;
+    let mut amber_border_pixels = 0usize;
+    for y in dirty.y..dirty.bottom() {
+        for x in dirty.x..dirty.right() {
+            let px = frame.pixel(x, y).unwrap();
+            if px[3] == 0 {
+                continue;
+            }
+            if px[3] >= 105 && px[3] <= 140 && px[0] < 30 && px[1] < 30 && px[2] < 35 {
+                bg_alpha_samples += 1;
+            }
+            if px[3] >= 235 && px[0] >= 210 && px[1] >= 205 && px[2] >= 195 {
+                high_opacity_text_pixels += 1;
+            }
+            if px[0] > px[2].saturating_add(40) && px[1] > px[2].saturating_add(20) {
+                amber_border_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        bg_alpha_samples > 40,
+        "expected semi-transparent pill background at opacity=0.50, found {bg_alpha_samples} samples"
+    );
+    assert!(
+        high_opacity_text_pixels > 20,
+        "expected high-opacity text pixels (>= 0.95) even when pill opacity=0.50, found {high_opacity_text_pixels}"
+    );
+    assert!(
+        amber_border_pixels > 20,
+        "expected dedicated amber border pixels on recommended label, found {amber_border_pixels}"
+    );
 }

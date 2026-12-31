@@ -8,7 +8,7 @@ pub mod wayland_capture;
 
 use std::sync::Arc;
 
-use overlay::{LayerMask, OverlayHostStatus, OverlayScene};
+use overlay::{LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene};
 
 pub use capture::{HyprlandWindowInspector, LinuxWindowCapturer};
 pub use overlay_host::OverlayHost;
@@ -97,6 +97,10 @@ impl OverlayBackend for LinuxOverlayBackend {
         if let Some(b) = bytes {
             self.inner.set_font_bytes(b);
         }
+    }
+
+    fn set_font_set(&self, fonts: OverlayFontSet) {
+        self.inner.set_font_set(fonts);
     }
 
     fn set_target_foreground(&self, is_foreground: bool) {

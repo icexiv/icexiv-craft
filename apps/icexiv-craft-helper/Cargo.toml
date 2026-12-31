@@ -14,6 +14,7 @@ default = []
 nix-package = ["updater/nix-package"]
 
 [dependencies]
+ab_glyph.workspace = true
 craft-rl.workspace = true
 craft-sim.workspace = true
 craft-session.workspace = true

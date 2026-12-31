@@ -631,6 +631,64 @@ where
     }
 }
 
+pub const UI_ZOOM_PRESETS: [f32; 5] = [0.90, 1.00, 1.10, 1.25, 1.50];
+pub const UI_ZOOM_DEFAULT: f32 = 1.00;
+pub const UI_ZOOM_MIN: f32 = 0.85;
+pub const UI_ZOOM_MAX: f32 = 1.50;
+
+pub fn sanitize_ui_zoom(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX)
+    } else {
+        UI_ZOOM_DEFAULT
+    }
+}
+
+fn default_ui_zoom() -> f32 {
+    UI_ZOOM_DEFAULT
+}
+
+fn deserialize_ui_zoom<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match raw.as_f64() {
+        Some(v) if v.is_finite() && v > 0.0 => Ok(sanitize_ui_zoom(v as f32)),
+        _ => {
+            tracing::warn!(
+                raw_value = %raw,
+                "invalid ui_zoom in config.json; falling back to default 1.0"
+            );
+            Ok(UI_ZOOM_DEFAULT)
+        }
+    }
+}
+
+pub fn sanitize_ui_font_family(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn deserialize_ui_font_family<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match raw {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(sanitize_ui_font_family(Some(&s))),
+        other => {
+            tracing::warn!(
+                raw_value = %other,
+                "invalid ui_font_family in config.json; falling back to system default"
+            );
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -638,6 +696,12 @@ pub struct AppConfig {
     pub schema_version: u32,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub theme_mode: ThemeMode,
+    /// User-configurable UI zoom factor (`0.85..=1.50`, presets `90% / 100% / 110% / 125% / 150%`, default `1.0`).
+    #[serde(default = "default_ui_zoom", deserialize_with = "deserialize_ui_zoom")]
+    pub ui_zoom: f32,
+    /// Optional user-selected system UI & overlay font family (`None` = follow system default).
+    #[serde(default, deserialize_with = "deserialize_ui_font_family")]
+    pub ui_font_family: Option<String>,
     #[serde(default)]
     pub overlay_enabled: bool,
     #[serde(default, deserialize_with = "deserialize_or_default")]
@@ -766,6 +830,8 @@ impl Default for AppConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             theme_mode: ThemeMode::Light,
+            ui_zoom: UI_ZOOM_DEFAULT,
+            ui_font_family: None,
             overlay_enabled: false,
             overlay_preset: OverlayPresetMode::Clean,
             overlay_layers: OverlayLayerFlags::default(),

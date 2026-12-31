@@ -10,9 +10,10 @@ use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
 use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, compact_u8_stepper,
-    condition_dot_color, condition_label_cn, custom_checkbox_ex, danger_button, danger_frame,
-    danger_outline_button, disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
+    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, bold_mono_font_id,
+    bold_mono_text, bold_text, card_frame, compact_u8_stepper, condition_dot_color,
+    condition_label_cn, custom_checkbox_ex, danger_button, danger_frame, danger_outline_button,
+    disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
     draw_strategy_shield_icon, keycap_badge, legend_toggle_chip, missing_hotbar_badge,
     paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_2,
     segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider, toggle_switch,
@@ -33,12 +34,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
             } else {
                 format!("⚠ {warn}")
             };
-            ui.label(
-                egui::RichText::new(banner_text)
-                    .size(12.5)
-                    .strong()
-                    .color(p.danger),
-            );
+            ui.label(bold_text(banner_text, 13.0, p.danger));
         });
         ui.add_space(8.0);
     } else if let Some(ref err) = state.live.last_error {
@@ -46,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
             ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(format!("采集提示：{err}"))
-                    .size(12.0)
+                    .size(12.5)
                     .color(p.danger),
             );
         });
@@ -63,7 +59,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                 ui.label(
                     egui::RichText::new(format!("悬浮浮层异常：{ovl_err}"))
-                        .size(12.0)
+                        .size(12.5)
                         .color(p.danger),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -84,7 +80,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
                 egui::RichText::new(
                     "游戏窗口暂不可见或已最小化（已保留当前制作状态，切回游戏自动恢复）",
                 )
-                .size(12.0)
+                .size(12.5)
                 .color(p.text_muted),
             );
         });
@@ -200,7 +196,7 @@ fn cosmic_mission_strip_card(
                                 };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(hint).size(11.0).color(p.text_muted),
+                                        egui::RichText::new(hint).size(11.6).color(p.text_muted),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 );
@@ -218,12 +214,11 @@ fn cosmic_mission_strip_card(
                                     pill_badge(ui, "宇宙任务", p.accent_text, p.accent_soft);
                                     if *board_open {
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("已就绪 · 检测到探索任务面板")
-                                                    .size(12.2)
-                                                    .strong()
-                                                    .color(p.text),
-                                            )
+                                            egui::Label::new(bold_text(
+                                                "已就绪 · 检测到探索任务面板",
+                                                12.8,
+                                                p.text,
+                                            ))
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                         )
                                         .on_hover_text(
@@ -231,12 +226,11 @@ fn cosmic_mission_strip_card(
                                         );
                                     } else {
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("已就绪 · 等待开炉")
-                                                    .size(12.2)
-                                                    .strong()
-                                                    .color(p.text),
-                                            )
+                                            egui::Label::new(bold_text(
+                                                "已就绪 · 等待开炉",
+                                                12.8,
+                                                p.text,
+                                            ))
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                         )
                                         .on_hover_text(
@@ -318,14 +312,8 @@ fn cosmic_mission_strip_card(
                                 format!("{} 分", m.estimated_score)
                             };
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(score_txt)
-                                        .size(11.5)
-                                        .monospace()
-                                        .strong()
-                                        .color(p.text),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                                egui::Label::new(bold_mono_text(score_txt, 12.2, p.text))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                             )
                             .on_hover_text(format!(
                                 "预计累计评价分：{}（银星 {} / 金星 {}）",
@@ -425,12 +413,11 @@ fn cosmic_mission_strip_card(
                                         |ui| {
                                             ui.set_max_width(title_max_w);
                                             ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&m.mission_name)
-                                                        .size(12.2)
-                                                        .strong()
-                                                        .color(p.text),
-                                                )
+                                                egui::Label::new(bold_text(
+                                                    &m.mission_name,
+                                                    12.8,
+                                                    p.text,
+                                                ))
                                                 .truncate(),
                                             )
                                             .on_hover_text(format!(
@@ -442,7 +429,7 @@ fn cosmic_mission_strip_card(
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(meta_txt)
-                                                .size(11.0)
+                                                .size(11.6)
                                                 .color(p.text_muted),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
@@ -468,7 +455,7 @@ fn cosmic_mission_strip_card(
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new("下场新任务自动恢复")
-                                        .size(11.0)
+                                        .size(11.6)
                                         .color(p.text_muted),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
@@ -492,7 +479,7 @@ fn cosmic_mission_strip_card(
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&msg)
-                                                .size(12.0)
+                                                .size(12.5)
                                                 .color(p.text_secondary),
                                         )
                                         .truncate(),
@@ -543,14 +530,8 @@ fn cosmic_mission_strip_card(
                                 format!("{} 分", c.estimated_score)
                             };
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(score_txt)
-                                        .size(11.5)
-                                        .monospace()
-                                        .strong()
-                                        .color(p.text),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                                egui::Label::new(bold_mono_text(score_txt, 12.2, p.text))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                             );
 
                             let left_w = ui.available_width().max(80.0);
@@ -565,13 +546,8 @@ fn cosmic_mission_strip_card(
                                     pill_badge(ui, "本轮完成", p.progress, p.progress_soft);
                                     let txt = format!("{} · {} 炉", c.mission_name, c.crafts.len());
                                     ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&txt)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .truncate(),
+                                        egui::Label::new(bold_text(&txt, 12.6, p.text))
+                                            .truncate(),
                                     )
                                     .on_hover_text(txt);
                                 },
@@ -610,14 +586,11 @@ fn no_dat_guidance_banner(
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_max_width(text_w);
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "⚠ 尚未检测到 FF14 角色配置目录（无法读取界面布局与热键栏，实时识别暂未启用）",
-                                )
-                                .size(12.5)
-                                .strong()
-                                .color(p.warning_text),
-                            )
+                            egui::Label::new(bold_text(
+                                "⚠ 尚未检测到 FF14 角色配置目录（无法读取界面布局与热键栏，实时识别暂未启用）",
+                                13.0,
+                                p.warning_text,
+                            ))
                             .wrap(),
                         );
                     });
@@ -627,7 +600,7 @@ fn no_dat_guidance_banner(
             if let Some(ref err) = state.dat_load_error {
                 ui.add_space(4.0);
                 ui.add(
-                    egui::Label::new(egui::RichText::new(err).size(11.5).color(p.warning_text))
+                    egui::Label::new(egui::RichText::new(err).size(12.2).color(p.warning_text))
                         .wrap(),
                 );
             }
@@ -643,12 +616,11 @@ fn exclusive_fullscreen_guidance_banner(ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("提示：当前游戏设为「全屏模式（独占全屏）」")
-                        .size(12.5)
-                        .strong()
-                        .color(p.warning_text),
-                )
+                egui::Label::new(bold_text(
+                    "提示：当前游戏设为「全屏模式（独占全屏）」",
+                    13.0,
+                    p.warning_text,
+                ))
                 .wrap(),
             );
             ui.add_space(3.0);
@@ -657,7 +629,7 @@ fn exclusive_fullscreen_guidance_banner(ui: &mut egui::Ui, p: Palette) {
                     egui::RichText::new(
                         "纯外置工具无法在独占全屏下抓帧或叠加浮层，建议在游戏「系统设置 → 显示设置」中切换为「窗口全屏模式（无边框）」或「普通窗口模式」。",
                     )
-                    .size(11.5)
+                    .size(12.2)
                     .color(p.warning_text),
                 )
                 .wrap(),
@@ -674,12 +646,11 @@ fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("提示：当前角色为手柄模式")
-                        .size(12.5)
-                        .strong()
-                        .color(p.warning_text),
-                )
+                egui::Label::new(bold_text(
+                    "提示：当前角色为手柄模式",
+                    13.0,
+                    p.warning_text,
+                ))
                 .wrap(),
             );
             ui.add_space(3.0);
@@ -688,7 +659,7 @@ fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
                     egui::RichText::new(
                         "暂未适配手柄十字热键栏，热键栏高亮与键位提示目前仅支持键鼠模式。",
                     )
-                    .size(11.5)
+                    .size(12.2)
                     .color(p.warning_text),
                 )
                 .wrap(),
@@ -705,19 +676,18 @@ fn missing_cjk_font_guidance_banner(ui: &mut egui::Ui, warning: &str, p: Palette
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("提示：未激活游戏原生字体（请配置游戏安装目录）")
-                        .size(12.5)
-                        .strong()
-                        .color(p.warning_text),
-                )
+                egui::Label::new(bold_text(
+                    "提示：未激活游戏原生字体（请配置游戏安装目录）",
+                    13.0,
+                    p.warning_text,
+                ))
                 .wrap(),
             );
             ui.add_space(3.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(warning)
-                        .size(11.5)
+                        .size(12.2)
                         .color(p.warning_text),
                 )
                 .wrap(),
@@ -838,7 +808,7 @@ pub(crate) fn topbar_card(
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let combo_resp = egui::ComboBox::from_id_salt("topbar_model_selector")
                     .width(combo_w)
-                    .selected_text(egui::RichText::new(&badge_text).size(11.5).color(
+                    .selected_text(egui::RichText::new(&badge_text).size(12.2).color(
                         if state.active_model.loaded_in_memory {
                             p.accent_text
                         } else {
@@ -907,7 +877,7 @@ pub(crate) fn topbar_card(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("模型：")
-                            .size(12.0)
+                            .size(12.5)
                             .color(p.text_secondary),
                     )
                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -923,14 +893,14 @@ fn measure_compact_kpi_width(ui: &mut egui::Ui, label: &str, value: &str, p: Pal
     let lw = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_string(),
-            egui::FontId::proportional(10.4),
+            egui::FontId::proportional(11.0),
             p.text_muted,
         )
         .size()
         .x
     });
     let vw = ui.fonts_mut(|f| {
-        f.layout_no_wrap(value.to_string(), egui::FontId::monospace(13.0), p.text)
+        f.layout_no_wrap(value.to_string(), bold_mono_font_id(13.5), p.text)
             .size()
             .x
     });
@@ -948,14 +918,14 @@ fn draw_compact_kpi(
     let label_galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_string(),
-            egui::FontId::proportional(10.4),
+            egui::FontId::proportional(11.0),
             p.text_muted,
         )
     });
     let value_galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             value.to_string(),
-            egui::FontId::monospace(13.0),
+            bold_mono_font_id(13.5),
             value_color,
         )
     });
@@ -1080,13 +1050,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     ui.set_min_size(egui::vec2(inner_w, HEADER_ROW_H));
                     ui.set_max_height(HEADER_ROW_H);
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("决策推荐")
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text("决策推荐", 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     if state.live.is_crafting {
                         if state.live.is_settling {
@@ -1150,7 +1115,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(telemetry)
-                                        .size(11.0)
+                                        .size(11.6)
                                         .monospace()
                                         .color(tel_color),
                                 )
@@ -1177,7 +1142,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new("未加载模型")
-                                    .size(11.5)
+                                    .size(12.2)
                                     .color(p.text_muted),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend),
@@ -1221,18 +1186,13 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 ui.set_max_height(HERO_INNER_H);
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.add_space(13.0);
-                                ui.label(
-                                    egui::RichText::new("正在识别当前配方…")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(p.accent_text),
-                                );
+                                ui.label(bold_text("正在识别当前配方…", 14.5, p.accent_text));
                                 ui.add_space(5.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "等待进展 / 品质 / 耐久读取稳定，参数确认后自动开始求解",
                                     )
-                                    .size(11.5)
+                                    .size(12.2)
                                     .color(p.text_muted),
                                 );
                             },
@@ -1254,16 +1214,11 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 ui.set_max_height(HERO_INNER_H);
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.add_space(13.0);
-                                ui.label(
-                                    egui::RichText::new("技能结算中，等待下一工次…")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(p.winrate),
-                                );
+                                ui.label(bold_text("技能结算中，等待下一工次…", 14.5, p.winrate));
                                 ui.add_space(5.0);
                                 let resp = ui.label(
                                     egui::RichText::new("已暂停高亮推荐，避免施法动画期误按")
-                                        .size(11.5)
+                                        .size(12.2)
                                         .color(p.text_muted),
                                 );
                                 if let Some(ref raw_detail) = state.live.settling_detail {
@@ -1301,13 +1256,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     ui.set_max_height(HERO_TITLE_ROW_H);
                                     ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
                                     ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&top1.name_cn)
-                                                .size(17.5)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                        egui::Label::new(bold_text(&top1.name_cn, 18.0, p.text))
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                     );
                                     if let Some(ref kb) = top1.keybind {
                                         let kc = keycap_badge(ui, kb, p, true);
@@ -1348,15 +1298,14 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     .show(ui, |ui| {
                                         ui.set_width((hw - 18.0).max(120.0));
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!(
+                                            egui::Label::new(bold_text(
+                                                format!(
                                                     "⚠ 「{}」未在当前职业快捷栏找到，拖入快捷栏后会自动热更新键位",
                                                     top1.name_cn
-                                                ))
-                                                .size(10.8)
-                                                .strong()
-                                                .color(p.warning_text),
-                                            )
+                                                ),
+                                                11.5,
+                                                p.warning_text,
+                                            ))
                                             .truncate(),
                                         );
                                     });
@@ -1537,13 +1486,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                         ui.set_max_height(HERO_TITLE_ROW_H);
                                         ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(title_text)
-                                                    .size(17.5)
-                                                    .strong()
-                                                    .color(title_col),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                            egui::Label::new(bold_text(title_text, 18.0, title_col))
+                                                .wrap_mode(egui::TextWrapMode::Extend),
                                         );
                                         pill_badge(ui, badge_text, badge_fg, badge_bg);
                                     },
@@ -1616,30 +1560,25 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 } else {
                                     "监控已暂停"
                                 };
-                                ui.label(
-                                    egui::RichText::new(headline)
-                                        .size(14.0)
-                                        .strong()
-                                        .color(p.text_secondary),
-                                );
+                                ui.label(bold_text(headline, 14.5, p.text_secondary));
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(&state.live.window_status_text)
-                                        .size(11.5)
+                                        .size(12.2)
                                         .color(p.text_muted),
                                 );
                                 if is_suspended {
                                     ui.add_space(3.0);
                                     ui.label(
                                         egui::RichText::new("制作窗恢复可见后自动继续推荐")
-                                            .size(11.0)
+                                            .size(11.6)
                                             .color(p.text_muted),
                                     );
                                 } else if state.live.window_connected {
                                     ui.add_space(3.0);
                                     ui.label(
                                         egui::RichText::new("打开制作窗口即自动开始推荐")
-                                            .size(11.0)
+                                            .size(11.6)
                                             .color(p.text_muted),
                                     );
                                 }
@@ -2062,7 +2001,7 @@ pub(crate) fn render_strategy_bar(
     let draw_group1 = |ui: &mut egui::Ui, actions: &mut Vec<Message>| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add(
-            egui::Label::new(egui::RichText::new("策略").size(12.0).color(p.text_muted))
+            egui::Label::new(egui::RichText::new("策略").size(12.5).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.add_space(item_gap);
@@ -2093,7 +2032,7 @@ pub(crate) fn render_strategy_bar(
         draw_strategy_shield_icon(ui, sem_colors.safe_icon, p.dark, safe_tip);
         ui.add_space(icon_gap);
         ui.add(
-            egui::Label::new(egui::RichText::new("求稳").size(11.0).color(p.text_muted))
+            egui::Label::new(egui::RichText::new("求稳").size(11.6).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         )
         .on_hover_text(safe_tip);
@@ -2120,7 +2059,7 @@ pub(crate) fn render_strategy_bar(
 
         ui.add_space(slider_gap);
         ui.add(
-            egui::Label::new(egui::RichText::new("省步").size(11.0).color(p.text_muted))
+            egui::Label::new(egui::RichText::new("省步").size(11.6).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         )
         .on_hover_text(fast_tip);
@@ -2131,7 +2070,7 @@ pub(crate) fn render_strategy_bar(
         ui.add(
             egui::Label::new(
                 egui::RichText::new(&rate_text)
-                    .size(11.5)
+                    .size(12.2)
                     .monospace()
                     .color(p.text_secondary),
             )
@@ -2239,20 +2178,15 @@ fn draw_alt_row(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("#{rank}"))
-                        .size(11.5)
+                        .size(12.2)
                         .monospace()
                         .color(p.text_muted),
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&alt.name_cn)
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(bold_text(&alt.name_cn, 13.0, p.text))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
             if let Some(ref kb) = alt.keybind {
                 keycap_badge(ui, kb, p, false);
@@ -2270,7 +2204,7 @@ fn draw_alt_row(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&alt.reason_tag)
-                                    .size(11.5)
+                                    .size(12.2)
                                     .color(p.text_muted),
                             )
                             .truncate(),
@@ -2284,7 +2218,7 @@ fn draw_alt_row(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&metric)
-                            .size(11.0)
+                            .size(11.6)
                             .monospace()
                             .color(p.text_muted),
                     )
@@ -2306,14 +2240,14 @@ fn draw_empty_alt_row(ui: &mut egui::Ui, row_w: f32, row_h: f32, rank: usize, p:
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("#{rank}"))
-                        .size(11.5)
+                        .size(12.2)
                         .monospace()
                         .color(p.text_muted),
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
             ui.add(
-                egui::Label::new(egui::RichText::new("—").size(11.5).color(p.text_muted))
+                egui::Label::new(egui::RichText::new("—").size(12.2).color(p.text_muted))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         },
@@ -2396,13 +2330,8 @@ fn telemetry_chart_card(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title_str)
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text(title_str, 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2431,13 +2360,8 @@ fn telemetry_chart_card(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title_str)
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text(title_str, 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2467,7 +2391,7 @@ fn telemetry_chart_card(
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("胜率折线上的圆点颜色代表当步球色，悬停任意工次可查看详情")
-                    .size(11.0)
+                    .size(11.6)
                     .color(p.text_muted),
             );
         });
@@ -2559,13 +2483,7 @@ fn history_replay_detail_view(
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                 draw_item_icon(ui, &mut state.icon_cache, replay_icon_id, 26.0, p);
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(recipe_name)
-                            .size(16.5)
-                            .strong()
-                            .color(p.text),
-                    )
-                    .truncate(),
+                    egui::Label::new(bold_text(recipe_name, 17.0, p.text)).truncate(),
                 );
                 pill_badge(ui, badge_txt, badge_fg, badge_bg);
                 if let Some(ref rec) = record
@@ -2664,7 +2582,7 @@ fn history_replay_detail_view(
                             rec.cp,
                             rec.model_id,
                         ))
-                        .size(11.5)
+                        .size(12.2)
                         .monospace()
                         .color(p.text_muted),
                     )
@@ -2676,7 +2594,7 @@ fn history_replay_detail_view(
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(comp_summary)
-                                .size(11.2)
+                                .size(11.8)
                                 .color(p.text_muted),
                         )
                         .truncate(),
@@ -2716,13 +2634,8 @@ fn history_replay_detail_view(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(replay_title)
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text(replay_title, 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     if let Some(ref rec) = record
                         && rec.total_steps >= 3
@@ -2767,13 +2680,8 @@ fn history_replay_detail_view(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(replay_title)
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text(replay_title, 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     if let Some(ref rec) = record
                         && rec.total_steps >= 3
@@ -2816,7 +2724,7 @@ fn history_replay_detail_view(
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("胜率折线上的圆点颜色代表当步球色 · 悬停折线或下方步骤明细表可双向联动高亮")
-                    .size(11.0)
+                    .size(11.6)
                     .color(p.text_muted),
             );
         });
@@ -2839,13 +2747,8 @@ fn history_replay_detail_view(
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("步骤明细表")
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        egui::Label::new(bold_text("步骤明细表", 14.0, p.text))
+                            .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.add_space(6.0);
                     let count_label = if has_terminal_row {
@@ -2855,7 +2758,7 @@ fn history_replay_detail_view(
                     };
                     ui.label(
                         egui::RichText::new(count_label)
-                            .size(11.5)
+                            .size(12.2)
                             .color(p.text_muted),
                     );
                 });
@@ -2880,12 +2783,7 @@ fn history_replay_detail_view(
                             "耐久 / CP",
                             "满品率",
                         ] {
-                            ui.label(
-                                egui::RichText::new(hdr)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(p.text_muted),
-                            );
+                            ui.label(bold_text(hdr, 11.8, p.text_muted));
                         }
                         ui.end_row();
 
@@ -2907,7 +2805,7 @@ fn history_replay_detail_view(
                             };
                             let seq_resp = ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(seq_text).size(11.2).monospace().color(
+                                    egui::RichText::new(seq_text).size(11.8).monospace().color(
                                         if step.is_terminal {
                                             p.text_secondary
                                         } else {
@@ -2923,13 +2821,11 @@ fn history_replay_detail_view(
 
                             // Column 2: In-game panel `craft_step` (`#1, #1, #2...`)
                             let step_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!("#{}", step.step))
-                                        .size(11.5)
-                                        .monospace()
-                                        .strong()
-                                        .color(row_col),
-                                )
+                                egui::Label::new(bold_mono_text(
+                                    format!("#{}", step.step),
+                                    12.0,
+                                    row_col,
+                                ))
                                 .sense(egui::Sense::hover()),
                             );
                             if step_resp.hovered() {
@@ -2951,7 +2847,7 @@ fn history_replay_detail_view(
                                     );
                                     ui.label(
                                         egui::RichText::new(condition_label_cn(step.condition))
-                                            .size(11.5)
+                                            .size(12.2)
                                             .color(row_col),
                                     );
                                 })
@@ -3002,24 +2898,18 @@ fn history_replay_detail_view(
                                             None => format!("低置信度推断：{}", act.name_cn()),
                                         };
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(label)
-                                                    .size(11.8)
-                                                    .strong()
-                                                    .color(p.winrate),
-                                            )
-                                            .sense(egui::Sense::hover()),
+                                            egui::Label::new(bold_text(label, 12.2, p.winrate))
+                                                .sense(egui::Sense::hover()),
                                         )
                                         .on_hover_text(tip)
                                     }
                                     (Some(act), _) => {
                                         let r = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(act.name_cn())
-                                                    .size(11.8)
-                                                    .strong()
-                                                    .color(row_col),
-                                            )
+                                            egui::Label::new(bold_text(
+                                                act.name_cn(),
+                                                12.2,
+                                                row_col,
+                                            ))
                                             .sense(egui::Sense::hover()),
                                         );
                                         if let Some(top) = rec_top1 {
@@ -3058,7 +2948,7 @@ fn history_replay_detail_view(
                             };
                             let p_resp = ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(prog_txt).size(11.2).monospace().color(
+                                    egui::RichText::new(prog_txt).size(11.8).monospace().color(
                                         if d_prog > 0 {
                                             p.progress
                                         } else {
@@ -3079,7 +2969,7 @@ fn history_replay_detail_view(
                             };
                             let q_resp = ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(qual_txt).size(11.2).monospace().color(
+                                    egui::RichText::new(qual_txt).size(11.8).monospace().color(
                                         if d_qual > 0 {
                                             p.quality
                                         } else {
@@ -3104,7 +2994,7 @@ fn history_replay_detail_view(
                                         "{}/{} · {}",
                                         step.durability, rec.max_durability, step.cp
                                     ))
-                                    .size(11.2)
+                                    .size(11.8)
                                     .monospace()
                                     .color(dur_col),
                                 )
@@ -3121,7 +3011,7 @@ fn history_replay_detail_view(
                             let w_resp = ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(win_txt)
-                                        .size(11.2)
+                                        .size(11.8)
                                         .monospace()
                                         .color(p.winrate),
                                 )

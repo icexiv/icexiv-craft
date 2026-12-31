@@ -20,7 +20,7 @@ use core_graphics::display::{
     kCGWindowListOptionOnScreenOnly,
 };
 use core_graphics::window::{CGWindowID, copy_window_info, create_image};
-use overlay::{LayerMask, OverlayHostStatus, OverlayScene, RenderedFrame};
+use overlay::{LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene, RenderedFrame};
 
 use crate::pipeline::{CapturePipeline, OverlayCoordinator, resolve_macos_client_crop};
 use crate::primitives::{
@@ -446,6 +446,10 @@ impl OverlayBackend for MacosOverlayBackend {
 
     fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>) {
         self.coordinator.set_font_bytes(bytes);
+    }
+
+    fn set_font_set(&self, fonts: OverlayFontSet) {
+        self.coordinator.set_font_set(fonts);
     }
 
     fn set_target_foreground(&self, is_foreground: bool) {

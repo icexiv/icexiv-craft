@@ -8,7 +8,7 @@ use crate::config::{OverlayAnchor, ThemeMode};
 use crate::overlay_builders::build_expert_copilot_scene;
 use crate::sim_sandbox::SimScene;
 use crate::state::{AppState, SettingsTab};
-use crate::theme::{apply_theme, overlay_cjk_font_bytes, setup_fonts};
+use crate::theme::{apply_fonts, apply_theme, build_overlay_renderer};
 use crate::ui;
 
 #[cfg(test)]
@@ -236,7 +236,7 @@ pub fn render_state_to_image(
     height: u32,
 ) -> (RgbaImage, egui::FullOutput) {
     let ctx = egui::Context::default();
-    setup_fonts(&ctx);
+    apply_fonts(&ctx, state.config.ui_font_family.as_deref());
     apply_theme(&ctx, state.config.theme_mode);
 
     let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
@@ -272,7 +272,7 @@ pub fn render_state_before_and_after_scroll(
     scroll_delta_y: f32,
 ) -> (egui::FullOutput, egui::FullOutput) {
     let ctx = egui::Context::default();
-    setup_fonts(&ctx);
+    apply_fonts(&ctx, state.config.ui_font_family.as_deref());
     apply_theme(&ctx, state.config.theme_mode);
 
     let mut before_out: Option<egui::FullOutput> = None;
@@ -318,7 +318,7 @@ pub fn render_state_with_click_to_image(
     click_pos: egui::Pos2,
 ) -> (RgbaImage, egui::FullOutput) {
     let ctx = egui::Context::default();
-    setup_fonts(&ctx);
+    apply_fonts(&ctx, state.config.ui_font_family.as_deref());
     apply_theme(&ctx, state.config.theme_mode);
 
     let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
@@ -907,10 +907,7 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
     });
 
     let scene = state.build_live_overlay_scene();
-    let renderer = match crate::theme::overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
     let viewport = overlay::OverlayViewport::for_offline_preview(1626, 828, 1626, 828);
     let rendered =
         renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1626, 828));
@@ -1054,10 +1051,7 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
         &full_state.build_overlay_hud_snapshot(),
     ));
 
-    let renderer = match overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
     let viewport = overlay::OverlayViewport::for_offline_preview(1440, 820, 1440, 820);
     let rendered =
         renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1440, 820));
@@ -1268,10 +1262,7 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
         &full_state.build_overlay_hud_snapshot(),
     ));
 
-    let renderer = match overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
     let viewport = overlay::OverlayViewport::for_offline_preview(1440, 820, 1440, 820);
     let rendered =
         renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1440, 820));
@@ -1565,10 +1556,7 @@ pub fn run_ux_qa_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn render_overlay_hud_qa_composite() -> RgbaImage {
-    let renderer = match overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
     let canvas_w = 900u32;
     let canvas_h = 540u32;
     let vp = overlay::OverlayViewport::new(
@@ -1826,10 +1814,7 @@ pub fn render_fix821_overlay_comparison_pair(
     let scene = state.build_live_overlay_scene();
     let (w, h) = (1600u32, 900u32);
     let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
-    let renderer = match overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
 
     let build_backdrop = || {
         let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([18, 22, 30, 255]));
@@ -1903,10 +1888,7 @@ pub fn render_fix825_qa_suite(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut written = Vec::new();
 
-    let renderer = match overlay_cjk_font_bytes() {
-        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-        None => overlay::OverlayRenderer::new_with_system_fonts(),
-    };
+    let renderer = build_overlay_renderer();
     let (w, h) = (1600u32, 900u32);
     let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
 
@@ -2157,7 +2139,7 @@ fn render_strategy_states_composite(dark: bool) -> RgbaImage {
         .collect();
 
     let ctx = egui::Context::default();
-    setup_fonts(&ctx);
+    crate::theme::setup_fonts(&ctx);
     apply_theme(&ctx, mode);
 
     let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
@@ -2376,7 +2358,7 @@ mod tests {
     #[test]
     fn collect_text_shapes_intersects_clip_rect_and_skips_clipped_out_text() {
         let ctx = egui::Context::default();
-        setup_fonts(&ctx);
+        crate::theme::setup_fonts(&ctx);
         let out = ctx.run(make_raw_input(400, 200, 0.016), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 100.0));

@@ -567,6 +567,7 @@ fn overlay_coordinator_hides_on_unfocus_and_minimize_and_deduplicates_present() 
         frame_size_hint: Some((1280, 720)),
         target_foreground_hint: None,
         font_bytes: None,
+        font_set: None,
         font_generation: 0,
     };
 
@@ -1111,6 +1112,7 @@ fn overlay_coordinator_physical_pixel_surface_keeps_exact_1to1_mapping_across_dp
             frame_size_hint: Some((1626, 828)),
             target_foreground_hint: Some(true),
             font_bytes: None,
+            font_set: None,
             font_generation: 0,
         };
         let st = core.step(&inspector, &mut surface, &input, Duration::ZERO);
@@ -1593,6 +1595,7 @@ fn overlay_coordinator_and_capture_pipeline_unbind_when_bound_window_no_longer_m
         frame_size_hint: Some((1920, 1080)),
         target_foreground_hint: None,
         font_bytes: None,
+        font_set: None,
         font_generation: 0,
     };
 

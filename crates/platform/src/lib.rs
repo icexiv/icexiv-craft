@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use image::RgbaImage;
-use overlay::{LayerMask, OverlayHostStatus, OverlayScene, OverlayViewport};
+use overlay::{LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene, OverlayViewport};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -409,6 +409,10 @@ pub trait OverlayBackend: Send + Sync {
     fn set_layer_mask(&self, mask: LayerMask);
     fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>);
     fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>);
+    /// Replace Regular + optional Bold overlay fonts (preserving `.ttc` `face_index`).
+    fn set_font_set(&self, fonts: OverlayFontSet) {
+        self.set_font_bytes(fonts.regular.map(|f| f.bytes));
+    }
     /// Optionally push foreground state observed from [`TargetWindowGeometry::is_foreground`].
     fn set_target_foreground(&self, is_foreground: bool) {
         self.set_target_foreground_hint(Some(is_foreground));
@@ -519,6 +523,7 @@ impl OverlayBackend for NoopOverlayBackend {
     }
 
     fn set_font_bytes(&self, _bytes: Option<Arc<[u8]>>) {}
+    fn set_font_set(&self, _fonts: OverlayFontSet) {}
 
     fn set_target_foreground(&self, is_foreground: bool) {
         self.set_target_foreground_hint(Some(is_foreground));

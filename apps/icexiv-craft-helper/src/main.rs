@@ -38,7 +38,7 @@ use crate::atomic_io::{AtomicTempFile, DEFAULT_PERSIST_ATTEMPTS, DEFAULT_PERSIST
 use crate::config::ThemeMode;
 use crate::sim_sandbox::SimScene;
 use crate::state::AppState;
-use crate::theme::{apply_theme, setup_fonts};
+use crate::theme::apply_theme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
@@ -573,6 +573,8 @@ fn spawn_update_exit_watchdog() {
 struct DesktopApp {
     state: AppState,
     last_theme: ThemeMode,
+    last_ui_zoom: f32,
+    last_ui_font_family: Option<String>,
     exit_for_update_dispatched: bool,
 }
 
@@ -583,18 +585,23 @@ impl DesktopApp {
         sim_mode: bool,
         sim_scene: SimScene,
     ) -> Self {
-        setup_fonts(&cc.egui_ctx);
         let mut state = if sim_mode {
             AppState::new_for_sim(sim_scene)
         } else {
             AppState::new_for_gui(updated_from)
         };
+        let last_ui_font_family = state.config.ui_font_family.clone();
+        theme::apply_fonts(&cc.egui_ctx, last_ui_font_family.as_deref());
         state.set_egui_ctx(cc.egui_ctx.clone());
         let last_theme = state.config.theme_mode;
         apply_theme(&cc.egui_ctx, last_theme);
+        let last_ui_zoom = config::sanitize_ui_zoom(state.config.ui_zoom);
+        cc.egui_ctx.set_zoom_factor(last_ui_zoom);
         Self {
             state,
             last_theme,
+            last_ui_zoom,
+            last_ui_font_family,
             exit_for_update_dispatched: false,
         }
     }
@@ -643,6 +650,15 @@ impl eframe::App for DesktopApp {
         if self.state.config.theme_mode != self.last_theme {
             self.last_theme = self.state.config.theme_mode;
             apply_theme(ctx, self.last_theme);
+        }
+        let target_zoom = config::sanitize_ui_zoom(self.state.config.ui_zoom);
+        if (target_zoom - self.last_ui_zoom).abs() > 1e-4 {
+            self.last_ui_zoom = target_zoom;
+            ctx.set_zoom_factor(target_zoom);
+        }
+        if self.state.config.ui_font_family != self.last_ui_font_family {
+            self.last_ui_font_family = self.state.config.ui_font_family.clone();
+            theme::apply_fonts(ctx, self.last_ui_font_family.as_deref());
         }
         if self.dispatch_update_exit_if_needed(ctx) {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -10832,7 +10848,7 @@ mod tests {
             }
 
             let ctx = egui::Context::default();
-            setup_fonts(&ctx);
+            theme::setup_fonts(&ctx);
             apply_theme(&ctx, state.config.theme_mode);
 
             let mut t = 0.0_f64;
@@ -11388,7 +11404,7 @@ mod tests {
         for (label, click_pos) in [("logo", logo_click_pos), ("title", text_click_pos)] {
             let mut s = AppState::audit_live_state(false, false);
             let ctx = egui::Context::default();
-            setup_fonts(&ctx);
+            theme::setup_fonts(&ctx);
             apply_theme(&ctx, s.config.theme_mode);
             let mut urls = Vec::new();
             let mut saw_pointer_cursor = false;
@@ -15534,6 +15550,8 @@ mod tests {
         let mut app_close = DesktopApp {
             state: AppState::new_isolated(None),
             last_theme: ThemeMode::Light,
+            last_ui_zoom: config::UI_ZOOM_DEFAULT,
+            last_ui_font_family: None,
             exit_for_update_dispatched: false,
         };
         app_close.state.updater_state = state::UpdaterUiState::Applying {
@@ -15583,6 +15601,8 @@ mod tests {
         let mut app = DesktopApp {
             state: AppState::new_isolated(None),
             last_theme: ThemeMode::Light,
+            last_ui_zoom: config::UI_ZOOM_DEFAULT,
+            last_ui_font_family: None,
             exit_for_update_dispatched: false,
         };
         assert!(!app.dispatch_update_exit_if_needed(&ctx));
@@ -19129,10 +19149,7 @@ mod tests {
             let _ = std::fs::create_dir_all(&dir);
             let (w, h) = (1600u32, 900u32);
             let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
-            let renderer = match theme::overlay_cjk_font_bytes() {
-                Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
-                None => overlay::OverlayRenderer::new_with_system_fonts(),
-            };
+            let renderer = theme::build_overlay_renderer();
             let mask = config::OverlayLayerFlags::from_preset(OverlayPresetMode::Clean).to_mask();
             for (fname, scene) in [
                 ("overlay-secondary-on.png", &scene_on),
@@ -19272,6 +19289,434 @@ mod tests {
             !clickable.config.overlay_show_secondary_highlight,
             "clicking 备选技能蓝框 toggle must turn overlay_show_secondary_highlight off"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn issue12_overlay_single_opacity_bold_fonts_and_ui_zoom_settings() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "icexiv-issue12-font-zoom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        // 1. Live overlay scene must keep scene.opacity == 1.0 even when overlay_opacity < 1.0
+        //    so backend.set_opacity applies user opacity exactly once (no opacity^2 bug).
+        let mut state = render_audit::build_fix821_overlay_comparison_state();
+        state.config_path = temp_dir.join("config-ov.json");
+        state.config.overlay_opacity = 0.65;
+        let scene = state.build_live_overlay_scene();
+        assert!(
+            (scene.opacity - 1.0).abs() < 1e-5,
+            "build_live_overlay_scene must keep opacity=1.0 so backend applies opacity once, got {}",
+            scene.opacity
+        );
+
+        // Hotbar recommendation label must use bold=true, warm-white text, and amber border
+        let hotbar_label = scene
+            .items
+            .iter()
+            .find_map(|item| {
+                if item.layer == overlay_builders::LAYER_HOTBAR_HIGHLIGHT
+                    && let overlay::OverlayPrimitive::Label {
+                        text_color,
+                        border_color,
+                        bold,
+                        ..
+                    } = &item.primitive
+                {
+                    Some((*text_color, *border_color, *bold))
+                } else {
+                    None
+                }
+            })
+            .expect("hotbar recommendation label must exist");
+        assert!(hotbar_label.2, "hotbar recommendation label must be bold");
+        assert_eq!(hotbar_label.0, overlay::Color::rgb(255, 253, 245));
+        assert!(
+            hotbar_label.1.is_some(),
+            "hotbar recommendation label must carry explicit accent border_color"
+        );
+
+        // 2. Light visuals use Gamma(0.75) coverage curve & setup_fonts registers bold families
+        let ctx = egui::Context::default();
+        theme::setup_fonts(&ctx);
+        theme::apply_theme(&ctx, ThemeMode::Light);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light)
+                .visuals
+                .text_alpha_from_coverage,
+            egui::epaint::AlphaFromCoverage::Gamma(0.75)
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|f| {
+                assert!(
+                    f.families().contains(&theme::bold_family()),
+                    "custom bold font family must be registered"
+                );
+                assert!(
+                    f.families().contains(&theme::bold_mono_family()),
+                    "custom bold_mono font family must be registered"
+                );
+            });
+        });
+
+        // 3. ui_zoom config backward-compat, sanitization, persistence, and Settings UI click
+        let legacy: config::AppConfig = serde_json::from_str("{}").expect("legacy json");
+        assert!((legacy.ui_zoom - 1.0).abs() < 1e-5);
+        let bad: config::AppConfig =
+            serde_json::from_str(r#"{"ui_zoom": "invalid"}"#).expect("invalid zoom fallback");
+        assert!((bad.ui_zoom - 1.0).abs() < 1e-5);
+        let clamped_hi: config::AppConfig =
+            serde_json::from_str(r#"{"ui_zoom": 9.9}"#).expect("clamp high");
+        assert!((clamped_hi.ui_zoom - config::UI_ZOOM_MAX).abs() < 1e-5);
+
+        let mut settings = state::AppState::audit_settings_state(false);
+        settings.config_path = temp_dir.join("config-zoom.json");
+        assert!((settings.config.ui_zoom - 1.0).abs() < 1e-5);
+        let (_, out_before) = render_audit::render_state_to_image(&mut settings, 1180, 900);
+        let texts_before = render_audit::collect_text_shapes(&out_before);
+        assert!(
+            texts_before.iter().any(|t| t.text == "界面缩放"),
+            "Settings General tab must show 界面缩放"
+        );
+        let pos_125 = texts_before
+            .iter()
+            .find(|t| t.text == "125%")
+            .expect("125% zoom preset button")
+            .rect
+            .center();
+        let _ = render_audit::render_state_with_click_to_image(&mut settings, 1180, 900, pos_125);
+        assert!(
+            (settings.config.ui_zoom - 1.25).abs() < 1e-4,
+            "clicking 125% preset must update config.ui_zoom to 1.25, got {}",
+            settings.config.ui_zoom
+        );
+        let raw_saved = std::fs::read_to_string(&settings.config_path).expect("read saved config");
+        let reloaded: config::AppConfig =
+            serde_json::from_str(&raw_saved).expect("reparse saved config");
+        assert!((reloaded.ui_zoom - 1.25).abs() < 1e-4);
+
+        if let Ok(vis_dir) = std::env::var("ICEXIV_ISSUE12_VISUAL_DIR") {
+            let dir = std::path::PathBuf::from(vis_dir);
+            std::fs::create_dir_all(&dir).expect("create visual verify dir");
+            let renderer = theme::build_overlay_renderer();
+            let make_busy_bg = |w: u32, h: u32| -> image::RgbaImage {
+                let mut bg = image::RgbaImage::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        // Simulate busy FF14 scene: left dark dungeon stone, right bright Limsa sky/plaza,
+                        // plus colorful skill-icon grid tiles along the hotbar strip.
+                        let is_bright_half = x > w / 2;
+                        let checker = ((x / 16) + (y / 16)) % 2 == 0;
+                        let (mut r, mut g, mut b) = if is_bright_half {
+                            if checker {
+                                (152u8, 168u8, 184u8)
+                            } else {
+                                (124u8, 140u8, 158u8)
+                            }
+                        } else if checker {
+                            (38u8, 44u8, 56u8)
+                        } else {
+                            (26u8, 32u8, 42u8)
+                        };
+                        // Hotbar icon tile strip across middle-bottom
+                        let slot_y0 = (h as f32 * 0.44) as u32;
+                        let slot_y1 = (h as f32 * 0.56) as u32;
+                        if y >= slot_y0 && y < slot_y1 {
+                            let tile = (x / 46) % 6;
+                            let (tr, tg, tb): (u8, u8, u8) = match tile {
+                                0 => (168, 118, 48),
+                                1 => (62, 134, 196),
+                                2 => (154, 62, 84),
+                                3 => (64, 146, 98),
+                                4 => (126, 86, 172),
+                                _ => (182, 142, 74),
+                            };
+                            r = ((u16::from(r) + u16::from(tr) * 2) / 3) as u8;
+                            g = ((u16::from(g) + u16::from(tg) * 2) / 3) as u8;
+                            b = ((u16::from(b) + u16::from(tb) * 2) / 3) as u8;
+                        }
+                        bg.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+                    }
+                }
+                bg
+            };
+            let composite = |bg: &mut image::RgbaImage, rendered: &overlay::RenderedFrame| {
+                let w = bg.width().min(rendered.width);
+                let h = bg.height().min(rendered.height);
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * rendered.width + x) * 4) as usize;
+                        let sr = f32::from(rendered.rgba_premul[idx]);
+                        let sg = f32::from(rendered.rgba_premul[idx + 1]);
+                        let sb = f32::from(rendered.rgba_premul[idx + 2]);
+                        let sa = f32::from(rendered.rgba_premul[idx + 3]) / 255.0;
+                        let dst = bg.get_pixel_mut(x, y);
+                        dst[0] = (sr + f32::from(dst[0]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[1] = (sg + f32::from(dst[1]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[2] = (sb + f32::from(dst[2]) * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            };
+
+            let build_demo_scene = || {
+                let mut s = overlay::OverlayScene::new();
+                let l0 = overlay::OverlayLayer::new(0);
+                // 3 recommended labels over dark & bright busy backgrounds
+                let badges = [
+                    (
+                        36.0f32,
+                        92.0f32,
+                        "掌握  [Alt+2]",
+                        overlay::Color::rgb(255, 253, 245),
+                        overlay::Color::rgb(248, 198, 76),
+                    ),
+                    (
+                        240.0,
+                        92.0,
+                        "比尔格的祝福  [Alt+4]",
+                        overlay::Color::rgb(218, 255, 228),
+                        overlay::Color::GREEN,
+                    ),
+                    (
+                        490.0,
+                        92.0,
+                        "精修  [Shift+1]",
+                        overlay::Color::rgb(255, 224, 224),
+                        overlay::Color::CORAL,
+                    ),
+                    (
+                        400.0,
+                        152.0,
+                        "掌握  [Alt+2]",
+                        overlay::Color::rgb(255, 253, 245),
+                        overlay::Color::rgb(248, 198, 76),
+                    ),
+                ];
+                for (bx, by, txt, fg, accent) in badges {
+                    s.push(
+                        l0,
+                        overlay::OverlayPrimitive::Rect {
+                            space: overlay::CoordSpace::WindowFramePixel,
+                            x: bx + 6.0,
+                            y: by + 44.0,
+                            width: 44.0,
+                            height: 44.0,
+                            fill: None,
+                            stroke: Some((accent.with_alpha(248), 3.0, overlay::StrokeStyle::Solid)),
+                            radius: 6.0,
+                        },
+                    );
+                    s.push(
+                        l0,
+                        overlay::OverlayPrimitive::Label {
+                            space: overlay::CoordSpace::WindowFramePixel,
+                            x: bx,
+                            y: by,
+                            text: txt.to_string(),
+                            text_color: fg,
+                            bg_color: overlay::Color::rgba(11, 15, 23, 248),
+                            font_size: 15.0,
+                            padding: (9.5, 4.5),
+                            radius: 5.0,
+                            border_color: Some(accent.with_alpha(236)),
+                            bold: true,
+                        },
+                    );
+                }
+                s.push(
+                    l0,
+                    overlay::OverlayPrimitive::HudStrip {
+                        space: overlay::CoordSpace::WindowFramePixel,
+                        x: 36.0,
+                        y: 256.0,
+                        width: 480.0,
+                        height: 80.0,
+                        bg_color: overlay::Color::rgba(11, 15, 23, 240),
+                        border_color: overlay::Color::rgb(248, 198, 76).with_alpha(195),
+                        accent_color: overlay::Color::rgb(248, 198, 76),
+                        action_name: "掌握".to_string(),
+                        keycap: Some("Alt+2".to_string()),
+                        reason_tag: Some("稳健推进".to_string()),
+                        metrics_line: "满品 96% · 完工 100% · 剩 14 步".to_string(),
+                        metrics_color: None,
+                        winrate_label: Some("96%".to_string()),
+                        winrate_color: Some(overlay::Color::AMBER),
+                        sparkline: Some(overlay::HudSparkline::new(vec![
+                            overlay::SparklineSeries::new(
+                                "胜率",
+                                vec![0.42, 0.58, 0.72, 0.85, 0.96],
+                                overlay::Color::AMBER,
+                            )
+                            .with_fill(overlay::Color::AMBER.with_alpha(38)),
+                            overlay::SparklineSeries::new(
+                                "品质",
+                                vec![0.05, 0.24, 0.48, 0.76, 0.92],
+                                overlay::Color::VIOLET,
+                            ),
+                        ])),
+                    },
+                );
+                s
+            };
+
+            let demo_scene = build_demo_scene();
+            for (tag, dpi, opacity) in [
+                ("overlay-100dpi-op90.png", 1.0f32, 0.90f32),
+                ("overlay-100dpi-op65.png", 1.0f32, 0.65f32),
+                ("overlay-125dpi-op90.png", 1.25f32, 0.90f32),
+            ] {
+                let lw = 720u32;
+                let lh = 380u32;
+                let pw = (lw as f32 * dpi).round() as u32;
+                let ph = (lh as f32 * dpi).round() as u32;
+                let vp = overlay::OverlayViewport::from_target_and_frame(
+                    0, 0, lw, lh, dpi, lw, lh,
+                );
+                let mut frame = overlay::RenderedFrame::transparent(pw, ph);
+                renderer.render_to_size_with_opacity_into(
+                    &demo_scene,
+                    opacity,
+                    overlay::LayerMask::all(),
+                    &vp,
+                    (pw, ph),
+                    &mut frame,
+                );
+                let mut bg = make_busy_bg(pw, ph);
+                composite(&mut bg, &frame);
+                bg.save(dir.join(tag)).expect("save overlay visual png");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn issue12_ui_font_family_config_fallback_and_settings_selector() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "icexiv-issue12-font-picker-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        // 1. Config serde backward-compat, whitespace normalization, and invalid fallback
+        let legacy: config::AppConfig = serde_json::from_str("{}").expect("legacy json");
+        assert_eq!(legacy.ui_font_family, None);
+        let blank: config::AppConfig =
+            serde_json::from_str(r#"{"ui_font_family": "   "}"#).expect("blank json");
+        assert_eq!(blank.ui_font_family, None);
+        let invalid: config::AppConfig =
+            serde_json::from_str(r#"{"ui_font_family": 42}"#).expect("invalid json");
+        assert_eq!(invalid.ui_font_family, None);
+        let trimmed: config::AppConfig =
+            serde_json::from_str(r#"{"ui_font_family": "  Microsoft YaHei  "}"#)
+                .expect("trimmed json");
+        assert_eq!(trimmed.ui_font_family.as_deref(), Some("Microsoft YaHei"));
+
+        // 2. System CJK font discovery is deduplicated and skips pure symbol/Latin noise
+        let families = theme::available_system_font_families();
+        for (i, a) in families.iter().enumerate() {
+            assert!(!a.trim().is_empty());
+            for b in &families[i + 1..] {
+                assert!(
+                    !a.eq_ignore_ascii_case(b),
+                    "duplicate font family listed: {a} vs {b}"
+                );
+            }
+        }
+
+        // 3. Missing/uninstalled font family safely falls back to system default for egui + overlay
+        let ctx = egui::Context::default();
+        theme::apply_fonts(&ctx, Some("NonExistentFontFamily_XYZ_999"));
+        let default_ov = theme::overlay_font_set_for(None);
+        let fallback_ov = theme::overlay_font_set_for(Some("NonExistentFontFamily_XYZ_999"));
+        assert_eq!(default_ov.regular.is_some(), fallback_ov.regular.is_some());
+        if let (Some(a), Some(b)) = (&default_ov.regular, &fallback_ov.regular) {
+            assert_eq!(a.bytes.len(), b.bytes.len());
+            assert_eq!(a.face_index, b.face_index);
+        }
+
+        // 4. Message::SetUiFontFamily hot-reloads & persists to isolated temp config
+        let mut settings = state::AppState::audit_settings_state(false);
+        settings.config_path = temp_dir.join("config-font.json");
+        settings.set_egui_ctx(ctx.clone());
+        let chosen = families
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Microsoft YaHei".to_string());
+        settings.update(Message::SetUiFontFamily(Some(format!("  {chosen}  "))));
+        assert_eq!(
+            settings.config.ui_font_family.as_deref(),
+            Some(chosen.as_str())
+        );
+        let saved_raw = std::fs::read_to_string(&settings.config_path).expect("read saved config");
+        let reloaded: config::AppConfig =
+            serde_json::from_str(&saved_raw).expect("parse saved config");
+        assert_eq!(reloaded.ui_font_family.as_deref(), Some(chosen.as_str()));
+
+        // Switching back to None restores system default and persists
+        settings.update(Message::SetUiFontFamily(None));
+        assert_eq!(settings.config.ui_font_family, None);
+        let saved_raw2 =
+            std::fs::read_to_string(&settings.config_path).expect("read saved config 2");
+        let reloaded2: config::AppConfig =
+            serde_json::from_str(&saved_raw2).expect("parse saved config 2");
+        assert_eq!(reloaded2.ui_font_family, None);
+
+        // 5. Headless Settings render check: 界面字体 row renders cleanly with zero overlap/clipping
+        for (dark, w, h) in [(false, 1180u32, 900u32), (true, 1180, 900), (false, 800, 640)] {
+            let mut s = state::AppState::audit_settings_state(dark);
+            s.config_path = temp_dir.join(format!("config-render-{dark}-{w}.json"));
+            let (img, out) = render_audit::render_state_to_image(&mut s, w, h);
+            let texts = render_audit::collect_text_shapes(&out);
+            let font_lbl = texts
+                .iter()
+                .find(|t| t.text == "界面字体")
+                .expect("界面字体 label must render in Settings General tab");
+            assert!(
+                texts.iter().any(|t| t.text.contains("跟随系统默认")),
+                "default system font combo label must render"
+            );
+            assert!(
+                font_lbl.rect.min.x >= 0.0
+                    && font_lbl.rect.max.x <= w as f32
+                    && font_lbl.rect.min.y >= 0.0
+                    && font_lbl.rect.max.y <= h as f32,
+                "界面字体 rect {:?} out of bounds {w}x{h}",
+                font_lbl.rect
+            );
+            for other in &texts {
+                if std::ptr::eq(font_lbl, other) {
+                    continue;
+                }
+                let inter = font_lbl.rect.intersect(other.rect);
+                assert!(
+                    !inter.is_positive() || inter.width() <= 0.5 || inter.height() <= 0.5,
+                    "界面字体 ({:?}) overlaps '{}' ({:?}) at dark={dark} {w}x{h}",
+                    font_lbl.rect,
+                    other.text,
+                    other.rect
+                );
+            }
+            if w == 1180
+                && let Ok(out_dir) = std::env::var("ICEXIV_FONT_SELECTOR_AUDIT_DIR")
+            {
+                let dir = std::path::PathBuf::from(out_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let fname = if dark {
+                    "settings-font-dark.png"
+                } else {
+                    "settings-font-light.png"
+                };
+                img.save(dir.join(fname))
+                    .expect("save settings font selector png");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

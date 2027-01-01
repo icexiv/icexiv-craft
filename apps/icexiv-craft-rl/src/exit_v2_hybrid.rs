@@ -51,7 +51,7 @@ use crate::curriculum_v1::{
 use crate::rng::FastRng;
 use crate::universal::perturb_conditions_dirichlet;
 
-/// Configuration for Stage 3 Hybrid-MCTS ExIt 2.0 (`exit-v2-hybrid`).
+/// Configuration for Stage 3 Hybrid-MCTS ExIt 2.1 (`exit-v2-hybrid`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitHybridConfig {
     pub value_model_path: PathBuf,
@@ -67,22 +67,28 @@ pub struct ExitHybridConfig {
     /// Legacy fixed simulation count alias; when PCR is active (`full_prob < 1.0`), `fast_sims`
     /// and `full_sims` govern per-step budgets.
     pub sims_per_step: u32,
-    /// KataGo PCR fast-search simulation cap (value trajectory only, default `64`).
+    /// Fast-search simulation cap (ExIt 2.1 default `256` with `full_prob = 1.0` for 100% deep search).
     #[serde(default = "default_fast_sims")]
     pub fast_sims: u32,
-    /// KataGo PCR full-search simulation cap (value + cleaned Gumbel Completed-Q policy, default `512`).
+    /// Full-search simulation cap for `V_as` + Completed-Q `PiTiny` targets (ExIt 2.1 default `256`).
     #[serde(default = "default_full_sims")]
     pub full_sims: u32,
-    /// KataGo PCR probability of executing a `full_sims` search step (default `0.25`).
+    /// Probability of executing a `full_sims` search step (ExIt 2.1 default `1.0` = 100% deep search).
     #[serde(default = "default_full_prob")]
     pub full_prob: f32,
-    /// Fraction of training samples mixed from frozen Stage 1/2 anti-forgetting anchor replay (default `0.25`).
+    /// Optional legacy 1-ply/T=0.03 anchor sample share (ExIt 2.1 default `0.0` = disabled to
+    /// eliminate shallow 1-ply dilution on `V_as` and temperature clash on `PiTiny`).
     #[serde(default = "default_anchor_ratio")]
     pub anchor_ratio: f32,
+    /// L2 weight anchor regularization coefficient pulling `V_as` gently toward frozen Stage 1
+    /// `anchor_v` (`grad += value_l2_anchor * (theta - theta_anchor)`, default `1e-3`).
+    #[serde(default = "default_value_l2_anchor")]
+    pub value_l2_anchor: f32,
     /// Soft KL anchor regularization weight pulling `PiTiny` toward frozen Stage 2 `PiTiny` (default `0.03`).
     #[serde(default = "default_policy_anchor_kl")]
     pub policy_anchor_kl: f32,
-    /// Dirichlet exploration noise weight injected into root priors on `full_sims` steps only (default `0.15`).
+    /// Optional Dirichlet exploration noise weight injected into root priors on `full_sims` steps
+    /// (ExIt 2.1 default `0.0` for clean Stage-3-consistent priors).
     #[serde(default = "default_root_noise_eps")]
     pub root_noise_eps: f32,
     pub budget_ms: u64,
@@ -115,19 +121,23 @@ pub struct ExitHybridConfig {
 }
 
 fn default_fast_sims() -> u32 {
-    64
+    256
 }
 
 fn default_full_sims() -> u32 {
-    512
+    256
 }
 
 fn default_full_prob() -> f32 {
-    0.25
+    1.0
 }
 
 fn default_anchor_ratio() -> f32 {
-    0.25
+    0.0
+}
+
+fn default_value_l2_anchor() -> f32 {
+    1.0e-3
 }
 
 fn default_policy_anchor_kl() -> f32 {
@@ -135,7 +145,7 @@ fn default_policy_anchor_kl() -> f32 {
 }
 
 fn default_root_noise_eps() -> f32 {
-    0.15
+    0.0
 }
 
 impl Default for ExitHybridConfig {
@@ -145,19 +155,20 @@ impl Default for ExitHybridConfig {
             policy_model_path: PathBuf::from("artifacts/v2_formal/pi_tiny_stage2_48k_e12.pxv2"),
             anchor_value_model_path: None,
             anchor_policy_model_path: None,
-            rounds: 6,
+            rounds: 3,
             games_per_round: 12_000,
-            sims_per_step: 176,
+            sims_per_step: 256,
             fast_sims: default_fast_sims(),
             full_sims: default_full_sims(),
             full_prob: default_full_prob(),
             anchor_ratio: default_anchor_ratio(),
+            value_l2_anchor: default_value_l2_anchor(),
             policy_anchor_kl: default_policy_anchor_kl(),
             root_noise_eps: default_root_noise_eps(),
             budget_ms: 5_000,
             lambda: 0.75,
-            c_scale: 0.50,
-            visit_blend: 0.05,
+            c_scale: 0.30,
+            visit_blend: 0.20,
             explore_eps: 0.05,
             max_steps: 85,
             contested_prob: 0.60,
@@ -166,25 +177,25 @@ impl Default for ExitHybridConfig {
             curriculum_boost: CurriculumBoostConfig::default(),
             value_epochs: 3,
             value_batch_size: 256,
-            value_lr_start: 8.0e-5,
+            value_lr_start: 6.0e-5,
             value_lr_end: 1.5e-5,
             value_weight_decay: 1.0e-4,
-            policy_epochs: 5,
+            policy_epochs: 3,
             policy_batch_size: 512,
-            policy_lr_start: 8.0e-4,
+            policy_lr_start: 5.0e-4,
             policy_lr_end: 5.0e-5,
             policy_weight_decay: 1.0e-4,
             grad_clip_norm: 5.0,
             num_threads: 8,
             seed: 2027_0301,
-            out_value_path: PathBuf::from("artifacts/v2_hybrid/v_as_exit2.axv2"),
-            out_policy_path: PathBuf::from("artifacts/v2_hybrid/pi_tiny_exit2.pxv2"),
-            metrics_path: Some(PathBuf::from("artifacts/v2_hybrid/exit2_metrics.jsonl")),
+            out_value_path: PathBuf::from("artifacts/v2_exit21/v_as_exit21.axv2"),
+            out_policy_path: PathBuf::from("artifacts/v2_exit21/pi_tiny_exit21.pxv2"),
+            metrics_path: Some(PathBuf::from("artifacts/v2_exit21/exit21_metrics.jsonl")),
         }
     }
 }
 
-/// Per-round ExIt 2.0 telemetry logged to stdout and optional JSONL.
+/// Per-round ExIt 2.1 telemetry logged to stdout and optional JSONL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitRoundMetrics {
     pub round: usize,
@@ -194,6 +205,8 @@ pub struct ExitRoundMetrics {
     pub full_steps: usize,
     pub anchor_value_samples: usize,
     pub anchor_policy_samples: usize,
+    #[serde(default)]
+    pub value_anchor_rms: f32,
     pub value_lr: f32,
     pub policy_lr: f32,
     pub completion_rate: f32,
@@ -1396,7 +1409,62 @@ fn eval_policy_dataset(model: &PiTiny, ds: &FlatPolicyDataset) -> (f32, f32) {
     ((kl_sum / n) as f32, (hits as f64 / n) as f32)
 }
 
-/// Execute Stage 3 Hybrid-MCTS ExIt 2.0 alternating fine-tuning (`exit-v2-hybrid`).
+/// Add L2 weight anchor regularization gradient `lambda * (theta - theta_anchor)` onto `grads`
+/// for all `AfterstateNnue` parameters to gently prevent catastrophic forgetting of Stage 1 `V_as`.
+fn add_value_l2_anchor_grad(
+    model: &AfterstateNnue,
+    anchor: &AfterstateNnue,
+    lambda: f32,
+    grads: &mut AfterstateNnueGrads,
+) {
+    if lambda <= 0.0 {
+        return;
+    }
+    let add_slice = |g: &mut [f32], p: &[f32], a: &[f32]| {
+        for ((gi, &pi), &ai) in g.iter_mut().zip(p.iter()).zip(a.iter()) {
+            *gi += lambda * (pi - ai);
+        }
+    };
+    add_slice(&mut grads.w1, &model.w1, &anchor.w1);
+    add_slice(&mut grads.b1, &model.b1, &anchor.b1);
+    add_slice(&mut grads.w2, &model.w2, &anchor.w2);
+    add_slice(&mut grads.b2, &model.b2, &anchor.b2);
+    add_slice(&mut grads.w3, &model.w3, &anchor.w3);
+    add_slice(&mut grads.b3, &model.b3, &anchor.b3);
+    add_slice(&mut grads.w4, &model.w4, &anchor.w4);
+    add_slice(&mut grads.b4, &model.b4, &anchor.b4);
+}
+
+/// Compute RMS parameter distance `sqrt(mean((theta - theta_anchor)^2))` between `model` and `anchor`.
+fn compute_value_anchor_rms(model: &AfterstateNnue, anchor: &AfterstateNnue) -> f32 {
+    if model.in_dim != anchor.in_dim || model.h2_dim != anchor.h2_dim {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    let mut acc_slice = |p: &[f32], a: &[f32]| {
+        for (&pi, &ai) in p.iter().zip(a.iter()) {
+            let d = f64::from(pi - ai);
+            sum_sq += d * d;
+        }
+        count += p.len();
+    };
+    acc_slice(&model.w1, &anchor.w1);
+    acc_slice(&model.b1, &anchor.b1);
+    acc_slice(&model.w2, &anchor.w2);
+    acc_slice(&model.b2, &anchor.b2);
+    acc_slice(&model.w3, &anchor.w3);
+    acc_slice(&model.b3, &anchor.b3);
+    acc_slice(&model.w4, &anchor.w4);
+    acc_slice(&model.b4, &anchor.b4);
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
+/// Execute Stage 3 Hybrid-MCTS ExIt 2.1 alternating fine-tuning (`exit-v2-hybrid`).
 pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, String> {
     let t0 = Instant::now();
     let mut value_model = AfterstateNnue::load_from_file(&cfg.value_model_path)?;
@@ -1410,6 +1478,16 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         Some(p) => PiTiny::load_from_file(p)?,
         None => policy_model.clone(),
     };
+
+    let value_l2_anchor = cfg.value_l2_anchor.clamp(0.0, 1.0);
+    if value_l2_anchor > 0.0
+        && (value_model.in_dim != anchor_v.in_dim || value_model.h2_dim != anchor_v.h2_dim)
+    {
+        return Err(format!(
+            "exit-v2-hybrid anchor value model shape mismatch: model=({}d, h2={}) vs anchor=({}d, h2={})",
+            value_model.in_dim, value_model.h2_dim, anchor_v.in_dim, anchor_v.h2_dim
+        ));
+    }
 
     let threads = cfg.num_threads.clamp(1, 64);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -1433,7 +1511,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         .round() as u32;
 
     println!(
-        "[exit-v2-hybrid] ExIt 2.0 | V_as={} ({}d h2={} act={}) + PiTiny={} | rounds={} games/r={} (+{} anchor) | PCR=({}/{} @ {:.0}% full, ~{} avg) | anchor={:.0}% kl_anc={:.3} vb={:.2} noise={:.2} threads={} boost=(4c:{:.0}%,lv50:{:.0}%)",
+        "[exit-v2-hybrid] ExIt 2.1 | V_as={} ({}d h2={} act={}) + PiTiny={} | rounds={} games/r={} (+{} anchor) | search=({}/{} @ {:.0}% full, ~{} avg) | v_l2_anc={:.1e} kl_anc={:.3} c_scale={:.2} vb={:.2} noise={:.2} threads={} boost=(4c:{:.0}%,lv50:{:.0}%)",
         cfg.value_model_path.display(),
         value_model.in_dim,
         value_model.h2_dim,
@@ -1446,8 +1524,9 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         cfg.full_sims,
         cfg.full_prob * 100.0,
         eff_avg_sims,
-        anchor_ratio * 100.0,
+        value_l2_anchor,
         policy_anchor_kl,
+        cfg.c_scale,
         cfg.visit_blend,
         cfg.root_noise_eps,
         threads,
@@ -1595,6 +1674,14 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
                     );
                     let inv_bs = 1.0 / chunk.len() as f32;
                     val_grads.scale(inv_bs);
+                    if value_l2_anchor > 0.0 {
+                        add_value_l2_anchor_grad(
+                            &value_model,
+                            &anchor_v,
+                            value_l2_anchor,
+                            &mut val_grads,
+                        );
+                    }
                     let gnorm = val_grads.l2_norm();
                     if !gnorm.is_finite() {
                         return Err(format!(
@@ -1735,6 +1822,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         }
 
         let g_f = games_per_round as f64;
+        let value_anchor_rms = compute_value_anchor_rms(&value_model, &anchor_v);
         let metrics = ExitRoundMetrics {
             round: r + 1,
             games: games_per_round,
@@ -1743,6 +1831,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
             full_steps: rolled.full_steps,
             anchor_value_samples: rolled.anchor_val_samples,
             anchor_policy_samples: rolled.anchor_pi_samples,
+            value_anchor_rms,
             value_lr: last_val_lr,
             policy_lr: last_pi_lr,
             completion_rate: (rolled.completed as f64 / g_f) as f32,
@@ -1774,7 +1863,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         }
 
         println!(
-            "[exit-v2-hybrid r{:>2}/{}] comp={:.1}% full={:.1}% util={:.4} steps={:.1} sims/st={:.1} (fast={} full={}) | V: tr={:.4} val={:.4} (v={:.4} s={:.4}, n={}[anc={}]) lr={:.1e} | Pi: tr_kl={:.4} val_kl={:.4} top1={:.1}% (n={}[anc={}]) lr={:.1e} | sp={:.1}s v={:.1}s pi={:.1}s",
+            "[exit-v2-hybrid r{:>2}/{}] comp={:.1}% full={:.1}% util={:.4} steps={:.1} sims/st={:.1} (fast={} full={}) | V: tr={:.4} val={:.4} (v={:.4} s={:.4}, n={}[anc={}], rms={:.4}) lr={:.1e} | Pi: tr_kl={:.4} val_kl={:.4} top1={:.1}% (n={}[anc={}]) lr={:.1e} | sp={:.1}s v={:.1}s pi={:.1}s",
             metrics.round,
             rounds,
             metrics.completion_rate * 100.0,
@@ -1790,6 +1879,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
             metrics.value_val_s_loss,
             metrics.value_train_samples,
             metrics.anchor_value_samples,
+            metrics.value_anchor_rms,
             metrics.value_lr,
             metrics.policy_train_kl,
             metrics.policy_val_kl,
@@ -1809,8 +1899,15 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         .episodes_seen
         .saturating_add(total_games as u64);
     value_model.metadata.note = format!(
-        "route4-exit2 rounds={} games={} pcr={}/{}@{:.2} anc={:.2} lam={:.2}",
-        rounds, total_games, cfg.fast_sims, cfg.full_sims, cfg.full_prob, anchor_ratio, cfg.lambda
+        "route4-exit2.1 rounds={} games={} sims={}/{}@{:.2} v_l2={:.1e} anc={:.2} lam={:.2}",
+        rounds,
+        total_games,
+        cfg.fast_sims,
+        cfg.full_sims,
+        cfg.full_prob,
+        value_l2_anchor,
+        anchor_ratio,
+        cfg.lambda
     );
     value_model.save_to_file(&cfg.out_value_path)?;
 
@@ -1824,14 +1921,14 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         policy_model.metadata.final_kl = last.policy_val_kl;
     }
     policy_model.metadata.note = format!(
-        "route4-exit2 rounds={} games={} pcr={}/{}@{:.2} anc={:.2} kl_anc={:.3} vb={:.2}",
+        "route4-exit2.1 rounds={} games={} sims={}/{}@{:.2} kl_anc={:.3} cs={:.2} vb={:.2}",
         rounds,
         total_games,
         cfg.fast_sims,
         cfg.full_sims,
         cfg.full_prob,
-        anchor_ratio,
         policy_anchor_kl,
+        cfg.c_scale,
         cfg.visit_blend
     );
     policy_model.save_to_file(&cfg.out_policy_path)?;
@@ -1851,6 +1948,25 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
 mod tests {
     use super::*;
     use craft_rl::{AfterstateActivation, NNUE_H2_DIM_V21};
+
+    #[test]
+    fn value_l2_anchor_grad_pulls_parameters_toward_anchor() {
+        let anchor = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            77,
+        );
+        let mut model = anchor.clone();
+        model.w1[0] += 0.5;
+        model.b4[0] -= 0.25;
+        let mut grads = AfterstateNnueGrads::zeros_for_model(&model);
+        add_value_l2_anchor_grad(&model, &anchor, 1.0e-3, &mut grads);
+        assert!((grads.w1[0] - 5.0e-4).abs() < 1e-7);
+        assert!((grads.b4[0] + 2.5e-4).abs() < 1e-7);
+        assert_eq!(grads.w1[1], 0.0);
+        assert!(compute_value_anchor_rms(&model, &anchor) > 0.0);
+    }
 
     #[test]
     fn exit_v2_hybrid_tiny_smoke_produces_valid_dual_checkpoints() {
@@ -1876,13 +1992,15 @@ mod tests {
             policy_model_path: pi_in,
             rounds: 2,
             games_per_round: 8,
-            fast_sims: 12,
-            full_sims: 32,
-            full_prob: 0.35,
-            anchor_ratio: 0.25,
+            fast_sims: 24,
+            full_sims: 24,
+            full_prob: 1.0,
+            anchor_ratio: 0.0,
+            value_l2_anchor: 1.0e-3,
             policy_anchor_kl: 0.03,
-            root_noise_eps: 0.15,
-            visit_blend: 0.05,
+            root_noise_eps: 0.0,
+            c_scale: 0.30,
+            visit_blend: 0.20,
             budget_ms: 2_000,
             value_epochs: 2,
             value_batch_size: 16,
@@ -1897,13 +2015,15 @@ mod tests {
             ..ExitHybridConfig::default()
         };
 
-        let summary = run_exit_v2_hybrid(&cfg).expect("exit 2.0 smoke succeeds");
+        let summary = run_exit_v2_hybrid(&cfg).expect("exit 2.1 smoke succeeds");
         assert_eq!(summary.rounds_log.len(), 2);
         assert!(summary.total_value_samples > 0);
         assert!(summary.total_policy_samples > 0);
-        assert!(summary.rounds_log[0].fast_steps > 0);
+        assert_eq!(summary.rounds_log[0].fast_steps, 0);
         assert!(summary.rounds_log[0].full_steps > 0);
-        assert!(summary.rounds_log[0].anchor_value_samples > 0);
+        assert_eq!(summary.rounds_log[0].anchor_value_samples, 0);
+        assert_eq!(summary.rounds_log[0].anchor_policy_samples, 0);
+        assert!(summary.rounds_log[0].value_anchor_rms > 0.0);
         assert!(summary.rounds_log[0].value_train_loss.is_finite());
         assert!(summary.rounds_log[0].policy_train_kl.is_finite());
         assert!(summary.rounds_log[1].value_lr < summary.rounds_log[0].value_lr);

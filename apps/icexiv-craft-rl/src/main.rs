@@ -219,32 +219,33 @@ fn print_usage() {
     --metrics-out <FILE>    Optional JSONL epoch metrics log path
 
   icexiv-craft-rl exit-v2-hybrid [options]
-    Stage 3 Hybrid-MCTS ExIt 2.0 alternating fine-tuning with KataGo PCR & Stage 1/2 anti-forgetting.
+    Stage 3 Hybrid-MCTS ExIt 2.1 alternating fine-tuning (100% deep search + V_as L2 anchor + PiTiny KL anchor).
     --value-model <FILE>    Starting AfterstateNnue .axv2 checkpoint (required)
     --policy-model <FILE>   Starting PiTiny .pxv2 checkpoint (required)
     --anchor-value-model <F> Optional explicit frozen Stage 1 V_as anchor path (default: --value-model)
     --anchor-policy-model <F> Optional explicit frozen Stage 2 PiTiny anchor path (default: --policy-model)
-    --rounds <N>            ExIt 2.0 alternating rounds with global cosine decay (default: 6)
+    --rounds <N>            ExIt 2.1 alternating rounds with global cosine decay (default: 3)
     --games <N>             HybridMcts self-play games per round (default: 12000)
-    --fast-sims <N>         KataGo PCR fast-search sims for V_as trajectory only (default: 64)
-    --full-sims <N>         KataGo PCR full-search sims for V_as + PiTiny targets (default: 512)
-    --full-prob <P>         KataGo PCR probability of full-search step in [0, 1] (default: 0.25)
-    --sims-per-step <N>     Legacy fixed sims override (sets fast=full=N, full_prob=1.0)
-    --anchor-ratio <P>      Stage 1/2 anti-forgetting replay sample share in [0, 0.75] (default: 0.25)
+    --fast-sims <N>         Fast-search sims cap when full-prob < 1.0 (default: 256)
+    --full-sims <N>         Full-search sims cap for V_as + PiTiny targets (default: 256)
+    --full-prob <P>         Probability of full-search step in [0, 1] (default: 1.0 = 100% deep search)
+    --sims-per-step <N>     Fixed sims override (sets fast=full=N, full_prob=1.0)
+    --anchor-ratio <P>      Optional legacy 1-ply/T=0.03 replay share in [0, 0.75] (default: 0.0)
+    --value-l2-anchor <F>   L2 weight anchor regularization toward frozen Stage 1 V_as (default: 1e-3)
     --policy-anchor-kl <F>  Soft KL anchor weight toward frozen Stage 2 PiTiny (default: 0.03)
-    --root-noise-eps <P>    Dirichlet root prior exploration noise on full-search steps (default: 0.15)
+    --root-noise-eps <P>    Optional Dirichlet root prior noise on full-search steps (default: 0.0)
     --budget-ms <MS>        Per-step wall safety cap in ms (default: 5000)
     --lambda <F>            Reverse TD(lambda) mixing parameter (default: 0.75)
-    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.50)
-    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.05)
+    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.30)
+    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.20)
     --explore-eps <P>       Root action exploration probability (default: 0.05)
     --value-epochs <N>      Value fine-tuning epochs per round (default: 3)
     --value-batch-size <N>  Value minibatch size (default: 256)
-    --value-lr-start <F>    Initial value fine-tuning LR (default: 8e-5)
+    --value-lr-start <F>    Initial value fine-tuning LR (default: 6e-5)
     --value-lr-end <F>      Final cosine value LR (default: 1.5e-5)
-    --policy-epochs <N>     Policy re-distillation epochs per round (default: 5)
+    --policy-epochs <N>     Policy re-distillation epochs per round (default: 3)
     --policy-batch-size <N> Policy minibatch size (default: 512)
-    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 8e-4)
+    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 5e-4)
     --policy-lr-end <F>     Final cosine policy LR (default: 5e-5)
     --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
     --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
@@ -1523,6 +1524,11 @@ fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
             }
             "--anchor-ratio" => {
                 cfg.anchor_ratio = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-l2-anchor" => {
+                cfg.value_l2_anchor = next_val(args, &mut i, key)?
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }

@@ -12,6 +12,7 @@ pub mod icxv;
 pub mod manifest;
 pub mod model_v1;
 pub mod neural;
+pub mod robust_macro;
 pub mod simd_ops;
 pub mod solver;
 
@@ -69,6 +70,16 @@ pub use neural::{
     action_canonical_name, action_index, condition_index, encode_condition_probs, fnv1a_64,
     lambda_to_speed_pref, legal_action_mask, mask_from_slice, masked_log_softmax, masked_softmax,
     rl_terminal_reward, speed_pref_to_lambda,
+};
+pub use robust_macro::{
+    AdversarialVerifyFailure, AdversarialVerifyResult, AfterstateScore, AfterstateScorer,
+    DEFAULT_MACRO_MAX_LINES, DEFAULT_MAX_MACRO_ACTIONS, DEFAULT_ROBUST_MACRO_BUDGET_MS, JointPqDp,
+    MACRO_CANDIDATE_ACTIONS, MacroExportOptions, MacroSegment, OrbCaps, ROBUST_INF_QUALITY,
+    RandomizedVerifyResult, RobustMacroConfig, RobustMacroSolveOutput, RobustMacroStatus,
+    RobustState, format_cn_macros, macro_total_seconds, macro_wait_seconds, solve_robust_macro,
+    solve_robust_macro_with_oracle, solve_robust_macro_with_scorer,
+    verify_robust_macro_adversarial, verify_robust_macro_adversarial_with_initial_quality,
+    verify_robust_macro_randomized,
 };
 pub use solver::{
     AUTO_SPEED_PREF_CEIL, AUTO_SPEED_PREF_FLOOR, AUTO_UNMET_QUALITY_SPEED_CEIL,

@@ -494,6 +494,20 @@ impl ProgressFinishOracle {
         }
     }
 
+    /// O(1) strictly admissible 4-bound Lagrangian analytic upper bound on deterministic progress
+    /// achievable from `state` in at most `steps_rem` step-advancing actions (reuses cached recipe
+    /// parameters, strictly zero DFS and zero cache mutation).
+    #[inline]
+    pub fn upper_bound_progress_fast(
+        &mut self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        steps_rem: u8,
+    ) -> u32 {
+        let params = self.get_or_update_params(spec);
+        Self::upper_bound_progress_with_params(state, &params, steps_rem)
+    }
+
     /// Four strictly admissible Lagrangian analytic upper bounds on deterministic progress
     /// achievable from `state` in at most `steps_rem` step-advancing actions.
     #[cfg(test)]

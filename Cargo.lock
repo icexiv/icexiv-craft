@@ -2063,6 +2063,7 @@ dependencies = [
  "dirs",
  "eframe",
  "ffprofile",
+ "flate2",
  "fontdb",
  "icexiv-data",
  "image",

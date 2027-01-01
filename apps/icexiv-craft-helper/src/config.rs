@@ -665,10 +665,17 @@ where
     }
 }
 
+/// Sentinel stored in `AppConfig.ui_font_family` when the user explicitly chooses to follow
+/// the host OS's system default CJK font chain instead of the built-in embedded `Sarasa UI SC`.
+pub const UI_FONT_SYSTEM_DEFAULT: &str = "__system__";
+
 pub fn sanitize_ui_font_family(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case(UI_FONT_SYSTEM_DEFAULT) {
+        Some(UI_FONT_SYSTEM_DEFAULT.to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn deserialize_ui_font_family<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -682,7 +689,7 @@ where
         other => {
             tracing::warn!(
                 raw_value = %other,
-                "invalid ui_font_family in config.json; falling back to system default"
+                "invalid ui_font_family in config.json; falling back to built-in default"
             );
             Ok(None)
         }
@@ -699,7 +706,10 @@ pub struct AppConfig {
     /// User-configurable UI zoom factor (`0.85..=1.50`, presets `90% / 100% / 110% / 125% / 150%`, default `1.0`).
     #[serde(default = "default_ui_zoom", deserialize_with = "deserialize_ui_zoom")]
     pub ui_zoom: f32,
-    /// Optional user-selected system UI & overlay font family (`None` = follow system default).
+    /// User-selected UI & overlay font choice:
+    /// - `None`: built-in embedded `Sarasa UI SC` (Regular + SemiBold) with system CJK fallback
+    /// - `Some("__system__")`: follow system default CJK font chain
+    /// - `Some("<family>")`: specific installed system font family
     #[serde(default, deserialize_with = "deserialize_ui_font_family")]
     pub ui_font_family: Option<String>,
     #[serde(default)]

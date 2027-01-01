@@ -2201,7 +2201,7 @@ impl OverlayBackend for OverlayCoordinator {
             g.input.font_bytes = bytes.clone();
             g.input.font_set = bytes.map(|b| OverlayFontSet {
                 regular: Some(OverlayFontFace::new(b, 0)),
-                bold: None,
+                ..Default::default()
             });
             g.input.font_generation = g.input.font_generation.wrapping_add(1);
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);

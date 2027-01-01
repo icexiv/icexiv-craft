@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ab_glyph::{Font as _, FontRef};
 use craft_sim::CraftCondition;
 use eframe::egui;
+use flate2::read::GzDecoder;
 
-use crate::config::ThemeMode;
+use crate::config::{ThemeMode, UI_FONT_SYSTEM_DEFAULT};
 
 pub const RADIUS_CARD: u8 = 9;
 pub const RADIUS_CONTROL: u8 = 6;
@@ -176,6 +178,36 @@ pub fn bold_mono_text(text: impl Into<String>, size: f32, color: egui::Color32) 
         .color(color)
 }
 
+pub const EMBEDDED_DEFAULT_FONT_NAME: &str = "Sarasa UI SC";
+pub const EMBEDDED_DEFAULT_FONT_LICENSE: &str = "SIL OFL 1.1";
+
+const EMBEDDED_SARASA_REGULAR_GZ: &[u8] =
+    include_bytes!("../assets/fonts/SarasaUiSC-Regular-sub.ttf.gz");
+const EMBEDDED_SARASA_SEMIBOLD_GZ: &[u8] =
+    include_bytes!("../assets/fonts/SarasaUiSC-SemiBold-sub.ttf.gz");
+
+/// Semantic resolution of `AppConfig.ui_font_family` while preserving backward-compatible serde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiFontChoice<'a> {
+    /// Built-in embedded subsetted `Sarasa UI SC` (Regular + SemiBold) with system CJK fallback.
+    EmbeddedDefault,
+    /// Follow host OS discovered default CJK font chain (`"__system__"`).
+    SystemDefault,
+    /// Explicit installed system font family name.
+    SystemFamily(&'a str),
+}
+
+impl<'a> UiFontChoice<'a> {
+    pub fn from_config(raw: Option<&'a str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Self::EmbeddedDefault,
+            Some(s) if s.eq_ignore_ascii_case(UI_FONT_SYSTEM_DEFAULT) => Self::SystemDefault,
+            Some(s) => Self::SystemFamily(s),
+        }
+    }
+}
+
+static EMBEDDED_SARASA_FACES: OnceLock<ResolvedCjkFaces> = OnceLock::new();
 static FONT_CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
 
 #[derive(Clone)]
@@ -184,10 +216,57 @@ struct LoadedFontFace {
     face_index: u32,
 }
 
-#[derive(Clone)]
+impl LoadedFontFace {
+    fn same_face(&self, other: &Self) -> bool {
+        self.face_index == other.face_index && Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+}
+
+#[derive(Clone, Default)]
 struct ResolvedCjkFaces {
     regular: Option<LoadedFontFace>,
     bold: Option<LoadedFontFace>,
+}
+
+fn decompress_embedded_ttf(gz: &[u8]) -> Option<LoadedFontFace> {
+    let mut decoder = GzDecoder::new(gz);
+    let mut raw = Vec::with_capacity(1_200_000);
+    if let Err(err) = decoder.read_to_end(&mut raw) {
+        tracing::error!(error = %err, "failed to decompress embedded Sarasa UI SC font");
+        return None;
+    }
+    if let Err(err) = FontRef::try_from_slice_and_index(&raw, 0) {
+        tracing::error!(error = %err, "embedded Sarasa UI SC font failed ab_glyph parse");
+        return None;
+    }
+    Some(LoadedFontFace {
+        bytes: Arc::<[u8]>::from(raw),
+        face_index: 0,
+    })
+}
+
+fn embedded_sarasa_faces() -> &'static ResolvedCjkFaces {
+    EMBEDDED_SARASA_FACES.get_or_init(|| ResolvedCjkFaces {
+        regular: decompress_embedded_ttf(EMBEDDED_SARASA_REGULAR_GZ),
+        bold: decompress_embedded_ttf(EMBEDDED_SARASA_SEMIBOLD_GZ),
+    })
+}
+
+#[cfg(test)]
+pub struct EmbeddedSarasaFonts {
+    pub regular: Option<Arc<[u8]>>,
+    pub semibold: Option<Arc<[u8]>>,
+}
+
+/// Decompressed bytes of the embedded `Sarasa UI SC` `(Regular, SemiBold)` subset TTFs
+/// (cached once via `OnceLock`).
+#[cfg(test)]
+pub fn embedded_sarasa_font_bytes() -> EmbeddedSarasaFonts {
+    let faces = embedded_sarasa_faces();
+    EmbeddedSarasaFonts {
+        regular: faces.regular.as_ref().map(|f| Arc::clone(&f.bytes)),
+        semibold: faces.bold.as_ref().map(|f| Arc::clone(&f.bytes)),
+    }
 }
 
 struct SystemFontCatalog {
@@ -278,7 +357,42 @@ fn find_clean_regular(db: &fontdb::Database, family: &str) -> Option<fontdb::ID>
     matching.first().map(|(_, id)| *id)
 }
 
-/// Select genuine Bold / SemiBold / Medium face (500..=750) avoiding variable fonts & Black/Light.
+fn bold_face_score(weight: fontdb::Weight, path_lower: &str) -> i32 {
+    let mut score = 0;
+    if weight == fontdb::Weight::SEMIBOLD {
+        score += 110;
+    } else if weight == fontdb::Weight::MEDIUM {
+        score += 95;
+    } else if weight == fontdb::Weight::BOLD {
+        score += 75;
+    }
+    if path_lower.ends_with(".ttf") || path_lower.ends_with(".ttc") {
+        score += 35;
+    }
+    if path_lower.contains("semibold") || path_lower.contains("medium") {
+        score += 25;
+    } else if path_lower.contains("bold") || path_lower.contains("msyhbd") {
+        score += 15;
+    }
+    if path_lower.contains("-vf")
+        || path_lower.contains("variable")
+        || path_lower.contains("[wght]")
+    {
+        score -= 90;
+    }
+    if path_lower.contains("thin")
+        || path_lower.contains("light")
+        || path_lower.contains("black")
+        || path_lower.contains("heavy")
+        || path_lower.contains("extrabold")
+    {
+        score -= 80;
+    }
+    score
+}
+
+/// Select genuine SemiBold / Medium / Bold face (500..=750), preferring SemiBold (600) and
+/// Medium (500) over heavy Bold (700) for cleaner CJK strokes, while avoiding variable & Black/Light faces.
 fn find_clean_bold(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
     let mut matching: Vec<(i32, fontdb::ID)> = db
         .faces()
@@ -297,39 +411,7 @@ fn find_clean_bold(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
                 fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
                 _ => String::new(),
             };
-            let mut score = 0;
-            if face.weight == fontdb::Weight::BOLD {
-                score += 100;
-            } else if face.weight == fontdb::Weight::SEMIBOLD {
-                score += 95;
-            } else if face.weight == fontdb::Weight::MEDIUM {
-                score += 80;
-            }
-            if path_str.ends_with(".ttf") || path_str.ends_with(".ttc") {
-                score += 35;
-            }
-            if path_str.contains("bold")
-                || path_str.contains("msyhbd")
-                || path_str.contains("semibold")
-                || path_str.contains("medium")
-            {
-                score += 25;
-            }
-            if path_str.contains("-vf")
-                || path_str.contains("variable")
-                || path_str.contains("[wght]")
-            {
-                score -= 90;
-            }
-            if path_str.contains("thin")
-                || path_str.contains("light")
-                || path_str.contains("black")
-                || path_str.contains("heavy")
-                || path_str.contains("extrabold")
-            {
-                score -= 80;
-            }
-            (score, face.id)
+            (bold_face_score(face.weight, &path_str), face.id)
         })
         .collect();
     matching.sort_by_key(|b| std::cmp::Reverse(b.0));
@@ -445,42 +527,88 @@ fn font_catalog() -> &'static SystemFontCatalog {
     })
 }
 
-fn resolve_cjk_faces_for(preferred_family: Option<&str>) -> ResolvedCjkFaces {
+/// Resolve `(primary, fallback)` CJK font faces for `preferred_family`:
+/// - `None` (default): embedded `Sarasa UI SC` (Regular + SemiBold) -> discovered system CJK fallback
+/// - `Some("__system__")`: discovered system CJK -> embedded `Sarasa UI SC` fallback
+/// - `Some("<family>")`: installed system `<family>` -> discovered system CJK fallback
+///   (if `<family>` is not installed, gracefully falls back to embedded `Sarasa UI SC` -> system CJK)
+fn resolve_cjk_face_stack(preferred_family: Option<&str>) -> (ResolvedCjkFaces, ResolvedCjkFaces) {
     let catalog = font_catalog();
     // Explicit env override always takes precedence when configured.
     if let Some(ref ov) = catalog.explicit_override {
-        return ov.clone();
-    }
-    let Some(family) = preferred_family.map(str::trim).filter(|s| !s.is_empty()) else {
-        return catalog.default_cjk.clone();
-    };
-    let cache_key = family.to_ascii_lowercase();
-    if let Ok(guard) = catalog.family_cache.lock()
-        && let Some(cached) = guard.get(&cache_key)
-    {
-        return cached
-            .clone()
-            .unwrap_or_else(|| catalog.default_cjk.clone());
+        let fb = if catalog.default_cjk.regular.is_some() {
+            catalog.default_cjk.clone()
+        } else {
+            embedded_sarasa_faces().clone()
+        };
+        return (ov.clone(), fb);
     }
 
-    let resolved = find_clean_regular(&catalog.db, family).and_then(|reg_id| {
-        let regular = load_face_from_db(&catalog.db, reg_id)?;
-        let bold = find_clean_bold(&catalog.db, family)
-            .filter(|&id| id != reg_id)
-            .and_then(|id| load_face_from_db(&catalog.db, id));
-        Some(ResolvedCjkFaces {
-            regular: Some(regular),
-            bold,
-        })
-    });
-
-    if let Ok(mut guard) = catalog.family_cache.lock() {
-        guard.insert(cache_key, resolved.clone());
+    match UiFontChoice::from_config(preferred_family) {
+        UiFontChoice::EmbeddedDefault => {
+            let embedded = embedded_sarasa_faces();
+            if embedded.regular.is_some() {
+                (embedded.clone(), catalog.default_cjk.clone())
+            } else {
+                (catalog.default_cjk.clone(), ResolvedCjkFaces::default())
+            }
+        }
+        UiFontChoice::SystemDefault => {
+            let embedded = embedded_sarasa_faces();
+            if catalog.default_cjk.regular.is_some() {
+                (catalog.default_cjk.clone(), embedded.clone())
+            } else {
+                (embedded.clone(), ResolvedCjkFaces::default())
+            }
+        }
+        UiFontChoice::SystemFamily(family) => {
+            let cache_key = family.to_ascii_lowercase();
+            let cached_opt = catalog
+                .family_cache
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&cache_key).cloned());
+            let resolved = match cached_opt {
+                Some(hit) => hit,
+                None => {
+                    let found = find_clean_regular(&catalog.db, family).and_then(|reg_id| {
+                        let regular = load_face_from_db(&catalog.db, reg_id)?;
+                        let bold = find_clean_bold(&catalog.db, family)
+                            .filter(|&id| id != reg_id)
+                            .and_then(|id| load_face_from_db(&catalog.db, id));
+                        Some(ResolvedCjkFaces {
+                            regular: Some(regular),
+                            bold,
+                        })
+                    });
+                    if let Ok(mut guard) = catalog.family_cache.lock() {
+                        guard.insert(cache_key, found.clone());
+                    }
+                    found
+                }
+            };
+            if let Some(selected) = resolved {
+                let fb = if catalog.default_cjk.regular.is_some() {
+                    catalog.default_cjk.clone()
+                } else {
+                    embedded_sarasa_faces().clone()
+                };
+                (selected, fb)
+            } else {
+                // Uninstalled family safely falls back to built-in default + system CJK fallback.
+                let embedded = embedded_sarasa_faces();
+                if embedded.regular.is_some() {
+                    (embedded.clone(), catalog.default_cjk.clone())
+                } else {
+                    (catalog.default_cjk.clone(), ResolvedCjkFaces::default())
+                }
+            }
+        }
     }
-    resolved.unwrap_or_else(|| catalog.default_cjk.clone())
 }
 
-/// Name of the system CJK font family chosen automatically when `ui_font_family` is `None`.
+/// Name of the system CJK font family chosen automatically when the user selects
+/// `跟随系统默认` (`"__system__"`), or used as the rare-glyph fallback behind embedded `Sarasa UI SC`.
 pub fn default_cjk_font_family() -> Option<&'static str> {
     font_catalog().default_cjk_family.as_deref()
 }
@@ -603,66 +731,114 @@ pub fn available_system_font_families() -> &'static [String] {
 
 #[allow(dead_code)]
 pub fn overlay_cjk_font_bytes() -> Option<Arc<[u8]>> {
-    resolve_cjk_faces_for(None)
+    resolve_cjk_face_stack(None)
+        .0
         .regular
         .map(|face| Arc::clone(&face.bytes))
 }
 
-/// Return Regular + optional Bold system CJK font faces for `preferred_family` (`None` = system default),
+/// Return primary + fallback Regular/Bold font faces for `preferred_family`
+/// (`None` = built-in embedded `Sarasa UI SC` with system CJK fallback,
+/// `Some("__system__")` = system default, `Some("<family>")` = installed system font),
 /// preserving `.ttc` `face_index`.
 pub fn overlay_font_set_for(preferred_family: Option<&str>) -> overlay::OverlayFontSet {
-    let resolved = resolve_cjk_faces_for(preferred_family);
+    let (primary, fallback) = resolve_cjk_face_stack(preferred_family);
+    let fallback_regular = fallback
+        .regular
+        .filter(|fb| {
+            primary
+                .regular
+                .as_ref()
+                .is_none_or(|prim| !prim.same_face(fb))
+        })
+        .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index));
+    let fallback_bold = fallback
+        .bold
+        .filter(|fb| primary.bold.as_ref().is_none_or(|prim| !prim.same_face(fb)))
+        .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index));
     overlay::OverlayFontSet {
-        regular: resolved
+        regular: primary
             .regular
             .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index)),
-        bold: resolved
+        bold: primary
             .bold
             .map(|f| overlay::OverlayFontFace::new(Arc::clone(&f.bytes), f.face_index)),
+        fallback_regular,
+        fallback_bold,
     }
 }
 
-/// Return Regular + optional Bold system CJK font faces for the default system font chain.
+/// Return Regular + SemiBold font faces + system fallback for the built-in default font choice.
 #[allow(dead_code)]
 pub fn overlay_font_set() -> overlay::OverlayFontSet {
     overlay_font_set_for(None)
 }
 
-/// Construct an [`overlay::OverlayRenderer`] using the discovered Regular + Bold system CJK fonts
-/// for `preferred_family` (`None` = system default), falling back to built-in discovery if unavailable.
+/// Construct an [`overlay::OverlayRenderer`] using the resolved primary + fallback CJK fonts
+/// for `preferred_family` (`None` = built-in embedded `Sarasa UI SC` + system fallback).
 pub fn build_overlay_renderer_for(preferred_family: Option<&str>) -> overlay::OverlayRenderer {
     let font_set = overlay_font_set_for(preferred_family);
-    if font_set.regular.is_some() {
+    if font_set.regular.is_some() || font_set.fallback_regular.is_some() {
         overlay::OverlayRenderer::with_font_set(&font_set)
     } else {
         overlay::OverlayRenderer::new_with_system_fonts()
     }
 }
 
-/// Construct an [`overlay::OverlayRenderer`] using the default system CJK font set.
+/// Construct an [`overlay::OverlayRenderer`] using the built-in default font set.
 pub fn build_overlay_renderer() -> overlay::OverlayRenderer {
     build_overlay_renderer_for(None)
 }
 
-/// Install crisp system CJK + monospace fonts (Regular + Bold/Medium) into `egui::Context`
-/// for `preferred_family` (`None` = system default), preserving `.ttc` `face_index` and
-/// triggering a repaint for immediate hot-reload.
-pub fn apply_fonts(ctx: &egui::Context, preferred_family: Option<&str>) {
+pub const EGUI_FONT_KEY_CJK_PRIMARY: &str = "icexiv_cjk";
+pub const EGUI_FONT_KEY_CJK_FALLBACK: &str = "icexiv_cjk_fallback";
+pub const EGUI_FONT_KEY_CJK_BOLD_PRIMARY: &str = "icexiv_cjk_bold";
+pub const EGUI_FONT_KEY_CJK_BOLD_FALLBACK: &str = "icexiv_cjk_bold_fallback";
+
+/// Build `egui::FontDefinitions` for `preferred_family` (`None` = built-in embedded `Sarasa UI SC`
+/// followed immediately by the discovered system CJK fallback so rare characters never tofu).
+pub fn build_font_definitions(preferred_family: Option<&str>) -> egui::FontDefinitions {
     let catalog = font_catalog();
-    let cjk_faces = resolve_cjk_faces_for(preferred_family);
+    let (primary, fallback) = resolve_cjk_face_stack(preferred_family);
     let mut fonts = egui::FontDefinitions::default();
 
-    if let Some(ref cjk) = cjk_faces.regular {
+    let distinct_fb_regular = fallback.regular.as_ref().filter(|fb| {
+        primary
+            .regular
+            .as_ref()
+            .is_none_or(|prim| !prim.same_face(fb))
+    });
+    let distinct_fb_bold = fallback
+        .bold
+        .as_ref()
+        .filter(|fb| primary.bold.as_ref().is_none_or(|prim| !prim.same_face(fb)));
+
+    if let Some(ref cjk) = primary.regular {
         let mut data = egui::FontData::from_owned(cjk.bytes.to_vec());
         data.index = cjk.face_index;
         fonts
             .font_data
-            .insert("icexiv_cjk".to_string(), Arc::new(data));
+            .insert(EGUI_FONT_KEY_CJK_PRIMARY.to_string(), Arc::new(data));
         if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            prop.insert(0, "icexiv_cjk".to_string());
+            prop.insert(0, EGUI_FONT_KEY_CJK_PRIMARY.to_string());
         }
         if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            mono.push("icexiv_cjk".to_string());
+            mono.push(EGUI_FONT_KEY_CJK_PRIMARY.to_string());
+        }
+    }
+
+    if let Some(fb) = distinct_fb_regular {
+        let mut data = egui::FontData::from_owned(fb.bytes.to_vec());
+        data.index = fb.face_index;
+        fonts
+            .font_data
+            .insert(EGUI_FONT_KEY_CJK_FALLBACK.to_string(), Arc::new(data));
+        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            let insert_pos = usize::from(primary.regular.is_some());
+            prop.insert(insert_pos, EGUI_FONT_KEY_CJK_FALLBACK.to_string());
+        }
+        if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            mono.push(EGUI_FONT_KEY_CJK_FALLBACK.to_string());
         }
     }
 
@@ -677,34 +853,47 @@ pub fn apply_fonts(ctx: &egui::Context, preferred_family: Option<&str>) {
         }
     }
 
-    // Register real Bold/Medium proportional family (`FontFamily::Name("bold")`), falling back
-    // seamlessly to `Proportional` (including the selected regular face) if no bold face exists.
+    // Register real SemiBold/Medium/Bold proportional family (`FontFamily::Name("bold")`),
+    // placing the fallback bold face directly after primary bold, then falling through to
+    // Proportional (primary regular -> fallback regular -> egui defaults).
     let mut bold_chain = fonts
         .families
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Some(ref cjk_bold) = cjk_faces.bold {
+    if let Some(ref cjk_bold) = primary.bold {
         let mut data = egui::FontData::from_owned(cjk_bold.bytes.to_vec());
         data.index = cjk_bold.face_index;
         fonts
             .font_data
-            .insert("icexiv_cjk_bold".to_string(), Arc::new(data));
-        bold_chain.insert(0, "icexiv_cjk_bold".to_string());
+            .insert(EGUI_FONT_KEY_CJK_BOLD_PRIMARY.to_string(), Arc::new(data));
+        bold_chain.insert(0, EGUI_FONT_KEY_CJK_BOLD_PRIMARY.to_string());
+        if let Some(fb_bold) = distinct_fb_bold {
+            let mut fb_data = egui::FontData::from_owned(fb_bold.bytes.to_vec());
+            fb_data.index = fb_bold.face_index;
+            fonts.font_data.insert(
+                EGUI_FONT_KEY_CJK_BOLD_FALLBACK.to_string(),
+                Arc::new(fb_data),
+            );
+            bold_chain.insert(1, EGUI_FONT_KEY_CJK_BOLD_FALLBACK.to_string());
+        }
     }
     fonts.families.insert(bold_family(), bold_chain);
 
-    // Register real Bold/Medium monospace family (`FontFamily::Name("bold_mono")`).
+    // Register real SemiBold/Medium/Bold monospace family (`FontFamily::Name("bold_mono")`).
     let mut bold_mono_chain = fonts
         .families
         .get(&egui::FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    if cjk_faces.bold.is_some() {
-        if let Some(pos) = bold_mono_chain.iter().position(|n| n == "icexiv_cjk") {
-            bold_mono_chain.insert(pos, "icexiv_cjk_bold".to_string());
-        } else {
-            bold_mono_chain.push("icexiv_cjk_bold".to_string());
+    if primary.bold.is_some() {
+        let insert_pos = bold_mono_chain
+            .iter()
+            .position(|n| n == EGUI_FONT_KEY_CJK_PRIMARY)
+            .unwrap_or(bold_mono_chain.len());
+        bold_mono_chain.insert(insert_pos, EGUI_FONT_KEY_CJK_BOLD_PRIMARY.to_string());
+        if distinct_fb_bold.is_some() {
+            bold_mono_chain.insert(insert_pos + 1, EGUI_FONT_KEY_CJK_BOLD_FALLBACK.to_string());
         }
     }
     if let Some(ref mono_bold) = catalog.mono_bold {
@@ -717,7 +906,14 @@ pub fn apply_fonts(ctx: &egui::Context, preferred_family: Option<&str>) {
     }
     fonts.families.insert(bold_mono_family(), bold_mono_chain);
 
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// Install crisp CJK + monospace fonts (embedded `Sarasa UI SC` Regular + SemiBold by default,
+/// or system/selected font) into `egui::Context` with immediate rare-glyph system CJK fallback,
+/// preserving `.ttc` `face_index` and triggering a repaint for hot-reload.
+pub fn apply_fonts(ctx: &egui::Context, preferred_family: Option<&str>) {
+    ctx.set_fonts(build_font_definitions(preferred_family));
     ctx.request_repaint();
 }
 
@@ -774,12 +970,6 @@ fn build_visuals(p: Palette) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-
-    // Light mode at 1x DPI: gently darken sub-pixel unhinted coverage so thin CJK strokes
-    // (such as Microsoft YaHei Regular on Windows 100%/125% scaling) look crisp instead of grey.
-    if !p.dark {
-        v.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.75);
-    }
 
     let ctrl_r = egui::CornerRadius::same(RADIUS_CONTROL);
     let card_r = egui::CornerRadius::same(RADIUS_CARD);
@@ -3084,5 +3274,156 @@ mod tests {
                 "[{tag}] auto mode must preserve emerald hue while desaturating (vivid={vivid_chroma}, auto={auto_chroma})"
             );
         }
+    }
+
+    #[test]
+    fn embedded_sarasa_ui_sc_decompresses_and_covers_ui_and_ffxiv_terms() {
+        let embedded = embedded_sarasa_font_bytes();
+        let reg_bytes = embedded
+            .regular
+            .expect("embedded Sarasa UI SC Regular must decompress");
+        let bold_bytes = embedded
+            .semibold
+            .expect("embedded Sarasa UI SC SemiBold must decompress");
+        assert!(reg_bytes.len() > 500_000);
+        assert!(bold_bytes.len() > 500_000);
+
+        let reg_font = FontRef::try_from_slice_and_index(&reg_bytes, 0)
+            .expect("embedded Regular must parse with ab_glyph");
+        let bold_font = FontRef::try_from_slice_and_index(&bold_bytes, 0)
+            .expect("embedded SemiBold must parse with ab_glyph");
+
+        let required_samples = [
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "·—…×↗✓•「」（）【】±°µσΔ",
+            "比尔格的祝福 崇敬 掌握 精修 阔步 改革 坯料加工 仓促 坚信 闲静 观察",
+            "宇宙稳手 材料奇迹 强韧 高品质 最高品质 低品质 结实 高效 安定 长持续",
+            "内置默认（Sarasa UI SC）跟随系统默认 界面缩放 外观主题 悬浮浮层",
+        ];
+        for sample in required_samples {
+            for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+                assert_ne!(
+                    reg_font.glyph_id(ch).0,
+                    0,
+                    "embedded Sarasa UI SC Regular missing glyph for '{ch}' (U+{:04X})",
+                    u32::from(ch)
+                );
+                assert_ne!(
+                    bold_font.glyph_id(ch).0,
+                    0,
+                    "embedded Sarasa UI SC SemiBold missing glyph for '{ch}' (U+{:04X})",
+                    u32::from(ch)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_default_fallback_chains_and_linear_light_visuals() {
+        // Light mode visuals must use egui default AlphaFromCoverage::Linear.
+        let light_vis = build_visuals(Palette::LIGHT);
+        assert_eq!(
+            light_vis.text_alpha_from_coverage,
+            egui::epaint::AlphaFromCoverage::Linear
+        );
+
+        // UiFontChoice parsing preserves backward compatibility.
+        assert_eq!(
+            UiFontChoice::from_config(None),
+            UiFontChoice::EmbeddedDefault
+        );
+        assert_eq!(
+            UiFontChoice::from_config(Some("   ")),
+            UiFontChoice::EmbeddedDefault
+        );
+        assert_eq!(
+            UiFontChoice::from_config(Some(UI_FONT_SYSTEM_DEFAULT)),
+            UiFontChoice::SystemDefault
+        );
+        assert_eq!(
+            UiFontChoice::from_config(Some("  __SYSTEM__  ")),
+            UiFontChoice::SystemDefault
+        );
+        assert_eq!(
+            UiFontChoice::from_config(Some("Microsoft YaHei")),
+            UiFontChoice::SystemFamily("Microsoft YaHei")
+        );
+
+        // egui FontDefinitions puts embedded Sarasa UI SC first, followed directly by system CJK fallback.
+        let defs = build_font_definitions(None);
+        let prop = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .expect("Proportional family");
+        assert_eq!(prop[0], EGUI_FONT_KEY_CJK_PRIMARY);
+        let has_sys_default = default_cjk_font_family().is_some();
+        if has_sys_default {
+            assert_eq!(
+                prop[1], EGUI_FONT_KEY_CJK_FALLBACK,
+                "system CJK fallback must sit immediately after embedded Sarasa UI SC"
+            );
+        }
+
+        let bold_chain = defs.families.get(&bold_family()).expect("bold family");
+        assert_eq!(bold_chain[0], EGUI_FONT_KEY_CJK_BOLD_PRIMARY);
+        if defs.font_data.contains_key(EGUI_FONT_KEY_CJK_BOLD_FALLBACK) {
+            assert_eq!(bold_chain[1], EGUI_FONT_KEY_CJK_BOLD_FALLBACK);
+        }
+
+        // Overlay font set uses embedded Sarasa UI SC Regular + SemiBold as primary, with system fallback.
+        let embedded = embedded_sarasa_font_bytes();
+        let ov_default = overlay_font_set_for(None);
+        let ov_reg = ov_default
+            .regular
+            .as_ref()
+            .expect("overlay default regular");
+        let ov_bold = ov_default.bold.as_ref().expect("overlay default bold");
+        assert_eq!(ov_reg.bytes.len(), embedded.regular.as_ref().unwrap().len());
+        assert_eq!(
+            ov_bold.bytes.len(),
+            embedded.semibold.as_ref().unwrap().len()
+        );
+        if has_sys_default {
+            assert!(
+                ov_default.fallback_regular.is_some(),
+                "overlay default must attach system CJK fallback behind embedded Sarasa UI SC"
+            );
+        }
+
+        // System default choice ("__system__") promotes system CJK to primary when present.
+        let ov_sys = overlay_font_set_for(Some(UI_FONT_SYSTEM_DEFAULT));
+        if has_sys_default {
+            assert!(ov_sys.regular.is_some());
+            assert!(
+                ov_sys.fallback_regular.is_some(),
+                "system default mode keeps embedded Sarasa UI SC as fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn find_clean_bold_prefers_semibold_and_medium_over_heavy_bold() {
+        let semibold_score = bold_face_score(fontdb::Weight::SEMIBOLD, "notosanssc-semibold.ttf");
+        let medium_score = bold_face_score(fontdb::Weight::MEDIUM, "notosanssc-medium.ttf");
+        let bold_score = bold_face_score(fontdb::Weight::BOLD, "notosanssc-bold.ttf");
+        let vf_score = bold_face_score(fontdb::Weight::SEMIBOLD, "notosanssc-vf.ttf");
+        assert!(
+            semibold_score > medium_score && medium_score > bold_score && bold_score > vf_score,
+            "expected SemiBold ({semibold_score}) > Medium ({medium_score}) > Bold ({bold_score}) > VF ({vf_score})"
+        );
+
+        // Also verify fontdb selection directly with embedded Regular (400) + SemiBold (600).
+        let embedded = embedded_sarasa_font_bytes();
+        let mut db = fontdb::Database::new();
+        db.load_font_data(embedded.regular.expect("reg").to_vec());
+        db.load_font_data(embedded.semibold.expect("semibold").to_vec());
+
+        let reg_id =
+            find_clean_regular(&db, EMBEDDED_DEFAULT_FONT_NAME).expect("regular face found");
+        let bold_id =
+            find_clean_bold(&db, EMBEDDED_DEFAULT_FONT_NAME).expect("semibold face found");
+        assert_ne!(reg_id, bold_id);
+        let bold_face = db.face(bold_id).expect("bold face metadata");
+        assert_eq!(bold_face.weight, fontdb::Weight::SEMIBOLD);
     }
 }

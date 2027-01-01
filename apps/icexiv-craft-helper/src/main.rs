@@ -19352,7 +19352,7 @@ mod tests {
             "hotbar recommendation label must carry explicit accent border_color"
         );
 
-        // 2. Light visuals use Gamma(0.75) coverage curve & setup_fonts registers bold families
+        // 2. Light visuals use default Linear coverage curve & setup_fonts registers bold families
         let ctx = egui::Context::default();
         theme::setup_fonts(&ctx);
         theme::apply_theme(&ctx, ThemeMode::Light);
@@ -19360,7 +19360,7 @@ mod tests {
             ctx.style_of(egui::Theme::Light)
                 .visuals
                 .text_alpha_from_coverage,
-            egui::epaint::AlphaFromCoverage::Gamma(0.75)
+            egui::epaint::AlphaFromCoverage::Linear
         );
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             ctx.fonts(|f| {
@@ -19618,7 +19618,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
-        // 1. Config serde backward-compat, whitespace normalization, and invalid fallback
+        // 1. Config serde backward-compat, whitespace normalization, __system__ sentinel, and invalid fallback
         let legacy: config::AppConfig = serde_json::from_str("{}").expect("legacy json");
         assert_eq!(legacy.ui_font_family, None);
         let blank: config::AppConfig =
@@ -19627,6 +19627,13 @@ mod tests {
         let invalid: config::AppConfig =
             serde_json::from_str(r#"{"ui_font_family": 42}"#).expect("invalid json");
         assert_eq!(invalid.ui_font_family, None);
+        let sys_sentinel: config::AppConfig =
+            serde_json::from_str(r#"{"ui_font_family": "  __SYSTEM__  "}"#)
+                .expect("system sentinel json");
+        assert_eq!(
+            sys_sentinel.ui_font_family.as_deref(),
+            Some(config::UI_FONT_SYSTEM_DEFAULT)
+        );
         let trimmed: config::AppConfig =
             serde_json::from_str(r#"{"ui_font_family": "  Microsoft YaHei  "}"#)
                 .expect("trimmed json");
@@ -19644,7 +19651,7 @@ mod tests {
             }
         }
 
-        // 3. Missing/uninstalled font family safely falls back to system default for egui + overlay
+        // 3. Missing/uninstalled font family safely falls back to built-in default for egui + overlay
         let ctx = egui::Context::default();
         theme::apply_fonts(&ctx, Some("NonExistentFontFamily_XYZ_999"));
         let default_ov = theme::overlay_font_set_for(None);
@@ -19673,7 +19680,24 @@ mod tests {
             serde_json::from_str(&saved_raw).expect("parse saved config");
         assert_eq!(reloaded.ui_font_family.as_deref(), Some(chosen.as_str()));
 
-        // Switching back to None restores system default and persists
+        // Switching to system default sentinel persists cleanly
+        settings.update(Message::SetUiFontFamily(Some(
+            config::UI_FONT_SYSTEM_DEFAULT.to_string(),
+        )));
+        assert_eq!(
+            settings.config.ui_font_family.as_deref(),
+            Some(config::UI_FONT_SYSTEM_DEFAULT)
+        );
+        let saved_sys =
+            std::fs::read_to_string(&settings.config_path).expect("read saved system config");
+        let reloaded_sys: config::AppConfig =
+            serde_json::from_str(&saved_sys).expect("parse saved system config");
+        assert_eq!(
+            reloaded_sys.ui_font_family.as_deref(),
+            Some(config::UI_FONT_SYSTEM_DEFAULT)
+        );
+
+        // Switching back to None restores built-in Sarasa UI SC default and persists
         settings.update(Message::SetUiFontFamily(None));
         assert_eq!(settings.config.ui_font_family, None);
         let saved_raw2 =
@@ -19697,8 +19721,10 @@ mod tests {
                 .find(|t| t.text == "界面字体")
                 .expect("界面字体 label must render in Settings General tab");
             assert!(
-                texts.iter().any(|t| t.text.contains("跟随系统默认")),
-                "default system font combo label must render"
+                texts
+                    .iter()
+                    .any(|t| t.text.contains("内置默认（Sarasa UI SC）")),
+                "built-in default Sarasa UI SC combo label must render"
             );
             assert!(
                 font_lbl.rect.min.x >= 0.0

@@ -304,11 +304,13 @@ impl OverlayFontFace {
     }
 }
 
-/// 浮层渲染器使用的双字重字体配置（Regular + 可选 Bold/Medium）
+/// 浮层渲染器使用的双字重字体配置（主字体 Regular/Bold + 可选缺字回退 Regular/Bold）
 #[derive(Debug, Clone, Default)]
 pub struct OverlayFontSet {
     pub regular: Option<OverlayFontFace>,
     pub bold: Option<OverlayFontFace>,
+    pub fallback_regular: Option<OverlayFontFace>,
+    pub fallback_bold: Option<OverlayFontFace>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +323,8 @@ enum TextWeight {
 pub struct OverlayRenderer {
     font: Option<FontArc>,
     font_bold: Option<FontArc>,
+    fallback_font: Option<FontArc>,
+    fallback_font_bold: Option<FontArc>,
     cache: Mutex<RendererCache>,
 }
 
@@ -329,6 +333,8 @@ impl Clone for OverlayRenderer {
         Self {
             font: self.font.clone(),
             font_bold: self.font_bold.clone(),
+            fallback_font: self.fallback_font.clone(),
+            fallback_font_bold: self.fallback_font_bold.clone(),
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -347,6 +353,8 @@ impl OverlayRenderer {
         Self {
             font,
             font_bold,
+            fallback_font: None,
+            fallback_font_bold: None,
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -356,6 +364,8 @@ impl OverlayRenderer {
         Self {
             font: None,
             font_bold: None,
+            fallback_font: None,
+            fallback_font_bold: None,
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -366,11 +376,13 @@ impl OverlayRenderer {
         Self {
             font,
             font_bold: None,
+            fallback_font: None,
+            fallback_font_bold: None,
             cache: Mutex::new(RendererCache::default()),
         }
     }
 
-    /// 使用调用方提供的 Regular / Bold 双字重字体集构造渲染器（保留 `.ttc` `face_index`）
+    /// 使用调用方提供的 Regular / Bold 双字重字体集与回退链构造渲染器（保留 `.ttc` `face_index`）
     pub fn with_font_set(fonts: &OverlayFontSet) -> Self {
         let font = fonts
             .regular
@@ -380,9 +392,19 @@ impl OverlayRenderer {
             .bold
             .as_ref()
             .and_then(|f| parse_font_face(&f.bytes, f.face_index));
+        let fallback_font = fonts
+            .fallback_regular
+            .as_ref()
+            .and_then(|f| parse_font_face(&f.bytes, f.face_index));
+        let fallback_font_bold = fonts
+            .fallback_bold
+            .as_ref()
+            .and_then(|f| parse_font_face(&f.bytes, f.face_index));
         Self {
             font,
             font_bold,
+            fallback_font,
+            fallback_font_bold,
             cache: Mutex::new(RendererCache::default()),
         }
     }
@@ -414,7 +436,7 @@ impl OverlayRenderer {
         }
     }
 
-    /// 运行时一次性替换 Regular / Bold 双字重字体集（保留 `.ttc` `face_index`）
+    /// 运行时一次性替换 Regular / Bold 双字重字体集与回退链（保留 `.ttc` `face_index`）
     pub fn set_font_set(&mut self, fonts: &OverlayFontSet) -> bool {
         let mut applied = false;
         if let Some(ref reg) = fonts.regular
@@ -431,15 +453,35 @@ impl OverlayRenderer {
         } else if applied {
             self.font_bold = None;
         }
+        if let Some(ref fb_reg) = fonts.fallback_regular {
+            if let Some(f) = parse_font_face(&fb_reg.bytes, fb_reg.face_index) {
+                self.fallback_font = Some(f);
+                applied = true;
+            }
+        } else if applied {
+            self.fallback_font = None;
+        }
+        if let Some(ref fb_bold) = fonts.fallback_bold {
+            if let Some(f) = parse_font_face(&fb_bold.bytes, fb_bold.face_index) {
+                self.fallback_font_bold = Some(f);
+                applied = true;
+            }
+        } else if applied {
+            self.fallback_font_bold = None;
+        }
         applied
     }
 
     pub fn has_vector_font(&self) -> bool {
-        self.font.is_some()
+        self.font.is_some() || self.fallback_font.is_some()
     }
 
     pub fn has_bold_font(&self) -> bool {
         self.font_bold.is_some()
+    }
+
+    pub fn has_fallback_font(&self) -> bool {
+        self.fallback_font.is_some() || self.fallback_font_bold.is_some()
     }
 
     /// 最近一次渲染中非空图元的紧致像素包围盒（若上一帧全透明则为 `None`）
@@ -1407,8 +1449,12 @@ impl OverlayRenderer {
 
                 // 标题与极细分隔线（超宽时省略号截断防溢出）
                 let text_op = text_opacity(opacity);
-                let title_fit =
-                    self.truncate_text_to_width_weighted(title, title_sz, inner_w_pre, TextWeight::Bold);
+                let title_fit = self.truncate_text_to_width_weighted(
+                    title,
+                    title_sz,
+                    inner_w_pre,
+                    TextWeight::Bold,
+                );
                 self.draw_text_weighted(
                     pixmap,
                     &title_fit,
@@ -1543,8 +1589,11 @@ impl OverlayRenderer {
 
                             if let Some(tag) = strategy_tag.as_deref().filter(|s| !s.is_empty()) {
                                 let (tw, _) = self.measure_text(tag, legend_sz);
-                                let (aw, _) =
-                                    self.measure_text_weighted(action_name, hero_sz, TextWeight::Bold);
+                                let (aw, _) = self.measure_text_weighted(
+                                    action_name,
+                                    hero_sz,
+                                    TextWeight::Bold,
+                                );
                                 let tag_pad_x = 6.0 * ui_scale;
                                 let tag_w = tw + tag_pad_x * 2.0;
                                 let tag_x = right_cursor - tag_w;
@@ -2052,7 +2101,9 @@ impl OverlayRenderer {
         let kc_gap = 7.0 * s;
         let kc_w = kc_clean
             .map(|kc| {
-                self.measure_text_weighted(kc, keycap_sz, TextWeight::Bold).0 + kc_pad_x * 2.0
+                self.measure_text_weighted(kc, keycap_sz, TextWeight::Bold)
+                    .0
+                    + kc_pad_x * 2.0
             })
             .unwrap_or(0.0);
         let kc_reserved = if kc_clean.is_some() {
@@ -2242,9 +2293,46 @@ impl OverlayRenderer {
 
     fn font_for_weight(&self, weight: TextWeight) -> Option<&FontArc> {
         match weight {
-            TextWeight::Bold => self.font_bold.as_ref().or(self.font.as_ref()),
-            TextWeight::Regular => self.font.as_ref(),
+            TextWeight::Bold => self
+                .font_bold
+                .as_ref()
+                .or(self.font.as_ref())
+                .or(self.fallback_font_bold.as_ref())
+                .or(self.fallback_font.as_ref()),
+            TextWeight::Regular => self.font.as_ref().or(self.fallback_font.as_ref()),
         }
+    }
+
+    /// 为单个字符按优先级解析首个包含该字形的字体面（主字体 -> 同字重回退 -> 常规字体 -> 常规回退），
+    /// 避免内嵌子集字体遇到极生僻字时渲染出豆腐块 `□`。
+    fn resolve_glyph_font(
+        &self,
+        ch: char,
+        weight: TextWeight,
+    ) -> Option<(&FontArc, ab_glyph::GlyphId)> {
+        let candidates: [Option<&FontArc>; 4] = match weight {
+            TextWeight::Bold if self.font_bold.is_some() => [
+                self.font_bold.as_ref(),
+                self.fallback_font_bold.as_ref(),
+                self.font.as_ref(),
+                self.fallback_font.as_ref(),
+            ],
+            TextWeight::Bold => [
+                self.font.as_ref(),
+                self.fallback_font.as_ref(),
+                self.fallback_font_bold.as_ref(),
+                None,
+            ],
+            TextWeight::Regular => [self.font.as_ref(), self.fallback_font.as_ref(), None, None],
+        };
+        for cand in candidates.into_iter().flatten() {
+            let gid = cand.glyph_id(ch);
+            if gid.0 != 0 {
+                return Some((cand, gid));
+            }
+        }
+        self.font_for_weight(weight)
+            .map(|primary| (primary, primary.glyph_id(ch)))
     }
 
     fn truncate_text_to_width(&self, text: &str, px_size: f32, max_width: f32) -> String {
@@ -2349,20 +2437,29 @@ impl OverlayRenderer {
     }
 
     fn measure_text_weighted(&self, text: &str, px_size: f32, weight: TextWeight) -> (f32, f32) {
-        if let Some(font) = self.font_for_weight(weight) {
-            let scale = em_px_scale(font, px_size);
-            let scaled = font.as_scaled(scale);
+        if let Some(primary) = self.font_for_weight(weight) {
+            let primary_scale = em_px_scale(primary, px_size);
+            let primary_scaled = primary.as_scaled(primary_scale);
             let mut width = 0.0f32;
-            let mut prev = None;
+            let mut prev: Option<(*const FontArc, ab_glyph::GlyphId)> = None;
             for ch in text.chars() {
-                let gid = scaled.glyph_id(ch);
-                if let Some(p) = prev {
-                    width += scaled.kern(p, gid);
+                if let Some((font, gid)) = self.resolve_glyph_font(ch, weight) {
+                    let scale = if std::ptr::eq(font, primary) {
+                        primary_scale
+                    } else {
+                        em_px_scale(font, px_size)
+                    };
+                    let scaled = font.as_scaled(scale);
+                    if let Some((prev_font, prev_gid)) = prev
+                        && std::ptr::eq(prev_font, font)
+                    {
+                        width += scaled.kern(prev_gid, gid);
+                    }
+                    width += scaled.h_advance(gid);
+                    prev = Some((font as *const FontArc, gid));
                 }
-                width += scaled.h_advance(gid);
-                prev = Some(gid);
             }
-            let height = (scaled.ascent() - scaled.descent()).max(px_size);
+            let height = (primary_scaled.ascent() - primary_scaled.descent()).max(px_size);
             (width.max(1.0), height)
         } else {
             let scale = bitmap_scale(px_size);
@@ -2464,21 +2561,31 @@ impl OverlayRenderer {
         if color.a == 0 || text.is_empty() {
             return;
         }
-        if let Some(font) = self.font_for_weight(weight) {
-            let scale = em_px_scale(font, px_size);
-            let scaled = font.as_scaled(scale);
-            let baseline = y + scaled.ascent();
+        if let Some(primary) = self.font_for_weight(weight) {
+            let primary_scale = em_px_scale(primary, px_size);
+            let primary_scaled = primary.as_scaled(primary_scale);
+            let baseline = y + primary_scaled.ascent();
             let mut caret_x = x;
-            let mut prev = None;
+            let mut prev: Option<(*const FontArc, ab_glyph::GlyphId)> = None;
             let pw = pixmap.width() as i32;
             let ph = pixmap.height() as i32;
             let buf = pixmap.data_mut();
             let brighten = allow_gamma_brighten && is_light_text_color(color);
 
             for ch in text.chars() {
-                let gid = scaled.glyph_id(ch);
-                if let Some(p) = prev {
-                    caret_x += scaled.kern(p, gid);
+                let Some((font, gid)) = self.resolve_glyph_font(ch, weight) else {
+                    continue;
+                };
+                let scale = if std::ptr::eq(font, primary) {
+                    primary_scale
+                } else {
+                    em_px_scale(font, px_size)
+                };
+                let scaled = font.as_scaled(scale);
+                if let Some((prev_font, prev_gid)) = prev
+                    && std::ptr::eq(prev_font, font)
+                {
+                    caret_x += scaled.kern(prev_gid, gid);
                 }
                 let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline));
                 if let Some(outlined) = font.outline_glyph(glyph) {
@@ -2502,7 +2609,7 @@ impl OverlayRenderer {
                     });
                 }
                 caret_x += scaled.h_advance(gid);
-                prev = Some(gid);
+                prev = Some((font as *const FontArc, gid));
             }
         } else {
             draw_bitmap_text(pixmap, text, x, y, px_size, color);
@@ -2539,9 +2646,8 @@ fn text_opacity(opacity: f32) -> f32 {
 /// 判断前景色是否为暗底浅色/彩色文字（排除深色描边与投影），用于决定是否启用暗底覆盖率提亮
 #[inline]
 fn is_light_text_color(color: Color) -> bool {
-    let luma = 0.2126 * f32::from(color.r)
-        + 0.7152 * f32::from(color.g)
-        + 0.0722 * f32::from(color.b);
+    let luma =
+        0.2126 * f32::from(color.r) + 0.7152 * f32::from(color.g) + 0.0722 * f32::from(color.b);
     luma >= 64.0
 }
 
@@ -2927,8 +3033,7 @@ fn discover_system_fonts() -> (Option<FontArc>, Option<FontArc>) {
         bold_dynamic.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Bold.ttf"));
         bold_dynamic.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Medium.ttf"));
         bold_dynamic.push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Bold.ttf"));
-        bold_dynamic
-            .push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Medium.ttf"));
+        bold_dynamic.push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Medium.ttf"));
     }
     if let Ok(user) = std::env::var("USER") {
         let per_user = std::path::PathBuf::from("/etc/profiles/per-user")
@@ -3207,5 +3312,33 @@ fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         _ => [
             0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
         ],
+    }
+}
+
+#[cfg(test)]
+mod fallback_font_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_renderer_tracks_fallback_fonts_on_set_font_set() {
+        let mut renderer = OverlayRenderer::new_bitmap_only();
+        assert!(!renderer.has_vector_font());
+        assert!(!renderer.has_fallback_font());
+
+        let empty = OverlayFontSet::default();
+        assert!(!renderer.set_font_set(&empty));
+
+        // When system fonts exist on host, verify attaching a fallback face marks has_fallback_font
+        // and renders mixed ASCII + CJK text cleanly.
+        let sys = OverlayRenderer::new_with_system_fonts();
+        if let Some(sys_font) = sys.font.clone() {
+            let mut with_fb = OverlayRenderer::new_bitmap_only();
+            with_fb.fallback_font = Some(sys_font);
+            assert!(with_fb.has_vector_font());
+            assert!(with_fb.has_fallback_font());
+
+            let (w, h) = with_fb.measure_text("掌握 · Alt+2", 16.0);
+            assert!(w > 20.0 && h >= 16.0);
+        }
     }
 }

@@ -5,8 +5,8 @@ use rl_models::{CompatibilityStatus, ModelCapabilities, ModelEntry};
 use updater::{UpdateChannel, current_platform_key};
 
 use crate::config::{
-    HudDockSide, HudMode, MirrorPreference, OverlayPresetMode, ThemeMode, UI_ZOOM_PRESETS,
-    sanitize_ui_zoom,
+    HudDockSide, HudMode, MirrorPreference, OverlayPresetMode, ThemeMode, UI_FONT_SYSTEM_DEFAULT,
+    UI_ZOOM_PRESETS, sanitize_ui_zoom,
 };
 use crate::overlay_builders::{
     HUD_SYNTHESIS_GAP, HUD_VIEWPORT_MARGIN, HudPlacementInput, VirtualHudElementKind,
@@ -204,20 +204,25 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
                 egui::Label::new(bold_text("界面字体", 13.0, p.text))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
-            let default_label = match crate::theme::default_cjk_font_family() {
+            let embedded_label =
+                format!("内置默认（{}）", crate::theme::EMBEDDED_DEFAULT_FONT_NAME);
+            let system_default_label = match crate::theme::default_cjk_font_family() {
                 Some(name) => format!("跟随系统默认（{name}）"),
                 None => "跟随系统默认".to_string(),
             };
             let families = crate::theme::available_system_font_families();
-            let selected_text = match state.config.ui_font_family.as_deref() {
-                Some(fam) => {
+            let active_choice =
+                crate::theme::UiFontChoice::from_config(state.config.ui_font_family.as_deref());
+            let selected_text = match active_choice {
+                crate::theme::UiFontChoice::EmbeddedDefault => embedded_label.clone(),
+                crate::theme::UiFontChoice::SystemDefault => system_default_label.clone(),
+                crate::theme::UiFontChoice::SystemFamily(fam) => {
                     if families.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
                         fam.to_string()
                     } else {
                         format!("{fam}（未安装，已回退默认）")
                     }
                 }
-                None => default_label.clone(),
             };
             let combo_w = (ui.fonts_mut(|f| {
                 f.layout_no_wrap(
@@ -228,27 +233,44 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
                 .size()
                 .x
             }) + 32.0)
-                .clamp(210.0, 320.0);
+                .clamp(220.0, 320.0);
+            let ofl_tip = format!(
+                "内置 {}（{} 开源字体），极生僻字自动回退系统字体",
+                crate::theme::EMBEDDED_DEFAULT_FONT_NAME,
+                crate::theme::EMBEDDED_DEFAULT_FONT_LICENSE
+            );
             egui::ComboBox::from_id_salt("settings_ui_font_combo")
                 .width(combo_w)
                 .selected_text(egui::RichText::new(&selected_text).size(12.5).color(p.text))
                 .show_ui(ui, |ui| {
-                    ui.set_min_width(combo_w.max(240.0));
+                    ui.set_min_width(combo_w.max(250.0));
                     if ui
                         .selectable_label(
-                            state.config.ui_font_family.is_none(),
-                            egui::RichText::new(&default_label).size(12.5),
+                            active_choice == crate::theme::UiFontChoice::EmbeddedDefault,
+                            egui::RichText::new(&embedded_label).size(12.5),
                         )
+                        .on_hover_text(&ofl_tip)
                         .clicked()
                     {
                         actions.push(Message::SetUiFontFamily(None));
                     }
+                    if ui
+                        .selectable_label(
+                            active_choice == crate::theme::UiFontChoice::SystemDefault,
+                            egui::RichText::new(&system_default_label).size(12.5),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Message::SetUiFontFamily(Some(
+                            UI_FONT_SYSTEM_DEFAULT.to_string(),
+                        )));
+                    }
                     for fam in families {
-                        let is_sel = state
-                            .config
-                            .ui_font_family
-                            .as_deref()
-                            .is_some_and(|cur| cur.eq_ignore_ascii_case(fam));
+                        let is_sel = matches!(
+                            active_choice,
+                            crate::theme::UiFontChoice::SystemFamily(cur)
+                                if cur.eq_ignore_ascii_case(fam)
+                        );
                         if ui
                             .selectable_label(is_sel, egui::RichText::new(fam).size(12.5))
                             .clicked()
@@ -261,7 +283,8 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
                 egui::RichText::new("同步作用于主界面与悬浮浮层")
                     .size(12.5)
                     .color(p.text_muted),
-            );
+            )
+            .on_hover_text(&ofl_tip);
         });
         ui.add_space(5.0);
         let cfg_hint = if state.sim_mode {

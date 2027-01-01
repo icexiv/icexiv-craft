@@ -21,6 +21,7 @@ craft-session.workspace = true
 dirs.workspace = true
 eframe.workspace = true
 ffprofile.workspace = true
+flate2.workspace = true
 fontdb.workspace = true
 icexiv-data.workspace = true
 image.workspace = true

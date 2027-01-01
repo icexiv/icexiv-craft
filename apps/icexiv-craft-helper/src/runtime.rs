@@ -86,19 +86,24 @@ pub const DEFAULT_HEURISTIC_SOLVER_BUDGET_MS: u64 = 180;
 
 /// Default solver search thread count (`1T` single-threaded zero-pool path).
 pub const DEFAULT_SOLVER_THREADS: usize = 1;
+/// Short burst capture polling interval (ms) during non-Casting settling/confirmation waits.
+pub(crate) const CAPTURE_POLL_BURST_MS: u64 = 90;
 /// Background capture polling interval while synthesis window is open (active crafting).
 pub(crate) const CAPTURE_POLL_ACTIVE_MS: u64 = 220;
 /// Background capture polling interval while FF14 is connected/visible but not crafting.
 pub(crate) const CAPTURE_POLL_IDLE_MS: u64 = 550;
 /// Background capture polling interval when FF14 window is missing, hidden, or minimized.
 pub(crate) const CAPTURE_POLL_MISSING_OR_HIDDEN_MS: u64 = 1_000;
+/// Unified upper bound (ms) for PostGcdSettle panel refresh & 2-frame quiet observation convergence.
+pub(crate) const SETTLE_WAIT_TIMEOUT_MS: u64 = 500;
 /// Bounded UI-thread grace window when stopping the worker before handing off to a detached reaper.
 const STOP_WORKER_GRACE_MS: u64 = 75;
 /// Idle background Character window (`C`) stats OCR polling interval.
 const CHARACTER_STATS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Compute dynamic worker capture poll interval (ms):
-/// - `220ms` when synthesis window is open (snaps back immediately on opening),
+/// - `90ms` when synthesis window is open in a non-Casting settling/confirmation wait,
+/// - `220ms` when synthesis window is open in Ready or Casting state,
 /// - `550ms` when FF14 is connected & visible but idle (`!window_open`),
 /// - `1000ms` when FF14 window is missing, hidden, or minimized.
 pub(crate) fn compute_worker_poll_interval_ms(
@@ -106,13 +111,42 @@ pub(crate) fn compute_worker_poll_interval_ms(
     window_visible: bool,
     synthesis_window_open: bool,
 ) -> u64 {
+    compute_worker_poll_interval_ms_with_burst(
+        window_connected,
+        window_visible,
+        synthesis_window_open,
+        false,
+    )
+}
+
+pub(crate) fn compute_worker_poll_interval_ms_with_burst(
+    window_connected: bool,
+    window_visible: bool,
+    synthesis_window_open: bool,
+    burst_polling: bool,
+) -> u64 {
     if !window_connected || !window_visible {
         CAPTURE_POLL_MISSING_OR_HIDDEN_MS
     } else if synthesis_window_open {
-        CAPTURE_POLL_ACTIVE_MS
+        if burst_polling {
+            CAPTURE_POLL_BURST_MS
+        } else {
+            CAPTURE_POLL_ACTIVE_MS
+        }
     } else {
         CAPTURE_POLL_IDLE_MS
     }
+}
+
+/// Burst-poll at `90ms` strictly during non-Casting extinguished waiting periods;
+/// snap back to `220ms` immediately in Ready or Casting.
+pub(crate) fn should_burst_poll(
+    synthesis_window_open: bool,
+    diag: &CastingTransitionDiag,
+) -> bool {
+    synthesis_window_open
+        && diag.is_casting_transition
+        && !matches!(diag.gate_phase, TurnGatePhase::Casting { .. })
 }
 
 /// Explicit turn-tracking drive mode (visible in logs and diagnostics; never silently mixed).
@@ -139,8 +173,8 @@ pub enum TurnGatePhase {
     Settled,
     /// Hotbar GCD dimming detected (Signal A) — frozen until GCD recovers to bright (or safety timeout).
     Casting { since_ms: u64 },
-    /// GCD just recovered to bright — waiting 1 confirmation frame for UI numbers/buffs to settle
-    /// before sampling `s_{t+1}` and committing `(s_t, a_t)`.
+    /// GCD just recovered to bright — waiting up to `SETTLE_WAIT_TIMEOUT_MS` for the panel to
+    /// refresh and for 2 consecutive quiet core-state frames before committing `(s_t, a_t)`.
     PostGcdSettle,
 }
 
@@ -431,6 +465,31 @@ impl ProfileLookupKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CorePanelQuietSig {
+    step: u16,
+    progress: Option<u32>,
+    quality: Option<u32>,
+    durability: Option<u16>,
+    cp: Option<u16>,
+    condition: Option<CraftCondition>,
+    buff_sig: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PostGcdSettleState {
+    entered_ms: u64,
+    quiet_sig: Option<(CorePanelQuietSig, u8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepAdvancePending {
+    step: u16,
+    first_seen_ms: u64,
+    quiet_sig: CorePanelQuietSig,
+    streak: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SettledStateDivergenceSig {
     cp: Option<u16>,
     progress: Option<u32>,
@@ -553,8 +612,9 @@ pub struct LiveCopilotPipeline {
     last_snapshot_rev: Option<u64>,
     last_solve_cfg_sig: Option<SolveConfigSignature>,
     turn_gate: TurnGatePhase,
+    post_gcd_settle: Option<PostGcdSettleState>,
     last_drive_mode: TrackingDriveMode,
-    step_advance_streak: Option<(u16, u8)>,
+    step_advance_streak: Option<StepAdvancePending>,
     settled_cond_divergence_streak: Option<(CraftCondition, u8)>,
     settled_state_divergence_streak: Option<(SettledStateDivergenceSig, u8)>,
     consecutive_missed_gcd_syncs: u8,
@@ -615,6 +675,7 @@ impl LiveCopilotPipeline {
             last_snapshot_rev: None,
             last_solve_cfg_sig: None,
             turn_gate: TurnGatePhase::Unlocked,
+            post_gcd_settle: None,
             last_drive_mode: TrackingDriveMode::StepOnly,
             step_advance_streak: None,
             settled_cond_divergence_streak: None,
@@ -1342,6 +1403,7 @@ impl LiveCopilotPipeline {
 
     fn clear_casting_gate(&mut self, request_gcd_reset: bool) {
         self.turn_gate = TurnGatePhase::Unlocked;
+        self.post_gcd_settle = None;
         self.step_advance_streak = None;
         self.settled_cond_divergence_streak = None;
         self.settled_state_divergence_streak = None;
@@ -1401,29 +1463,6 @@ impl LiveCopilotPipeline {
             ts_ms,
             on_solve_start,
         )
-    }
-
-    /// Return the effective FF14 `ConditionsFlag` for vision candidate masking when a recipe is locked
-    /// (including MaterialMiracle 6-orb bits whenever charges or active timer are present).
-    pub fn active_vision_conditions_flag(
-        &self,
-        pinned_spec: Option<&ExpertRecipeSpec>,
-    ) -> Option<u16> {
-        if let Some(pinned) = pinned_spec {
-            let mut flag = pinned.conditions.source_flag?;
-            if pinned.material_miracle_charges > 0 || self.tracker.state().material_miracle_left > 0
-            {
-                for &(cond, _) in &craft_sim::MATERIAL_MIRACLE_DIST {
-                    flag |= cond.conditions_flag_bit();
-                }
-            }
-            return Some(flag);
-        }
-        if self.recipe_initialized {
-            self.tracker.effective_vision_conditions_flag()
-        } else {
-            None
-        }
     }
 
     #[allow(dead_code, clippy::too_many_arguments)]
@@ -1848,6 +1887,7 @@ impl LiveCopilotPipeline {
                     )
                 {
                     self.turn_gate = TurnGatePhase::Settled;
+                    self.post_gcd_settle = None;
                 }
             } else if tr.snapshot.phase == SessionPhase::Idle {
                 self.tracker.reset();
@@ -2254,9 +2294,8 @@ impl LiveCopilotPipeline {
 
         // 1b. Physics sanity preview for spec lookup & gate evaluation, preserving `raw_obs`
         //     so tracker only runs on confirmed transitions or initial lock.
-        let mut raw_obs = obs;
-        let mut condition_classification = condition_classification;
-        let mut obs = self
+        let raw_obs = obs;
+        let obs = self
             .tracker
             .sanitize_observation_with_step_alternatives(&raw_obs, step_alternatives);
 
@@ -2557,23 +2596,6 @@ impl LiveCopilotPipeline {
             forced_resolve = true;
         }
 
-        // 2b. Once recipe is locked, enforce ConditionsFlag candidate masking on condition classification
-        //     (so even frame 1 of a newly identified recipe benefits from exact flag masking).
-        if let Some(flag) = self.tracker.effective_vision_conditions_flag()
-            && let Some(ref cls) = condition_classification
-            && !cls.condition.is_observable_under_flag(flag)
-        {
-            let re_fused = vision::fuse_condition_signals_with_flag(
-                cls.orb,
-                cls.text.clone(),
-                None,
-                Some(flag),
-            );
-            raw_obs.condition = Some(re_fused.condition);
-            obs.condition = Some(re_fused.condition);
-            condition_classification = Some(re_fused);
-        }
-
         // 3. Explicit dual drive mode (GcdDriven when hotbar baseline_ready == true and not demoted; StepOnly otherwise).
         let mut drive_mode =
             if !self.gcd_demoted_for_session && hotbar_gcd.is_some_and(|g| g.baseline_ready) {
@@ -2595,10 +2617,10 @@ impl LiveCopilotPipeline {
                 )
             {
                 self.turn_gate = TurnGatePhase::Settled;
+                self.post_gcd_settle = None;
             }
         }
 
-        let prev_turn_gate = self.turn_gate;
         let gcd_active = hotbar_gcd.is_some_and(|g| g.gcd_active);
         let raw_signal_a = drive_mode == TrackingDriveMode::GcdDriven && gcd_active;
         if !raw_signal_a {
@@ -2647,12 +2669,15 @@ impl LiveCopilotPipeline {
         let mut missed_gcd_sync = false;
         let mut call_session_machine = false;
         let mut duty_changed = false;
+        let mut pending_step_only_suppress = false;
+        let mut step_only_badge_detail: Option<String> = None;
 
         match self.turn_gate {
             TurnGatePhase::Unlocked => {
                 // First valid open frame: lock initial `pending_state` and enter Settled.
                 should_ingest_tracker = true;
                 call_session_machine = true;
+                self.post_gcd_settle = None;
                 self.step_advance_streak = None;
                 self.settled_cond_divergence_streak = None;
                 self.settled_state_divergence_streak = None;
@@ -2677,6 +2702,7 @@ impl LiveCopilotPipeline {
                         );
                         self.gate_suppressed_until_clear = true;
                         self.need_gcd_baseline_reset = true;
+                        self.post_gcd_settle = None;
                         self.turn_gate = TurnGatePhase::Settled;
                         if self.casting_gate_timeout_count >= 2 && !self.gcd_demoted_for_session {
                             self.gcd_demoted_for_session = true;
@@ -2716,9 +2742,29 @@ impl LiveCopilotPipeline {
                         ));
                     }
                 } else {
-                    // GCD recovered to bright -> wait 1 confirmation frame for numbers/buffs to settle.
+                    // GCD recovered to bright -> enter PostGcdSettle (keep extinguished up to
+                    // SETTLE_WAIT_TIMEOUT_MS, require 2 consecutive identical core observations).
+                    // Hotbar is already bright: sample duty & specialist availability immediately.
                     self.turn_gate = TurnGatePhase::PostGcdSettle;
+                    let step_advanced = raw_step_eff > prev_state.step;
+                    let same_step_changed = raw_step_eff == prev_state.step
+                        && (is_terminal_obs || has_same_step_panel_change(&prev_state, &raw_obs));
+                    let quiet_sig = (step_advanced || same_step_changed)
+                        .then(|| (compute_core_panel_quiet_sig(raw_step_eff, &obs, &raw_obs), 1));
+                    self.post_gcd_settle = Some(PostGcdSettleState {
+                        entered_ms: ts_ms,
+                        quiet_sig,
+                    });
                     let _ = self.update_duty_availability_debounced(duty_steady_hand, false);
+                    if !is_terminal_obs
+                        && (self.tracker.spec().specialist || self.tracker.spec().job_level >= 100)
+                    {
+                        let _ = self.update_specialist_availability_debounced(
+                            hotbar_specialist,
+                            &raw_obs,
+                            &obs,
+                        );
+                    }
                     return Ok(self.build_frozen_payload(
                         backend_name,
                         window_title,
@@ -2743,42 +2789,125 @@ impl LiveCopilotPipeline {
                 }
             }
             TurnGatePhase::PostGcdSettle => {
-                self.specialist_debouncer.clear_streaks();
-                // 1 frame after GCD recovered to bright: check whether panel state actually changed.
+                let mut settle = self.post_gcd_settle.unwrap_or(PostGcdSettleState {
+                    entered_ms: ts_ms,
+                    quiet_sig: None,
+                });
                 let step_advanced = raw_step_eff > prev_state.step;
                 let same_step_changed = raw_step_eff == prev_state.step
                     && (is_terminal_obs || has_same_step_panel_change(&prev_state, &raw_obs));
+                let timed_out =
+                    ts_ms.saturating_sub(settle.entered_ms) >= SETTLE_WAIT_TIMEOUT_MS;
+                let mut wait_badge: Option<String> = None;
 
-                if step_advanced || same_step_changed {
-                    self.consecutive_missed_gcd_syncs = 0;
-                    if raw_step_eff == prev_state.step && !is_terminal_obs {
-                        // Lock progress/quality/durability on same-step 0-step actions.
-                        lock_same_step_pqd(&mut ingest_obs_for_tracker, &prev_state);
+                if raw_signal_a && !self.gate_suppressed_until_clear && !is_terminal_obs {
+                    self.post_gcd_settle = None;
+                    self.step_advance_streak = None;
+                    self.settled_cond_divergence_streak = None;
+                    self.settled_state_divergence_streak = None;
+                    self.recent_casting_ts_ms = Some(ts_ms);
+                    self.turn_gate = TurnGatePhase::Casting { since_ms: ts_ms };
+                    if step_advanced || same_step_changed {
+                        self.consecutive_missed_gcd_syncs = 0;
+                        if raw_step_eff == prev_state.step {
+                            lock_same_step_pqd(&mut ingest_obs_for_tracker, &prev_state);
+                        }
+                        should_ingest_tracker = true;
+                        is_transition = true;
+                        call_session_machine = true;
+                    } else {
+                        self.duty_availability_pending = None;
+                        self.duty_charge_value_pending = None;
+                        self.specialist_debouncer.clear_streaks();
+                        wait_badge = Some(
+                            hotbar_gcd
+                                .map(|g| {
+                                    format!("GCD 变暗 {}/{}", g.dimmed_slots, g.eligible_slots)
+                                })
+                                .unwrap_or_else(|| "GCD 冷却中".to_string()),
+                        );
                     }
-                    should_ingest_tracker = true;
-                    is_transition = true;
-                    call_session_machine = true;
+                } else if step_advanced || same_step_changed {
+                    let core_sig = compute_core_panel_quiet_sig(raw_step_eff, &obs, &raw_obs);
+                    let next_streak = match settle.quiet_sig {
+                        Some((prev_sig, n)) if prev_sig == core_sig => n.saturating_add(1),
+                        _ => 1,
+                    };
+                    settle.quiet_sig = Some((core_sig, next_streak));
+                    if is_terminal_obs || next_streak >= 2 || timed_out {
+                        self.consecutive_missed_gcd_syncs = 0;
+                        if raw_step_eff == prev_state.step && !is_terminal_obs {
+                            lock_same_step_pqd(&mut ingest_obs_for_tracker, &prev_state);
+                        }
+                        should_ingest_tracker = true;
+                        is_transition = true;
+                        call_session_machine = true;
+                        self.post_gcd_settle = None;
+                        self.step_advance_streak = None;
+                        self.settled_cond_divergence_streak = None;
+                        self.settled_state_divergence_streak = None;
+                        self.turn_gate = TurnGatePhase::Settled;
+                    } else {
+                        self.post_gcd_settle = Some(settle);
+                        wait_badge = Some("等待状态稳定…".to_string());
+                    }
                 } else {
-                    // No panel state change (misclicked non-crafting skill / cancelled): 0 writes!
-                    tracing::debug!(
-                        mode = "gcd_driven",
-                        step = prev_state.step,
-                        "PostGcdSettle: no panel state change after GCD recovery; returning to Settled with 0 writes"
-                    );
-                    duty_changed =
-                        self.update_duty_availability_debounced(duty_steady_hand, raw_signal_a);
+                    settle.quiet_sig = None;
+                    if !timed_out {
+                        self.post_gcd_settle = Some(settle);
+                        wait_badge = Some("GCD 恢复 · 等待结算稳定".to_string());
+                    } else {
+                        tracing::debug!(
+                            mode = "gcd_driven",
+                            step = prev_state.step,
+                            "PostGcdSettle: no panel state change within wait window; returning to Settled with 0 writes"
+                        );
+                        duty_changed =
+                            self.update_duty_availability_debounced(duty_steady_hand, false);
+                        self.post_gcd_settle = None;
+                        self.step_advance_streak = None;
+                        self.settled_cond_divergence_streak = None;
+                        self.settled_state_divergence_streak = None;
+                        self.turn_gate = TurnGatePhase::Settled;
+                    }
                 }
 
-                self.step_advance_streak = None;
-                self.settled_cond_divergence_streak = None;
-                self.settled_state_divergence_streak = None;
-                self.turn_gate =
-                    if raw_signal_a && !self.gate_suppressed_until_clear && !is_terminal_obs {
-                        self.recent_casting_ts_ms = Some(ts_ms);
-                        TurnGatePhase::Casting { since_ms: ts_ms }
-                    } else {
-                        TurnGatePhase::Settled
-                    };
+                if let Some(badge) = wait_badge {
+                    if self.turn_gate == TurnGatePhase::PostGcdSettle {
+                        let _ = self.update_duty_availability_debounced(duty_steady_hand, false);
+                        if !is_terminal_obs
+                            && (self.tracker.spec().specialist
+                                || self.tracker.spec().job_level >= 100)
+                        {
+                            let _ = self.update_specialist_availability_debounced(
+                                hotbar_specialist,
+                                &raw_obs,
+                                &obs,
+                            );
+                        }
+                    }
+                    return Ok(self.build_frozen_payload(
+                        backend_name,
+                        window_title,
+                        capture_ms,
+                        read_ms,
+                        frame_size,
+                        obs,
+                        condition_classification,
+                        synthesis_window_rect,
+                        synthesis_rois,
+                        duty_steady_hand,
+                        dat_reloaded,
+                        reloaded_snapshot,
+                        CastingTransitionDiag {
+                            is_casting_transition: true,
+                            badge_detail: Some(badge),
+                            drive_mode,
+                            gate_phase: self.turn_gate,
+                            missed_gcd_sync: false,
+                        },
+                    ));
+                }
             }
             TurnGatePhase::Settled => {
                 if drive_mode == TrackingDriveMode::GcdDriven
@@ -2787,6 +2916,7 @@ impl LiveCopilotPipeline {
                     && !is_terminal_obs
                     && !self.session_machine.has_pending_terminal()
                 {
+                    self.post_gcd_settle = None;
                     self.step_advance_streak = None;
                     self.settled_cond_divergence_streak = None;
                     self.settled_state_divergence_streak = None;
@@ -2825,8 +2955,6 @@ impl LiveCopilotPipeline {
                 if self.session_machine.has_pending_terminal() {
                     call_session_machine = true;
                     if !is_terminal_obs || reverted_from_pending_terminal {
-                        // False 1st terminal glitch reverted -> tracker already restored to pre-terminal
-                        // snapshot; clear partial streaks and let session_machine clear pending_terminal cleanly.
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
@@ -2844,16 +2972,13 @@ impl LiveCopilotPipeline {
                     };
                     if self.new_craft_open_streak >= need_frames {
                         self.new_craft_open_streak = 0;
+                        self.post_gcd_settle = None;
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
                         if self.session_machine.has_started()
                             || self.session_machine.has_pending_terminal()
                         {
-                            // Runtime already confirmed 2 consecutive `#1` opening frames:
-                            // finalize prior active craft cleanly now so session_machine starts
-                            // the new craft from `Idle -> Crafting(db_opened=false)` on this exact
-                            // frame (2 frames total instead of 2x2 double-debouncing).
                             let tr_disc = self.session_machine.step(
                                 SessionInput::Disconnect,
                                 ts_ms,
@@ -2903,15 +3028,34 @@ impl LiveCopilotPipeline {
                     };
 
                     if can_advance_step {
-                        // Subcase C: craft_step increased without GCD -> require 2 consecutive stable frames!
+                        // Subcase C: craft_step increased without GCD -> extinguish on frame 1,
+                        // commit after 2 consecutive identical core observations (or unified cap).
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
-                        let streak = match self.step_advance_streak {
-                            Some((prev_s, n)) if prev_s == raw_step_eff => n.saturating_add(1),
-                            _ => 1,
+                        let core_sig = compute_core_panel_quiet_sig(raw_step_eff, &obs, &raw_obs);
+                        let (first_seen_ms, streak) = match self.step_advance_streak {
+                            Some(prev) if prev.step == raw_step_eff => {
+                                let next_streak = if prev.quiet_sig == core_sig {
+                                    prev.streak.saturating_add(1)
+                                } else {
+                                    1
+                                };
+                                (prev.first_seen_ms, next_streak)
+                            }
+                            _ => (ts_ms, 1),
                         };
-                        self.step_advance_streak = Some((raw_step_eff, streak));
-                        if streak >= 2 {
+                        let timed_out = ts_ms.saturating_sub(first_seen_ms)
+                            >= SETTLE_WAIT_TIMEOUT_MS
+                            && self
+                                .step_advance_streak
+                                .is_some_and(|prev| prev.step == raw_step_eff);
+                        self.step_advance_streak = Some(StepAdvancePending {
+                            step: raw_step_eff,
+                            first_seen_ms,
+                            quiet_sig: core_sig,
+                            streak,
+                        });
+                        if is_terminal_obs || streak >= 2 || timed_out {
                             self.step_advance_streak = None;
                             if drive_mode == TrackingDriveMode::GcdDriven {
                                 missed_gcd_sync = true;
@@ -2944,11 +3088,12 @@ impl LiveCopilotPipeline {
                             should_ingest_tracker = true;
                             is_transition = true;
                             call_session_machine = true;
+                        } else {
+                            pending_step_only_suppress = true;
+                            step_only_badge_detail = Some("等待状态稳定…".to_string());
                         }
                     } else {
-                        // Subcase D: raw_step_eff <= prev_state.step (or raw_obs.step is None/clamped).
-                        // Stay strictly frozen on 1-frame idle jitter (0 tracker mutation, 0 DB writes, 0 re-solves),
-                        // but break split-brain after 2 consecutive confirming frames of live divergence!
+                        // Subcase D: same-step divergence check.
                         self.step_advance_streak = None;
 
                         let diverged_cond = obs.condition.filter(|&c| c != prev_state.condition);
@@ -2984,7 +3129,6 @@ impl LiveCopilotPipeline {
                         if cond_confirmed || state_confirmed {
                             self.settled_cond_divergence_streak = None;
                             self.settled_state_divergence_streak = None;
-                            // Clamp step to prev_state.step so dropped/split raw step OCR cannot corrupt step.
                             ingest_obs_for_tracker.step = Some(prev_state.step);
                             if let Some(c) = ingest_obs_for_tracker.cp
                                 && ((prev_state.cp >= 200 && (c.current as u16) < 80)
@@ -3007,6 +3151,14 @@ impl LiveCopilotPipeline {
                             should_ingest_tracker = true;
                             call_session_machine = true;
                         } else {
+                            let step_only_panel_moved = diverged_cond.is_some()
+                                || state_div.is_some_and(|(sig, pqd_moved)| {
+                                    pqd_moved || sig.inner_quiet.is_some() || sig.buff_sig != 0
+                                });
+                            if drive_mode == TrackingDriveMode::StepOnly && step_only_panel_moved {
+                                pending_step_only_suppress = true;
+                                step_only_badge_detail = Some("等待状态稳定…".to_string());
+                            }
                             duty_changed = self
                                 .update_duty_availability_debounced(duty_steady_hand, raw_signal_a);
                             if self.session_machine.phase() == SessionPhase::Suspended
@@ -3068,6 +3220,7 @@ impl LiveCopilotPipeline {
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
         let craft_step_restarted = self.tracker.state().step < prev_state.step;
         if craft_step_restarted {
+            self.post_gcd_settle = None;
             self.clear_recipe_disambiguation();
             self.locked_recipe_lookup = None;
             self.init_cosmic_duty_budget_for_current_spec(
@@ -3082,13 +3235,14 @@ impl LiveCopilotPipeline {
             state_changed = true;
         }
 
-        // 4b. Hotbar availability (CarefulObservation / HeartAndSoul / QuickInnovation / TrainedPerfection):
-        //     strictly sampled ONLY while window_open && Settled && !gcd_active && non-terminal
-        //     && (spec.specialist || spec.job_level >= 100).
+        // 4b. Hotbar availability: sample immediately whenever hotbar is bright (!gcd_active)
+        //     in Settled or PostGcdSettle (no wasted 1-frame wait on `prev_turn_gate == Settled`).
         let allow_specialist_sample = !session_reset_this_frame
             && !craft_step_restarted
-            && prev_turn_gate == TurnGatePhase::Settled
-            && self.turn_gate == TurnGatePhase::Settled
+            && matches!(
+                self.turn_gate,
+                TurnGatePhase::Settled | TurnGatePhase::PostGcdSettle
+            )
             && !gcd_active
             && !is_terminal_obs
             && !is_terminal_state
@@ -3372,9 +3526,18 @@ impl LiveCopilotPipeline {
         };
         let cfg_changed = self.last_solve_cfg_sig != Some(cfg_sig);
 
+        let casting_reentered_after_commit = matches!(self.turn_gate, TurnGatePhase::Casting { .. });
+        if casting_reentered_after_commit {
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+        }
+        let suppress_solve_and_highlight =
+            pending_step_only_suppress || casting_reentered_after_commit;
+
         let mut solved_this_frame = false;
         let mut solve_err: Option<String> = None;
         if !is_terminal_state
+            && !suppress_solve_and_highlight
             && (state_changed || self.cached_solve.is_none() || cfg_changed || forced_resolve)
         {
             let raw_state_copy = *self.tracker.state();
@@ -3566,6 +3729,18 @@ impl LiveCopilotPipeline {
             self.apply_cosmic_mission_finalized_ops(&persist_ops, ts_ms);
         }
 
+        let final_badge_detail = if casting_reentered_after_commit {
+            Some(
+                hotbar_gcd
+                    .map(|g| format!("GCD 变暗 {}/{}", g.dimmed_slots, g.eligible_slots))
+                    .unwrap_or_else(|| "GCD 冷却中".to_string()),
+            )
+        } else if pending_step_only_suppress {
+            step_only_badge_detail
+        } else {
+            None
+        };
+
         Ok(RuntimeSamplePayload {
             backend_name: backend_name.to_string(),
             window_title: window_title.to_string(),
@@ -3595,8 +3770,8 @@ impl LiveCopilotPipeline {
             solve_output: self.cached_solve.clone(),
             solve_step: self.cached_solve_step,
             casting_transition: CastingTransitionDiag {
-                is_casting_transition: false,
-                badge_detail: None,
+                is_casting_transition: suppress_solve_and_highlight,
+                badge_detail: final_badge_detail,
                 drive_mode,
                 gate_phase: self.turn_gate,
                 missed_gcd_sync,
@@ -4133,6 +4308,59 @@ impl LiveCopilotPipeline {
             self.reset_solver_search_cache();
         }
         changed
+    }
+}
+
+fn compute_core_buff_sig(obs: &SynthesisObservation) -> u64 {
+    let Some(ref b) = obs.observed_buffs else {
+        return 0;
+    };
+    if b.is_high_confidence() {
+        (1u64 << 62)
+            | u64::from(b.inner_quiet.min(10) & 0xF)
+            | (u64::from(b.heart_and_soul_active) << 4)
+            | (u64::from(b.trained_perfection_active) << 5)
+            | (u64::from(b.expedience) << 6)
+            | (u64::from(b.material_miracle > 0) << 7)
+            | (u64::from(b.innovation & 0xF) << 8)
+            | (u64::from(b.veneration & 0xF) << 12)
+            | (u64::from(b.waste_not & 0xF) << 16)
+            | (u64::from(b.manipulation & 0xF) << 20)
+            | (u64::from(b.great_strides & 0xF) << 24)
+            | (u64::from(b.muscle_memory & 0xF) << 28)
+            | (u64::from(b.final_appraisal & 0xF) << 32)
+            | (u64::from(b.cosmic_steady_hand.min(5) & 0xF) << 36)
+    } else {
+        let mut sig = 0u64;
+        for s in &b.slots {
+            if s.name_score >= 0.55 {
+                let bit = (s.kind as u8).min(15);
+                sig ^= (u64::from(s.value.unwrap_or(1)) + 1).rotate_left(u32::from(bit) * 4);
+            }
+        }
+        sig
+    }
+}
+
+fn compute_core_panel_quiet_sig(
+    step: u16,
+    obs: &SynthesisObservation,
+    raw_obs: &SynthesisObservation,
+) -> CorePanelQuietSig {
+    CorePanelQuietSig {
+        step,
+        progress: obs.progress.map(|p| p.current),
+        quality: obs.quality.map(|q| q.current),
+        durability: raw_obs
+            .durability
+            .or(obs.durability)
+            .map(|d| d.current.min(u32::from(u16::MAX)) as u16),
+        cp: raw_obs
+            .cp
+            .or(obs.cp)
+            .map(|c| c.current.min(u32::from(u16::MAX)) as u16),
+        condition: obs.condition,
+        buff_sig: compute_core_buff_sig(obs),
     }
 }
 
@@ -5211,7 +5439,6 @@ fn run_worker_loop(
         // 4. Vision readers: derive shared L1 1-bit text polarity once from FFXIV.cfg,
         //    then run Synthesis window + Hotbar GCD (no per-frame `_Exp` OCR).
         let text_polarity = TextPolarity::from_cfg_optional(&snap.cfg);
-        reader.conditions_flag = pipeline.active_vision_conditions_flag(cfg.pinned_spec.as_ref());
         let mut read_out = reader.read_frame_with_scale(
             &captured.image,
             snap,
@@ -5282,7 +5509,6 @@ fn run_worker_loop(
             |s| s.specialist || s.job_level >= 100,
         ) || pipeline.is_hotbar_availability_enabled();
         let hotbar_specialist = if read_out.observation.window_open
-            && pipeline.turn_gate() == TurnGatePhase::Settled
             && !gcd_active
             && !pipeline.is_terminal_state()
             && availability_polling_enabled
@@ -5568,6 +5794,7 @@ fn run_worker_loop(
             false
         };
 
+        let mut burst_poll = false;
         match pipeline.ingest_sample_with_full_observations_and_craft_log(
             captured.backend_name.as_ref(),
             win_title,
@@ -5656,6 +5883,7 @@ fn run_worker_loop(
                     api.publish_state(api_snap, ended);
                 }
 
+                burst_poll = should_burst_poll(synthesis_window_open, &payload.casting_transition);
                 if !send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Sampled(Box::new(payload))) {
                     break;
                 }
@@ -5668,10 +5896,11 @@ fn run_worker_loop(
         let fast_poll_for_wks_board = cfg.experimental_cosmic_mission_mode
             && !synthesis_window_open
             && (wks_board_detected_open || pipeline.is_cosmic_mission_board_tracking_active());
-        let poll_ms = compute_worker_poll_interval_ms(
+        let poll_ms = compute_worker_poll_interval_ms_with_burst(
             true,
             true,
             synthesis_window_open || fast_poll_for_wks_board,
+            burst_poll,
         );
         wake.sleep_interruptible(poll_ms);
     }
@@ -6296,8 +6525,9 @@ mod specialist_availability_tests {
             assert!(p.tracked_state.buffs.heart_and_soul_available);
             assert!(p.tracked_state.buffs.quick_innovation_available);
         }
-        // Recover from Casting -> PostGcdSettle (1 frame), then PostGcdSettle -> Settled (1 frame):
-        // even with dimmed icons, neither frame may commit!
+        // Recover from Casting -> PostGcdSettle: within the 500ms wait cap, 2 dimmed frames
+        // still cannot commit (< 3), and after >= 500ms with bright hotbar & no panel change
+        // PostGcdSettle returns cleanly to Settled with full charges preserved!
         for i in 0..2u64 {
             let reading = det.observe_frame(&all_dim_img, None, Some(1.0), false);
             let p = pipeline
@@ -6324,11 +6554,38 @@ mod specialist_availability_tests {
                     None,
                 )
                 .expect("post-gcd settle");
+            assert_eq!(pipeline.turn_gate(), TurnGatePhase::PostGcdSettle);
             assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
             assert!(p.tracked_state.buffs.heart_and_soul_available);
             assert!(p.tracked_state.buffs.quick_innovation_available);
         }
+        let bright_recover = det.observe_frame(&bright_img, None, Some(1.0), false);
+        let p_settled = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                Some(bright_recover),
+                1.0,
+                1.0,
+                (260, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                false,
+                None,
+                &cfg,
+                None,
+                3_960,
+                None,
+            )
+            .expect("post-gcd settle timeout to Settled");
         assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+        assert_eq!(p_settled.tracked_state.buffs.careful_observation_charges, 3);
 
         // 3. Now back in Settled: because GCD cleared prior streaks, 1st & 2nd dim frames keep
         //    charges == 3; 3rd consecutive dim frame zeroes charges & immediately re-solves!
@@ -6952,9 +7209,36 @@ mod specialist_availability_tests {
                     None,
                 )
                 .expect("post-gcd settle");
+            assert_eq!(pipeline.turn_gate(), TurnGatePhase::PostGcdSettle);
             assert!(p.tracked_state.buffs.trained_perfection_available);
         }
+        let r_bright_recover = det.observe_frame(&bright_img, None, Some(1.0), false);
+        let p_tp_settled = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                Some(r_bright_recover),
+                1.0,
+                1.0,
+                (120, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                false,
+                None,
+                &cfg,
+                None,
+                2_560,
+                None,
+            )
+            .expect("post-gcd settle timeout");
         assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+        assert!(p_tp_settled.tracked_state.buffs.trained_perfection_available);
 
         // 2. 3 consecutive Settled Disabled frames disable TrainedPerfection on frame 3 & re-solve
         for i in 0..3u64 {
@@ -6979,7 +7263,7 @@ mod specialist_availability_tests {
                     None,
                     &cfg,
                     None,
-                    2_600 + i * 220,
+                    2_800 + i * 220,
                     None,
                 )
                 .expect("settled tp dim");
@@ -9472,3 +9756,323 @@ mod specialist_availability_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod publish_gating_tests {
+    use super::*;
+    use std::cell::Cell;
+    use vision::{ObservedCraftingBuffs, SpecialistActionAvailability, ValuePair};
+
+    fn mk_cfg(spec: ExpertRecipeSpec, specialist: bool) -> SharedWorkerConfig {
+        let mut profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 680,
+            manipulation: true,
+            heart_and_soul: specialist,
+            quick_innovation: specialist,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        profile.set_specialist(specialist);
+        SharedWorkerConfig {
+            job: DoHJob::Crp,
+            profile,
+            pinned_spec: Some(spec),
+            speed_preference: SpeedPreferenceMode::Manual(0.5),
+            collectible_goal_mode: CollectibleGoalMode::default(),
+            cosmic_duty_limit_enabled: false,
+            cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 1,
+            local_api: None,
+        }
+    }
+
+    fn gcd(active: bool) -> HotbarGcdReading {
+        HotbarGcdReading {
+            gcd_active: active,
+            dimmed_slots: if active { 6 } else { 0 },
+            eligible_slots: 8,
+            dimmed_ratio: if active { 0.75 } else { 0.0 },
+            median_v_ratio: if active { 0.50 } else { 1.0 },
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        }
+    }
+
+    fn mk_obs(
+        spec: &ExpertRecipeSpec,
+        step: u16,
+        prog: u32,
+        dur: u16,
+        cp: u16,
+        cond: CraftCondition,
+        buffs: ObservedCraftingBuffs,
+    ) -> SynthesisObservation {
+        SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(u32::from(dur), u32::from(spec.max_durability))),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(u32::from(cp), u32::from(spec.max_cp))),
+            condition: Some(cond),
+            crafter_level: Some(100),
+            observed_buffs: Some(buffs),
+            confidence: 0.96,
+        }
+    }
+
+    fn feed(
+        pl: &mut LiveCopilotPipeline,
+        cfg: &SharedWorkerConfig,
+        obs: SynthesisObservation,
+        hotbar_gcd: Option<HotbarGcdReading>,
+        hotbar_specialist: Option<HotbarSpecialistReading>,
+        ts_ms: u64,
+        on_solve: Option<&dyn Fn(u16)>,
+    ) -> RuntimeSamplePayload {
+        pl.ingest_sample_with_duty_specialist_and_step_alternatives(
+            "mock",
+            "FFXIV",
+            obs,
+            &[],
+            None,
+            hotbar_gcd,
+            None,
+            hotbar_specialist,
+            1.0,
+            1.0,
+            (1920, 1080),
+            None,
+            SynthesisWindowRois::default(),
+            Some(true),
+            false,
+            None,
+            cfg,
+            None,
+            ts_ms,
+            on_solve,
+        )
+        .expect("ingest")
+    }
+
+    #[test]
+    fn post_gcd_wait_cap_prevents_relighting_old_a_and_restores_on_timeout() {
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.max_cp = 680;
+        let cfg = mk_cfg(spec.clone(), false);
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        let empty = ObservedCraftingBuffs::confirmed_empty();
+        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+
+        let p0 = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
+        assert!(!p0.casting_transition.is_casting_transition);
+        assert!(!should_burst_poll(true, &p0.casting_transition));
+
+        // Slow settlement: stays extinguished inside 500ms cap, burst-polls at 90ms, never re-lights old A
+        let p_cast = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(true)), None, 1_300, None);
+        assert!(p_cast.casting_transition.is_casting_transition);
+        assert!(!should_burst_poll(true, &p_cast.casting_transition)); // Casting uses 220ms
+        for ts in [2_000u64, 2_090, 2_270] {
+            let pw = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, ts, None);
+            assert_eq!(pw.casting_transition.gate_phase, TurnGatePhase::PostGcdSettle);
+            assert!(pw.casting_transition.is_casting_transition);
+            assert!(should_burst_poll(true, &pw.casting_transition));
+            assert!(pw.persist_ops.is_empty());
+        }
+
+        // Panel refreshes at +360ms (< 500ms) -> 2 consecutive quiet frames commit & light B once
+        let obs2 = mk_obs(
+            &spec,
+            2,
+            1_200,
+            spec.max_durability - 10,
+            674,
+            CraftCondition::Good,
+            ObservedCraftingBuffs {
+                muscle_memory: 5,
+                confidence: 0.98,
+                ..Default::default()
+            },
+        );
+        let p2a = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 2_360, None);
+        assert!(p2a.casting_transition.is_casting_transition);
+        let p2b = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 2_450, None);
+        assert!(!p2b.casting_transition.is_casting_transition);
+        assert!(!should_burst_poll(true, &p2b.casting_transition));
+        assert_eq!(p2b.tracked_state.step, 2);
+        let top1_s2 = p2b.solve_output.as_ref().expect("solved").recommendations[0].action;
+
+        // Misclick non-crafting skill: >= 500ms unchanged -> restores Ready with 0 re-solves & 0 DB writes
+        let _ = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(true)), None, 3_000, None);
+        let pw1 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 3_500, None);
+        assert!(pw1.casting_transition.is_casting_transition);
+        let pw2 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 3_910, None);
+        assert!(pw2.casting_transition.is_casting_transition);
+        let solves = Cell::new(0usize);
+        let cb = |_: u16| solves.set(solves.get() + 1);
+        let p_res = feed(&mut pl, &cfg, obs2, Some(gcd(false)), None, 4_000, Some(&cb));
+        assert_eq!(p_res.casting_transition.gate_phase, TurnGatePhase::Settled);
+        assert!(!p_res.casting_transition.is_casting_transition);
+        assert!(!should_burst_poll(true, &p_res.casting_transition));
+        assert!(p_res.persist_ops.is_empty());
+        assert_eq!(solves.get(), 0);
+        assert_eq!(p_res.solve_output.as_ref().expect("cached").recommendations[0].action, top1_s2);
+    }
+
+    #[test]
+    fn semi_settled_waits_two_quiet_frames_and_500ms_cap_releases_oscillation() {
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.max_cp = 680;
+        let cfg = mk_cfg(spec.clone(), false);
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        let empty = ObservedCraftingBuffs::confirmed_empty();
+        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
+        let _ = feed(&mut pl, &cfg, obs1, Some(gcd(true)), None, 1_300, None);
+
+        let solves = Cell::new(0usize);
+        let cb = |_: u16| solves.set(solves.get() + 1);
+        // Frame 1: step=2 updated, CP/orb/buff still stale (semi-settled)
+        let obs_half = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 680, CraftCondition::Normal, empty);
+        let ph = feed(&mut pl, &cfg, obs_half, Some(gcd(false)), None, 2_000, Some(&cb));
+        assert!(ph.casting_transition.is_casting_transition);
+        assert_eq!(solves.get(), 0);
+        // Frame 2: CP/orb/buff finish updating -> quiet streak resets to 1, still extinguished
+        let obs_full = mk_obs(
+            &spec,
+            2,
+            1_200,
+            spec.max_durability - 10,
+            674,
+            CraftCondition::Good,
+            ObservedCraftingBuffs {
+                muscle_memory: 5,
+                confidence: 0.98,
+                ..Default::default()
+            },
+        );
+        let pf1 = feed(&mut pl, &cfg, obs_full.clone(), Some(gcd(false)), None, 2_090, Some(&cb));
+        assert!(pf1.casting_transition.is_casting_transition);
+        assert_eq!(solves.get(), 0);
+        // Frame 3: 2nd identical frame -> commits & solves ONCE with full state
+        let pf2 = feed(&mut pl, &cfg, obs_full.clone(), Some(gcd(false)), None, 2_180, Some(&cb));
+        assert!(!pf2.casting_transition.is_casting_transition);
+        assert_eq!(solves.get(), 1);
+        assert_eq!(pf2.tracked_state.condition, CraftCondition::Good);
+        assert_eq!(pf2.tracked_state.cp, 674);
+
+        // Oscillating orb releases cleanly at 500ms cap
+        let _ = feed(&mut pl, &cfg, obs_full, Some(gcd(true)), None, 3_000, None);
+        let mut released_ms = None;
+        for i in 0..8u64 {
+            let cond = if i % 2 == 0 { CraftCondition::Normal } else { CraftCondition::Good };
+            let obs_osc = mk_obs(
+                &spec,
+                3,
+                1_200,
+                spec.max_durability - 10,
+                656,
+                cond,
+                ObservedCraftingBuffs {
+                    muscle_memory: 4,
+                    veneration: 4,
+                    confidence: 0.98,
+                    ..Default::default()
+                },
+            );
+            let ts = 3_500 + i * 90;
+            let p = feed(&mut pl, &cfg, obs_osc, Some(gcd(false)), None, ts, None);
+            if !p.casting_transition.is_casting_transition {
+                released_ms = Some(ts - 3_500);
+                break;
+            }
+        }
+        assert!(released_ms.is_some_and(|e| (500..=540).contains(&e)));
+    }
+
+    #[test]
+    fn specialist_samples_in_post_gcd_settle_without_wasted_frame_and_step_only_recovers_noise() {
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.max_cp = 680;
+        spec.specialist = true;
+        let cfg = mk_cfg(spec.clone(), true);
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        let empty = ObservedCraftingBuffs::confirmed_empty();
+        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+
+        let mk_avail = |action: ExpertAction, state: IconAvailabilityState| SpecialistActionAvailability {
+            action,
+            state,
+            visible_slots: u8::from(state != IconAvailabilityState::Unknown),
+            occluded_slots: 0,
+            bright_slots: u8::from(state == IconAvailabilityState::Bright),
+            disabled_slots: u8::from(state == IconAvailabilityState::Disabled),
+            learned_baseline_slots: 0,
+            v_ratio: Some(0.5),
+            chroma_ratio: Some(0.5),
+            state_gain: Some(0.5),
+            veil_alpha: Some(0.0),
+            confidence: 0.95,
+        };
+        let co_dim = HotbarSpecialistReading {
+            careful_observation: mk_avail(ExpertAction::CarefulObservation, IconAvailabilityState::Disabled),
+            heart_and_soul: mk_avail(ExpertAction::HeartAndSoul, IconAvailabilityState::Unknown),
+            quick_innovation: mk_avail(ExpertAction::QuickInnovation, IconAvailabilityState::Unknown),
+            trained_perfection: mk_avail(ExpertAction::TrainedPerfection, IconAvailabilityState::Unknown),
+            gcd_suppressed: false,
+            elapsed_ms: 0.3,
+        };
+
+        // Opening + Casting -> 3 consecutive bright-GCD dim frames (starting right in PostGcdSettle!)
+        // commit CarefulObservation=0 on the 3rd frame without wasting an extra Settled frame.
+        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
+        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(true)), None, 1_300, None);
+        let obs2 = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 674, CraftCondition::Normal, empty.clone());
+        let p_g1 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), Some(co_dim), 1_600, None);
+        assert_eq!(p_g1.tracked_state.buffs.careful_observation_charges, 3);
+        let p_g2 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), Some(co_dim), 1_690, None);
+        assert_eq!(p_g2.tracked_state.buffs.careful_observation_charges, 3);
+        let p_g3 = feed(&mut pl, &cfg, obs2, Some(gcd(false)), Some(co_dim), 1_910, None);
+        assert_eq!(p_g3.tracked_state.buffs.careful_observation_charges, 0);
+
+        // StepOnly: 1st-frame change extinguishes & bursts 90ms; noise fallback restores Ready with 0 re-solves
+        let mut pl_so = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        let ps0 = feed(&mut pl_so, &cfg, obs1.clone(), None, None, 1_000, None);
+        assert!(!ps0.casting_transition.is_casting_transition);
+        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &ps0.casting_transition)), 220);
+
+        let solves = Cell::new(0usize);
+        let cb = |_: u16| solves.set(solves.get() + 1);
+        let obs_glitch = mk_obs(&spec, 2, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+        let pg1 = feed(&mut pl_so, &cfg, obs_glitch, None, None, 1_220, Some(&cb));
+        assert!(pg1.casting_transition.is_casting_transition);
+        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &pg1.casting_transition)), 90);
+        let pg2 = feed(&mut pl_so, &cfg, obs1.clone(), None, None, 1_310, Some(&cb));
+        assert!(!pg2.casting_transition.is_casting_transition);
+        assert_eq!(solves.get(), 0);
+        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &pg2.casting_transition)), 220);
+
+        // StepOnly genuine 2-frame step advance extinguishes on frame 1, solves once on frame 2
+        let obs_s2 = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 674, CraftCondition::Good, empty);
+        let pr1 = feed(&mut pl_so, &cfg, obs_s2.clone(), None, None, 2_000, Some(&cb));
+        assert!(pr1.casting_transition.is_casting_transition);
+        assert!(should_burst_poll(true, &pr1.casting_transition));
+        let pr2 = feed(&mut pl_so, &cfg, obs_s2, None, None, 2_090, Some(&cb));
+        assert!(!pr2.casting_transition.is_casting_transition);
+        assert!(!should_burst_poll(true, &pr2.casting_transition));
+        assert_eq!(solves.get(), 1);
+    }
+}
+

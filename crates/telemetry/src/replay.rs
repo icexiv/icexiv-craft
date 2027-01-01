@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vision::{
     ConditionClassification, ConditionTextAnalysis, HotbarGcdReading, ObservedCraftingBuffs,
-    OrbHsvStats, SynthesisLayoutKind, SynthesisObservation, ValuePair,
+    SynthesisLayoutKind, SynthesisObservation, ValuePair,
 };
 
 /// 结构化轨迹日志 JSONL Schema 版本号
@@ -147,8 +147,6 @@ pub struct TelemetryTextMatchDiag {
     pub estimated_char_count: u8,
     pub block_count: u8,
     pub aspect_ratio: f32,
-    pub char_count_confidence: f32,
-    pub used_template_matching: bool,
     pub top_label: Option<String>,
     pub top_condition: Option<CraftCondition>,
     pub top_score: Option<f32>,
@@ -164,11 +162,9 @@ impl TelemetryTextMatchDiag {
             estimated_char_count: text.estimated_char_count,
             block_count: text.block_count,
             aspect_ratio: text.aspect_ratio,
-            char_count_confidence: text.char_count_confidence,
-            used_template_matching: text.used_template_matching,
-            top_label: text.top_candidate.as_ref().map(|c| c.label.clone()),
-            top_condition: text.top_candidate.as_ref().map(|c| c.condition),
-            top_score: text.top_candidate.as_ref().map(|c| c.score),
+            top_label: Some(text.top_candidate.label.clone()),
+            top_condition: Some(text.top_candidate.condition),
+            top_score: Some(text.top_candidate.score),
             second_label: text.second_candidate.as_ref().map(|c| c.label.clone()),
             second_score: text.second_candidate.as_ref().map(|c| c.score),
             summary: diag.diagnostic_summary(),
@@ -185,7 +181,6 @@ pub struct TelemetryObservation {
     pub cp: Option<ValuePair>,
     pub condition: Option<CraftCondition>,
     pub condition_confidence: Option<f32>,
-    pub orb_hsv: Option<OrbHsvStats>,
     pub text_match_diag: Option<TelemetryTextMatchDiag>,
     pub observed_buffs: Option<ObservedCraftingBuffs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,7 +208,6 @@ impl TelemetryObservation {
             cp: obs.cp,
             condition: obs.condition,
             condition_confidence: cond_diag.map(|d| d.confidence).or(Some(obs.confidence)),
-            orb_hsv: cond_diag.map(|d| d.orb.stats),
             text_match_diag: cond_diag.and_then(TelemetryTextMatchDiag::from_classification),
             observed_buffs: obs.observed_buffs.clone(),
             hotbar_gcd,

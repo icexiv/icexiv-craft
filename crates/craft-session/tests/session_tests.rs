@@ -351,7 +351,6 @@ fn tracker_buff_sync_robust_transition_and_zero_step_specialist_consumption() {
     prof.set_specialist(true);
     let spec = damaged_waterway_component_preset(&prof);
     let mut tracker = ExpertStateTracker::new(spec.clone());
-    assert_eq!(tracker.effective_vision_conditions_flag(), Some(1523));
 
     let obs_step1 = SynthesisObservation {
         window_open: true,

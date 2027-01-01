@@ -1369,20 +1369,6 @@ impl ExpertStateTracker {
             || self.state.material_miracle_charges != prev_state.material_miracle_charges
     }
 
-    /// 返回适用于视觉层 `ConditionsFlag` 候选掩码过滤的有效位掩码。
-    ///
-    /// 若配方具备宇宙探索「奇迹之材」充能或当前正处于奇迹之材生效期，自动并入 6 种奇迹状态位，
-    /// 避免在稀疏宇宙配方（如 `1363` 不含大进展）中误屏蔽奇迹之材生成的合法球色。
-    pub fn effective_vision_conditions_flag(&self) -> Option<u16> {
-        let mut flag = self.spec.conditions.source_flag?;
-        if self.spec.material_miracle_charges > 0 || self.state.material_miracle_left > 0 {
-            for &(cond, _) in &craft_sim::MATERIAL_MIRACLE_DIST {
-                flag |= cond.conditions_flag_bit();
-            }
-        }
-        Some(flag)
-    }
-
     fn snap_observed_fields(
         &mut self,
         obs: &SynthesisObservation,

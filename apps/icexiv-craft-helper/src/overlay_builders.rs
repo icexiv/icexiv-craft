@@ -2525,7 +2525,15 @@ pub fn build_custom_rect_scene(name: &str, rect: PixelRect, color: Color) -> Ove
 }
 
 fn push_key_reading_box(scene: &mut OverlayScene, rect: PixelRect, label: &str, color: Color) {
-    push_key_reading_box_with_label_y(scene, rect, label, color, (rect.y - 16.0).max(2.0));
+    // 标签胶囊高度约 18~24px（含内边距与描边），留出足够上移间隙避免压住 condition_text 等框顶边
+    let label_offset = (rect.height * 0.72).clamp(20.0, 26.0);
+    push_key_reading_box_with_label_y(
+        scene,
+        rect,
+        label,
+        color,
+        (rect.y - label_offset).max(2.0),
+    );
 }
 
 fn push_key_reading_box_below(

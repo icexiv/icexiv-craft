@@ -11,8 +11,7 @@ use crate::calibration::{
     AnchorPrior, ParameterWidgetRois, SynthesisWindowRois, WindowCalibration,
 };
 use crate::condition::{
-    ConditionClassification, ConditionTextHint, OrbClassification,
-    classify_condition_joint_with_flag_and_polarity,
+    ConditionClassification, ConditionTextHint, classify_condition_text_with_polarity,
 };
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, FractionReadResult, UintReadResult, binarize_roi,
@@ -82,11 +81,10 @@ struct IdentityEvidence {
     negative_margin: f32,
 }
 
-/// 单帧视觉读取的详细诊断结果（除 `SynthesisObservation` 外包含状态球/文字联合分类详情、自动重定位偏移与耗时）
+/// 单帧视觉读取的详细诊断结果（除 `SynthesisObservation` 外包含状态文字分类详情、自动重定位偏移与耗时）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameReadOutput {
     pub observation: SynthesisObservation,
-    pub orb_classification: Option<OrbClassification>,
     pub condition_classification: Option<ConditionClassification>,
     pub elapsed_ms: f32,
     /// 自动重定位/水平分割线 1px 精对准锁定的实时偏移 `(live_dx, live_dy)`（相对 `ADDON.DAT` 先验框像素坐标）
@@ -209,8 +207,6 @@ pub struct SynthesisFrameReader {
     pub parameter_rois: ParameterWidgetRois,
     /// 可选已知最大 CP（用于填充 `ValuePair::max`，未指定时用 CP 进度条比例估算或设为 current）
     pub known_max_cp: Option<u32>,
-    /// 可选当前活动配方的有效 `ConditionsFlag`（用于候选状态掩码过滤；`None` 时开放全部 11 种状态）
-    pub conditions_flag: Option<u16>,
     /// 可选 1-bit L1 面板文字极性提示（`AutoBlind` 时全盲兼容全部 8 主题；显式或从 `FFXIV.cfg` 透传时启用 `P6` 描边裁切）
     pub text_polarity: TextPolarity,
     /// 先验框读不到制作窗时，是否启用整帧轻量化自动重定位（默认开启）
@@ -227,7 +223,6 @@ impl Default for SynthesisFrameReader {
             synthesis_rois: SynthesisWindowRois::default(),
             parameter_rois: ParameterWidgetRois::default(),
             known_max_cp: None,
-            conditions_flag: None,
             text_polarity: TextPolarity::AutoBlind,
             auto_relocate: true,
             relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
@@ -243,7 +238,6 @@ impl Clone for SynthesisFrameReader {
             synthesis_rois: self.synthesis_rois,
             parameter_rois: self.parameter_rois,
             known_max_cp: self.known_max_cp,
-            conditions_flag: self.conditions_flag,
             text_polarity: self.text_polarity,
             auto_relocate: self.auto_relocate,
             relocate_cooldown: self.relocate_cooldown,
@@ -255,11 +249,6 @@ impl Clone for SynthesisFrameReader {
 impl SynthesisFrameReader {
     pub fn with_max_cp(mut self, max_cp: u32) -> Self {
         self.known_max_cp = Some(max_cp);
-        self
-    }
-
-    pub fn with_conditions_flag(mut self, flag: Option<u16>) -> Self {
-        self.conditions_flag = flag;
         self
     }
 
@@ -450,7 +439,6 @@ impl SynthesisFrameReader {
             ),
             None => FrameReadOutput {
                 observation: SynthesisObservation::default(),
-                orb_classification: None,
                 condition_classification: None,
                 elapsed_ms: 0.0,
                 relocation_offset: (0.0, 0.0),
@@ -633,7 +621,6 @@ impl SynthesisFrameReader {
                 cp: cp_read.map(|(v, _)| v),
                 ..SynthesisObservation::default()
             },
-            orb_classification: None,
             condition_classification: None,
             elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
             relocation_offset: (0.0, 0.0),
@@ -821,20 +808,11 @@ impl SynthesisFrameReader {
     ) -> FrameReadOutput {
         let (fw, fh) = frame.dimensions();
 
-        // 状态球不透明内芯 + L1 状态文字（字数/宽长比 + 封闭词表模板）联合分类
-        let orb_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_orb, fw, fh);
+        // 纯原生 ChnAXIS 状态文字封闭词表匹配（无字库或低于 ZNCC 门槛时 fail-closed 返回 None）
         let text_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_text, fw, fh);
-        let text_crop = crop_rect(frame, text_rect);
-        let cond_cls = crop_rect(frame, orb_rect).map(|orb_crop| {
-            classify_condition_joint_with_flag_and_polarity(
-                &orb_crop,
-                text_crop.as_ref(),
-                text_hint,
-                self.conditions_flag,
-                polarity,
-            )
+        let cond_cls = crop_rect(frame, text_rect).and_then(|text_crop| {
+            classify_condition_text_with_polarity(&text_crop, text_hint, polarity)
         });
-        let orb_cls = cond_cls.as_ref().map(|c| c.orb);
         let (condition, cond_conf): (Option<CraftCondition>, f32) = match &cond_cls {
             Some(cls) => (Some(cls.condition), cls.confidence),
             None => (None, 0.0),
@@ -886,7 +864,6 @@ impl SynthesisFrameReader {
 
         FrameReadOutput {
             observation,
-            orb_classification: orb_cls,
             condition_classification: cond_cls,
             elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
             relocation_offset,

@@ -7,14 +7,11 @@ use ffprofile::{FfxivProfileSnapshot, GeometryCalibration};
 use image::{Rgba, RgbaImage};
 use vision::{
     BuffSlotLayout, CharacterStatsReader, ConditionTextHint, CraftingBuffKind, DigitReadMode,
-    ParameterWidgetRois, SynthesisBuffReader, SynthesisFrameReader, SynthesisWindowRois,
-    TextPolarity, ValuePair, WindowCalibration, analyze_condition_text,
-    analyze_condition_text_without_templates, classify_condition_joint,
-    classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
-    observable_condition_mask, parse_condition_text, read_character_job_name,
+    MIN_CONDITION_TEXT_ZNCC, ParameterWidgetRois, SynthesisBuffReader, SynthesisFrameReader,
+    SynthesisWindowRois, TextPolarity, ValuePair, WindowCalibration, analyze_condition_text,
+    classify_condition_text, parse_condition_text, read_character_job_name,
     read_character_job_name_with_polarity, read_character_level,
-    read_character_level_with_polarity, read_fraction, read_uint, verify_condition_with_text,
-    with_scoped_cjk_font,
+    read_character_level_with_polarity, read_fraction, read_uint, with_scoped_cjk_font,
 };
 
 fn discover_local_config_dir() -> Option<PathBuf> {
@@ -74,40 +71,6 @@ const LOW_DUR_FRAME: &str = "low_dur_frame.png";
 const DIAG_FRAME: &str = "diag_ffxiv.png";
 const VENERATION_LOOP_FRAME: &str = "veneration_loop_ffxiv.png";
 const TRIAL_SYNTH_FRAME: &str = "trial_synth_frame.png";
-
-/// 辅助函数：构造纯色带亮核的合成状态球图像
-fn make_synthetic_orb(outer_rgb: [u8; 3], core_rgb: [u8; 3], size: u32) -> RgbaImage {
-    let mut img = RgbaImage::from_pixel(size, size, Rgba([40, 40, 44, 255]));
-    let c = (size as f32 - 1.0) * 0.5;
-    let r_max = size as f32 * 0.44;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - c;
-            let dy = y as f32 - c;
-            let dist = (dx * dx + dy * dy).sqrt() / r_max;
-            if dist <= 1.0 {
-                let t = (1.0 - dist).clamp(0.0, 1.0);
-                let core_w = (t * t).clamp(0.0, 1.0);
-                let mix = |a: u8, b: u8| -> u8 {
-                    let v = f32::from(a) * (1.0 - core_w) + f32::from(b) * core_w;
-                    let fade = 0.55 + 0.45 * t;
-                    (v * fade).round().clamp(0.0, 255.0) as u8
-                };
-                img.put_pixel(
-                    x,
-                    y,
-                    Rgba([
-                        mix(outer_rgb[0], core_rgb[0]),
-                        mix(outer_rgb[1], core_rgb[1]),
-                        mix(outer_rgb[2], core_rgb[2]),
-                        255,
-                    ]),
-                );
-            }
-        }
-    }
-    img
-}
 
 /// 辅助函数：在画布上用清晰七段/几何笔画绘制数字与斜杠，用于跨缩放合成测试
 #[allow(clippy::too_many_arguments)]
@@ -268,94 +231,14 @@ fn synthetic_digits_across_100_150_200_scales() {
     }
 }
 
-#[test]
-fn classify_all_ten_condition_orbs_and_text_fusion() {
-    let cases = [
-        (CraftCondition::Normal, [215, 232, 240], [250, 255, 255]),
-        (CraftCondition::Good, [240, 48, 62], [255, 190, 195]),
-        (CraftCondition::GoodOmen, [248, 128, 36], [255, 215, 165]),
-        (CraftCondition::Centered, [242, 224, 42], [255, 252, 190]),
-        (CraftCondition::Pliant, [45, 230, 110], [180, 255, 200]),
-        // 实机校准：结实（Sturdy）为天蓝/青蓝球（外晕 ~205°..214°，亮核过曝至 180°）
-        (CraftCondition::Sturdy, [50, 156, 209], [137, 255, 255]),
-        // 大进展（Malleable）为更深的钴蓝/靛蓝球（~230°..245°）
-        (CraftCondition::Malleable, [45, 72, 245], [165, 185, 255]),
-        (CraftCondition::Primed, [188, 62, 240], [238, 185, 255]),
-        (CraftCondition::Poor, [54, 42, 72], [86, 70, 110]),
-    ];
-
-    for (expected, outer, core) in cases {
-        let orb = make_synthetic_orb(outer, core, 24);
-        let cls = classify_condition_orb(&orb);
-        assert_eq!(
-            cls.condition, expected,
-            "mismatch for {expected:?}: got {:?} stats={:?}",
-            cls.condition, cls.stats
-        );
-        assert!(cls.confidence >= 0.50);
-    }
-
-    // 合成彩虹 Excellent 球（覆盖 4 个色相扇区）
-    let mut rainbow = RgbaImage::from_pixel(24, 24, Rgba([40, 40, 44, 255]));
-    let palette = [
-        Rgba([250, 50, 60, 255]),
-        Rgba([245, 230, 40, 255]),
-        Rgba([40, 235, 115, 255]),
-        Rgba([55, 125, 250, 255]),
-        Rgba([210, 60, 245, 255]),
-    ];
-    for y in 4..20 {
-        for x in 4..20 {
-            let idx = ((x - 4) / 3 + (y - 4) / 4) as usize % palette.len();
-            rainbow.put_pixel(x, y, palette[idx]);
-        }
-    }
-    let exc_cls = classify_condition_orb(&rainbow);
-    assert_eq!(exc_cls.condition, CraftCondition::Excellent);
-
-    // 验证状态文字双校验融合
-    let normal_orb = make_synthetic_orb([215, 232, 240], [250, 255, 255], 24);
-    let cls = classify_condition_orb(&normal_orb);
-    let hint = ConditionTextHint::from_text("通常", 0.90);
-    let (fused_cond, fused_conf) = verify_condition_with_text(cls, Some(&hint));
-    assert_eq!(fused_cond, CraftCondition::Normal);
-    assert!(fused_conf >= cls.confidence);
-}
-
-/// 辅助函数：构造固定字数的合成方块字形（不依赖系统字体），验证 2/3/4 字宽长比 + 字块数结构特征
-fn make_synthetic_cjk_blocks(char_count: u32, char_h: u32, fg: Rgba<u8>) -> RgbaImage {
-    let gap = (char_h / 7).max(2);
-    let pad_x = 4u32;
-    let pad_y = 5u32;
-    let total_w = (pad_x * 2 + char_count * (char_h + gap) + 28).max(110);
-    let total_h = (char_h + pad_y * 2).max(30);
-    let mut img = RgbaImage::from_pixel(total_w, total_h, Rgba([34, 34, 36, 255]));
-    for idx in 0..char_count {
-        let x0 = pad_x + idx * (char_h + gap);
-        let y0 = pad_y;
-        // 绘制带十字笔画的汉字方块轮廓
-        for y in y0..(y0 + char_h).min(total_h) {
-            for x in x0..(x0 + char_h).min(total_w) {
-                let lx = x - x0;
-                let ly = y - y0;
-                let on_stroke = lx < 2
-                    || lx + 2 >= char_h
-                    || ly < 2
-                    || ly + 2 >= char_h
-                    || (lx >= char_h / 2 - 1 && lx <= char_h / 2 + 1)
-                    || (ly >= char_h / 2 - 1 && ly <= char_h / 2 + 1);
-                if on_stroke {
-                    img.put_pixel(x, y, fg);
-                }
-            }
-        }
-    }
-    img
-}
-
-/// 辅助函数：使用纯内存确定性位图字体在暗底上渲染指定中文状态文本（验证封闭词表模板 ZNCC）
-fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> Option<RgbaImage> {
-    let mut img = RgbaImage::from_pixel(140, 38, Rgba([34, 34, 36, 255]));
+/// 辅助函数：使用纯内存确定性位图字体在指定底色上渲染指定中文状态文本（验证封闭词表模板 ZNCC）
+fn render_cjk_condition_text_on_bg(
+    label: &str,
+    px_size: f32,
+    fg: Rgba<u8>,
+    bg: Rgba<u8>,
+) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(140, 38, bg);
     common::draw_bitmap_text(
         &mut img,
         &common::SyntheticBitmapFont,
@@ -365,7 +248,11 @@ fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> Option<
         px_size,
         fg,
     );
-    Some(img)
+    img
+}
+
+fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> RgbaImage {
+    render_cjk_condition_text_on_bg(label, px_size, fg, Rgba([34, 34, 36, 255]))
 }
 
 /// 辅助函数：为暗底文字叠加 FF14 风格外发光光晕（模拟实机金字「高品质」发光扩散）
@@ -418,375 +305,178 @@ fn add_outer_glow(img: &RgbaImage, glow_rgb: [u8; 3], strength: f32) -> RgbaImag
 }
 
 #[test]
-fn joint_classifier_disambiguates_overlapping_hues_by_char_count_and_templates() {
-    // 1. 即使状态球落入蓝色重叠边界（H≈218°..222°），纯字数 + 宽长比降级路径也必须 100% 区分「结实」(2字) 与「大进展」(3字)
-    let ambiguous_blue_orb = make_synthetic_orb([45, 118, 240], [160, 215, 255], 24);
-    let orb_cls = classify_condition_orb(&ambiguous_blue_orb);
-
-    let two_char_gold = make_synthetic_cjk_blocks(2, 20, Rgba([225, 160, 10, 255]));
-    let three_char_blue = make_synthetic_cjk_blocks(3, 20, Rgba([180, 225, 255, 255]));
-
-    let t2_degraded =
-        analyze_condition_text_without_templates(&two_char_gold).expect("2-char degraded text");
-    assert_eq!(t2_degraded.estimated_char_count, 2);
-    assert!(!t2_degraded.used_template_matching);
-    let fused_sturdy = fuse_condition_signals(orb_cls, Some(t2_degraded), None);
-    assert_eq!(
-        fused_sturdy.condition,
-        CraftCondition::Sturdy,
-        "2字块 + 模糊蓝球应稳定识别为结实: {fused_sturdy:?}"
-    );
-
-    let t3_degraded =
-        analyze_condition_text_without_templates(&three_char_blue).expect("3-char degraded text");
-    assert_eq!(t3_degraded.estimated_char_count, 3);
-    let fused_malleable = fuse_condition_signals(orb_cls, Some(t3_degraded), None);
-    assert_eq!(
-        fused_malleable.condition,
-        CraftCondition::Malleable,
-        "3字块 + 模糊蓝球应稳定识别为大进展: {fused_malleable:?}"
-    );
-
-    // 2. 使用真实 CJK 字体渲染全部关键混淆对，验证模板匹配 + 联合分类全对
-    struct JointCase {
-        label: &'static str,
-        expected: CraftCondition,
-        outer: [u8; 3],
-        core: [u8; 3],
-        fg: Rgba<u8>,
-    }
-    let pairs = [
-        // 同一模糊蓝球色下区分 结实 vs 大进展
-        JointCase {
-            label: "结实",
-            expected: CraftCondition::Sturdy,
-            outer: [45, 118, 240],
-            core: [160, 215, 255],
-            fg: Rgba([225, 160, 10, 255]),
-        },
-        JointCase {
-            label: "大进展",
-            expected: CraftCondition::Malleable,
-            outer: [45, 118, 240],
-            core: [160, 215, 255],
-            fg: Rgba([225, 160, 10, 255]),
-        },
-        // 结实实机偏青蓝球（H≈199°）
-        JointCase {
-            label: "结实",
-            expected: CraftCondition::Sturdy,
-            outer: [50, 156, 209],
-            core: [137, 255, 255],
-            fg: Rgba([223, 155, 4, 255]),
-        },
-        // 强韧实机共享天蓝/青蓝球，靠中文模板 ZNCC 精准区分结实 vs 强韧
-        JointCase {
-            label: "强韧",
-            expected: CraftCondition::Robust,
-            outer: [50, 156, 209],
-            core: [137, 255, 255],
-            fg: Rgba([223, 155, 4, 255]),
-        },
-        // 通常 vs 高品质 vs 最高品质 vs 低品质
-        JointCase {
-            label: "通常",
-            expected: CraftCondition::Normal,
-            outer: [215, 232, 240],
-            core: [250, 255, 255],
-            fg: Rgba([235, 238, 242, 255]),
-        },
-        JointCase {
-            label: "高品质",
-            expected: CraftCondition::Good,
-            outer: [240, 48, 62],
-            core: [255, 190, 195],
-            fg: Rgba([255, 175, 175, 255]),
-        },
-        JointCase {
-            label: "低品质",
-            expected: CraftCondition::Poor,
-            outer: [54, 42, 72],
-            core: [86, 70, 110],
-            fg: Rgba([160, 150, 180, 255]),
-        },
-        // 安定(2字) vs 良兆(2字) vs 好兆头(3字) —— 即使黄橙球色接近也能准确区分
-        JointCase {
-            label: "安定",
-            expected: CraftCondition::Centered,
-            outer: [245, 178, 40],
-            core: [255, 235, 165],
-            fg: Rgba([230, 195, 40, 255]),
-        },
-        JointCase {
-            label: "良兆",
-            expected: CraftCondition::GoodOmen,
-            outer: [245, 150, 38],
-            core: [255, 225, 160],
-            fg: Rgba([245, 165, 60, 255]),
-        },
-        JointCase {
-            label: "好兆头",
-            expected: CraftCondition::GoodOmen,
-            outer: [245, 150, 38],
-            core: [255, 225, 160],
-            fg: Rgba([245, 165, 60, 255]),
-        },
-        // 高效 vs 长持续
-        JointCase {
-            label: "高效",
-            expected: CraftCondition::Pliant,
-            outer: [45, 230, 110],
-            core: [180, 255, 200],
-            fg: Rgba([120, 240, 160, 255]),
-        },
-        JointCase {
-            label: "长持续",
-            expected: CraftCondition::Primed,
-            outer: [188, 62, 240],
-            core: [238, 185, 255],
-            fg: Rgba([210, 160, 255, 255]),
-        },
-    ];
-
-    with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
-        for case in pairs {
-            let Some(txt_img) = render_cjk_condition_text(case.label, 22.0, case.fg) else {
-                continue;
-            };
-            let orb_img = make_synthetic_orb(case.outer, case.core, 24);
-            let text_analysis =
-                analyze_condition_text(&txt_img).expect("analyze rendered CJK text");
-            assert!(text_analysis.used_template_matching);
-            assert_eq!(
-                text_analysis.estimated_char_count as usize,
-                case.label.chars().count(),
-                "char count mismatch for {}: {text_analysis:?}",
-                case.label
-            );
-            let joint = classify_condition_joint(&orb_img, Some(&txt_img), None);
-            assert_eq!(
-                joint.condition,
-                case.expected,
-                "joint mismatch for {}: got {:?}, summary={}",
-                case.label,
-                joint.condition,
-                joint.diagnostic_summary()
-            );
-        }
-
-        // 最高品质（4字 + 彩虹球）
-        if let Some(exc_txt) =
-            render_cjk_condition_text("最高品质", 20.0, Rgba([245, 210, 255, 255]))
-        {
-            let mut rainbow = RgbaImage::from_pixel(24, 24, Rgba([40, 40, 44, 255]));
-            let palette = [
-                Rgba([250, 50, 60, 255]),
-                Rgba([245, 230, 40, 255]),
-                Rgba([40, 235, 115, 255]),
-                Rgba([55, 125, 250, 255]),
-                Rgba([210, 60, 245, 255]),
-            ];
-            for y in 4..20 {
-                for x in 4..20 {
-                    let idx = ((x - 4) / 3 + (y - 4) / 4) as usize % palette.len();
-                    rainbow.put_pixel(x, y, palette[idx]);
-                }
-            }
-            let joint = classify_condition_joint(&rainbow, Some(&exc_txt), None);
-            assert_eq!(joint.condition, CraftCondition::Excellent);
-            assert_eq!(joint.text.as_ref().unwrap().estimated_char_count, 4);
-        }
-    });
-}
-
-#[test]
-fn robust_vs_sturdy_classification_and_conditions_flag_masking() {
+fn pure_text_classifier_matches_all_twelve_condition_vocab_entries() {
     assert_eq!(vision::ALL_CONDITIONS.len(), 11);
     assert_eq!(parse_condition_text("强韧"), Some(CraftCondition::Robust));
     assert_eq!(parse_condition_text("robust"), Some(CraftCondition::Robust));
     assert_eq!(parse_condition_text("Robust"), Some(CraftCondition::Robust));
     assert_eq!(parse_condition_text("结实"), Some(CraftCondition::Sturdy));
 
-    // Verify observable_condition_mask rules:
-    // 1) Flags 1363 & 1491 have bit 10 (Robust) WITHOUT bit 5 (Sturdy) -> Sturdy MUST STILL be allowed!
-    for flag in [1363u16, 1491u16] {
-        let mask = observable_condition_mask(Some(flag));
-        assert!(mask[10], "flag {flag} must allow Robust");
-        assert!(
-            mask[5],
-            "flag {flag} has bit 10 Robust so Sturdy (next turn) must also be observable"
-        );
-        assert!(!mask[9], "flag {flag} must exclude GoodOmen");
-        assert!(!mask[2], "flag {flag} must exclude Excellent");
-    }
-    // 2) Flag 1523 (Waterway) allows Robust & Sturdy, excludes GoodOmen / Excellent / Poor
-    let mask_1523 = observable_condition_mask(Some(1523));
-    assert!(mask_1523[5] && mask_1523[10]);
-    assert!(!mask_1523[9] && !mask_1523[2] && !mask_1523[3]);
-    // 3) Flag 499 (Sturdy without Robust) allows Sturdy, excludes Robust
-    let mask_499 = observable_condition_mask(Some(499));
-    assert!(mask_499[5] && !mask_499[10]);
-    // 4) Standard flag 15 allows only Normal/Good/Excellent/Poor
-    let mask_15 = observable_condition_mask(Some(15));
-    assert!(mask_15[0] && mask_15[1] && mask_15[2] && mask_15[3]);
-    assert!(!mask_15[5] && !mask_15[9] && !mask_15[10]);
+    let cases: &[(&str, CraftCondition, Rgba<u8>, Rgba<u8>)] = &[
+        (
+            "通常",
+            CraftCondition::Normal,
+            Rgba([235, 238, 242, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "高品质",
+            CraftCondition::Good,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "最高品质",
+            CraftCondition::Excellent,
+            Rgba([242, 242, 246, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "低品质",
+            CraftCondition::Poor,
+            Rgba([230, 230, 234, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "安定",
+            CraftCondition::Centered,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "结实",
+            CraftCondition::Sturdy,
+            Rgba([223, 155, 4, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "强韧",
+            CraftCondition::Robust,
+            Rgba([223, 155, 4, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "高效",
+            CraftCondition::Pliant,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "大进展",
+            CraftCondition::Malleable,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "长持续",
+            CraftCondition::Primed,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "良兆",
+            CraftCondition::GoodOmen,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        (
+            "好兆头",
+            CraftCondition::GoodOmen,
+            Rgba([255, 174, 0, 255]),
+            Rgba([34, 34, 36, 255]),
+        ),
+        // 浅色主题：暗字/暖金字落在浅底上同样无极性准确识别
+        (
+            "低品质",
+            CraftCondition::Poor,
+            Rgba([46, 46, 52, 255]),
+            Rgba([238, 234, 224, 255]),
+        ),
+        (
+            "最高品质",
+            CraftCondition::Excellent,
+            Rgba([46, 46, 52, 255]),
+            Rgba([238, 234, 224, 255]),
+        ),
+    ];
 
-    // Same sky-blue orb (H≈207°), separated strictly by glowing gold Chinese text ZNCC
     with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
-        let sky_blue_orb = make_synthetic_orb([50, 156, 209], [160, 245, 255], 24);
-        if let (Some(raw_robust), Some(raw_sturdy)) = (
-            render_cjk_condition_text("强韧", 20.0, Rgba([223, 155, 4, 255])),
-            render_cjk_condition_text("结实", 20.0, Rgba([223, 155, 4, 255])),
-        ) {
-            let glow_robust = add_outer_glow(&raw_robust, [205, 145, 32], 0.65);
-            let glow_sturdy = add_outer_glow(&raw_sturdy, [205, 145, 32], 0.65);
-
-            let r_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_robust), None);
-            let s_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_sturdy), None);
-            assert_eq!(r_unmasked.condition, CraftCondition::Robust);
-            assert_eq!(s_unmasked.condition, CraftCondition::Sturdy);
-
-            // Under flag=1491 (bit 10 without bit 5): BOTH Robust and Sturdy must classify accurately
-            let r_1491 = classify_condition_joint_with_flag(
-                &sky_blue_orb,
-                Some(&glow_robust),
-                None,
-                Some(1491),
+        for &(label, expected, fg, bg) in cases {
+            let px_size = if label.chars().count() == 4 {
+                20.0
+            } else {
+                22.0
+            };
+            let txt_img = render_cjk_condition_text_on_bg(label, px_size, fg, bg);
+            let analysis = analyze_condition_text(&txt_img).expect("analyze rendered CJK text");
+            assert_eq!(
+                analysis.estimated_char_count as usize,
+                label.chars().count(),
+                "char count mismatch for {label}: {analysis:?}"
             );
-            let s_1491 = classify_condition_joint_with_flag(
-                &sky_blue_orb,
-                Some(&glow_sturdy),
-                None,
-                Some(1491),
+            assert_eq!(
+                analysis.top_candidate.condition, expected,
+                "top candidate mismatch for {label}: {analysis:?}"
             );
-            assert_eq!(r_1491.condition, CraftCondition::Robust);
-            assert_eq!(s_1491.condition, CraftCondition::Sturdy);
-
-            // Under flag=499 (no Robust bit 10): Robust candidate is masked out -> falls back to Sturdy
-            let r_499 = classify_condition_joint_with_flag(
-                &sky_blue_orb,
-                Some(&glow_robust),
-                None,
-                Some(499),
+            assert!(
+                analysis.top_candidate.score >= MIN_CONDITION_TEXT_ZNCC,
+                "low ZNCC for {label}: {:.3}",
+                analysis.top_candidate.score
             );
-            assert_eq!(r_499.condition, CraftCondition::Sturdy);
-        }
 
-        // Under flag=1523 (no GoodOmen): GoodOmen cannot be emitted even with orange orb + 好兆头 text
-        if let Some(go_txt) = render_cjk_condition_text("好兆头", 20.0, Rgba([245, 165, 60, 255]))
-        {
-            let orange_orb = make_synthetic_orb([245, 150, 38], [255, 225, 160], 24);
-            let masked =
-                classify_condition_joint_with_flag(&orange_orb, Some(&go_txt), None, Some(1523));
-            assert_ne!(
-                masked.condition,
-                CraftCondition::GoodOmen,
-                "flag=1523 must mask out GoodOmen"
+            let cls = classify_condition_text(&txt_img, None)
+                .expect("pure text classification must succeed");
+            assert_eq!(
+                cls.condition,
+                expected,
+                "classification mismatch for {label}: got {:?}, summary={}",
+                cls.condition,
+                cls.diagnostic_summary()
             );
         }
     });
 }
 
 #[test]
-fn flashing_orb_and_glowing_gold_condition_text_fusion_regression() {
-    // 1. 复现实机闪动红球泛粉紫帧：
-    //    外环仍为深绯红 (RGB≈195,82,110, H≈344°, R>B)，球心脉冲瞬间泛粉紫 (RGB≈213,160,239, H≈280°, B>R)。
-    let flashing_good_orb = make_synthetic_orb([195, 82, 110], [213, 160, 239], 20);
-    let orb_cls = classify_condition_orb(&flashing_good_orb);
-    assert_eq!(
-        orb_cls.condition,
-        CraftCondition::Good,
-        "闪动红球外环仍为红系，绝不能因中心泛粉紫误判为长持续: stats={:?}",
-        orb_cls.stats
-    );
+fn pure_text_classifier_fails_closed_without_font_or_foreground_and_handles_glow() {
+    // 1. 严格 fail-closed：未激活原生字库时即便文字清晰也返回 None（绝不靠颜色或字数猜测）
+    let sample = render_cjk_condition_text("高品质", 20.0, Rgba([255, 174, 0, 255]));
+    with_scoped_cjk_font(None, || {
+        assert!(analyze_condition_text(&sample).is_none());
+        assert!(classify_condition_text(&sample, None).is_none());
 
-    // 无字体降级路径（纯 3 字金字方块 + 闪动红球）也必须稳定判为 Good
-    let gold_3char_blocks = add_outer_glow(
-        &make_synthetic_cjk_blocks(3, 18, Rgba([225, 185, 65, 255])),
-        [200, 140, 35],
-        0.65,
-    );
-    let degraded_txt =
-        analyze_condition_text_without_templates(&gold_3char_blocks).expect("3-char glow blocks");
-    assert_eq!(degraded_txt.estimated_char_count, 3);
-    let degraded_joint = fuse_condition_signals(orb_cls, Some(degraded_txt), None);
-    assert_eq!(
-        degraded_joint.condition,
-        CraftCondition::Good,
-        "无模板降级路径下闪动红球 + 3字发光金字应稳定判为 Good: {degraded_joint:?}"
-    );
+        // 外部显式注入的高置信提示仍可透传（测试/外部接入）
+        let hint = ConditionTextHint::from_text("通常", 0.90);
+        let hinted = classify_condition_text(&sample, Some(&hint)).expect("explicit hint");
+        assert_eq!(hinted.condition, CraftCondition::Normal);
+    });
 
-    // 2. 全部彩色状态球在脉冲高亮核心（白/粉/青偏色）下外环色相均不得跨区误判
-    let pulsing_cases: &[(CraftCondition, [u8; 3], [u8; 3])] = &[
-        // 高品质：绯红外环 + 粉紫闪动核心
-        (CraftCondition::Good, [195, 76, 104], [213, 160, 239]),
-        // 良兆：暖橙外环 + 泛白黄闪动核心
-        (CraftCondition::GoodOmen, [242, 122, 34], [255, 240, 200]),
-        // 安定：明黄外环 + 泛白闪动核心
-        (CraftCondition::Centered, [238, 218, 36], [255, 254, 218]),
-        // 高效：翠绿外环 + 泛白青闪动核心
-        (CraftCondition::Pliant, [42, 224, 108], [215, 255, 235]),
-        // 结实：天蓝外环 + 过曝纯青核心 (137,255,255)
-        (CraftCondition::Sturdy, [48, 152, 212], [137, 255, 255]),
-        // 大进展：深钴蓝外环 + 泛浅青蓝核心
-        (CraftCondition::Malleable, [46, 76, 242], [180, 212, 255]),
-        // 长持续：纯紫/蓝紫外环 + 泛粉白核心（真正紫球外环也保持紫色！）
-        (CraftCondition::Primed, [168, 60, 242], [238, 198, 255]),
-    ];
-    for &(expected, outer, flash_core) in pulsing_cases {
-        let orb = make_synthetic_orb(outer, flash_core, 22);
-        let cls = classify_condition_orb(&orb);
-        assert_eq!(
-            cls.condition, expected,
-            "pulsing orb mismatch for {expected:?}: got {:?} stats={:?}",
-            cls.condition, cls.stats
-        );
-    }
-
-    // 3. 发光金字「高品质」联合融合验证（使用纯内存位图字体，完整验证去光晕 ZNCC + 压制误判紫球）
+    // 2. 激活字库后：空白面板/无前景返回 None；发光金字「高品质」「强韧」「结实」仍精准命中
     with_scoped_cjk_font(Some(common::synthetic_font_arc()), || {
-        if let Some(raw_gold_good) =
-            render_cjk_condition_text("高品质", 20.0, Rgba([220, 182, 62, 255]))
-        {
-            let glowing_gold_good = add_outer_glow(&raw_gold_good, [205, 145, 32], 0.72);
-            let text_analysis =
-                analyze_condition_text(&glowing_gold_good).expect("analyze glowing gold 高品质");
-            assert_eq!(text_analysis.estimated_char_count, 3);
-            let top = text_analysis
-                .top_candidate
-                .as_ref()
-                .expect("top CJK candidate");
+        let blank = RgbaImage::from_pixel(140, 38, Rgba([34, 34, 36, 255]));
+        assert!(analyze_condition_text(&blank).is_none());
+        assert!(classify_condition_text(&blank, None).is_none());
+
+        for (label, expected) in [
+            ("高品质", CraftCondition::Good),
+            ("强韧", CraftCondition::Robust),
+            ("结实", CraftCondition::Sturdy),
+        ] {
+            let raw_gold = render_cjk_condition_text(label, 20.0, Rgba([223, 165, 24, 255]));
+            let glowing = add_outer_glow(&raw_gold, [205, 145, 32], 0.72);
+            let cls = classify_condition_text(&glowing, None)
+                .unwrap_or_else(|| panic!("glowing gold {label} must classify"));
             assert_eq!(
-                top.condition,
-                CraftCondition::Good,
-                "去光晕后发光金字「高品质」模板 Top-1 必须命中 Good: {text_analysis:?}"
+                cls.condition,
+                expected,
+                "glowing gold {label} misclassified: {}",
+                cls.diagnostic_summary()
             );
+            let top = &cls.text.as_ref().unwrap().top_candidate;
             assert!(
                 top.score >= 0.50,
-                "去光晕后发光金字「高品质」ZNCC 应 >= 0.50, got {:.3}",
+                "glowing gold {label} ZNCC should be >= 0.50, got {:.3}",
                 top.score
-            );
-
-            // 3a. 闪动红球 + 发光金字「高品质」 => 极高置信 Good
-            let joint =
-                classify_condition_joint(&flashing_good_orb, Some(&glowing_gold_good), None);
-            assert_eq!(
-                joint.condition,
-                CraftCondition::Good,
-                "闪动红球 + 发光金字「高品质」必须判为 Good: {}",
-                joint.diagnostic_summary()
-            );
-            assert!(joint.confidence >= 0.85);
-
-            // 3b. 极端压力测试：哪怕球色极端偏紫（完全被当成紫球），清晰的「高品质」中文大字也必须压回去！
-            let extreme_purple_orb = make_synthetic_orb([180, 62, 240], [238, 188, 255], 20);
-            let override_joint =
-                classify_condition_joint(&extreme_purple_orb, Some(&glowing_gold_good), None);
-            assert_eq!(
-                override_joint.condition,
-                CraftCondition::Good,
-                "极端闪动偏色球绝不能盖过清晰的「高品质」中文大字: {}",
-                override_joint.diagnostic_summary()
             );
         }
     });
@@ -1650,12 +1340,8 @@ fn buff_reader_synthetic_empty_panel_and_multi_row_oneshot_buffs() {
 
         let mut rendered_any = false;
         for &(row, col, kind, digit_opt) in test_slots {
-            let Some(name_patch) =
-                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
-            else {
-                // 无系统 CJK 字体环境下跳过模板渲染断言
-                return;
-            };
+            let name_patch =
+                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]));
             rendered_any = true;
             let layout = BuffSlotLayout::default_at(row, col);
 
@@ -1736,11 +1422,8 @@ fn buff_reader_synthetic_empty_panel_and_multi_row_oneshot_buffs() {
             (0, 1, CraftingBuffKind::HeartAndSoul, None),
         ];
         for &(row, col, kind, digit_opt) in qi_slots {
-            let Some(name_patch) =
-                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]))
-            else {
-                return;
-            };
+            let name_patch =
+                render_cjk_condition_text(kind.label_cn(), 16.0, Rgba([238, 238, 240, 255]));
             let layout = BuffSlotLayout::default_at(row, col);
             let ir = syn_cal.to_clamped_pixel_rect(layout.icon_rect, w, h);
             for y in (ir.y as u32 + 2)..((ir.y + ir.height) as u32).saturating_sub(2) {

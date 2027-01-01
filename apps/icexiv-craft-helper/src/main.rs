@@ -2797,7 +2797,6 @@ mod tests {
                             cp: Some(ValuePair::new(140, 764)),
                             condition: Some(CraftCondition::Normal),
                             condition_confidence: Some(0.99),
-                            orb_hsv: None,
                             text_match_diag: None,
                             observed_buffs: None,
                             hotbar_gcd: None,
@@ -5909,7 +5908,7 @@ mod tests {
                 None,
                 &worker_cfg,
                 None,
-                2_450,
+                2_760,
                 None,
             )
             .expect("debounce 2");
@@ -6908,7 +6907,9 @@ mod tests {
         state.apply_runtime_sample(p_jit);
         assert_eq!(state.config.selected_job, DoHJob::Wvr);
 
-        // 3. Misclick non-crafting skill: GCD dim -> bright -> PostGcdSettle sees NO panel change -> 0 DB writes!
+        // 3. Misclick non-crafting skill: GCD dim -> bright -> PostGcdSettle stays extinguished
+        //    within the 500ms wait cap (no premature re-light of old A!), then returns to Settled
+        //    after >= 500ms with 0 DB writes!
         let p_mis1 = ingest(&mut pipeline, &worker_cfg, obs_s1.clone(), gcd_dim, 1_500);
         assert!(p_mis1.casting_transition.is_casting_transition);
         assert!(p_mis1.persist_ops.is_empty());
@@ -6925,12 +6926,25 @@ mod tests {
             TurnGatePhase::PostGcdSettle
         );
         assert!(p_mis2.persist_ops.is_empty());
-        let p_mis3 = ingest(
+        let p_mis2b = ingest(
             &mut pipeline,
             &worker_cfg,
             obs_s1.clone(),
             gcd_bright,
             1_940,
+        );
+        assert!(p_mis2b.casting_transition.is_casting_transition);
+        assert_eq!(
+            p_mis2b.casting_transition.gate_phase,
+            TurnGatePhase::PostGcdSettle
+        );
+        assert!(p_mis2b.persist_ops.is_empty());
+        let p_mis3 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_bright,
+            2_280,
         );
         assert!(!p_mis3.casting_transition.is_casting_transition);
         assert_eq!(p_mis3.casting_transition.gate_phase, TurnGatePhase::Settled);
@@ -6951,15 +6965,15 @@ mod tests {
             }),
             ..obs_s1.clone()
         };
-        let _ = ingest(&mut pipeline, &worker_cfg, obs_s1.clone(), gcd_dim, 2_200);
+        let _ = ingest(&mut pipeline, &worker_cfg, obs_s1.clone(), gcd_dim, 2_500);
         let _ = ingest(
             &mut pipeline,
             &worker_cfg,
             obs_s1_qi.clone(),
             gcd_bright,
-            2_420,
+            2_720,
         );
-        let p_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, gcd_bright, 2_640);
+        let p_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, gcd_bright, 2_810);
         assert_eq!(p_qi.inferred_action, Some(ExpertAction::QuickInnovation));
         assert_eq!(p_qi.inferred_action_confidence, Some(SessConf::Exact));
         state.apply_runtime_sample(p_qi);

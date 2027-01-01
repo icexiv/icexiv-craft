@@ -454,7 +454,6 @@ fn physics_residual_ok_and_clean_transition_count_from_craft_log() {
         cp: None,
         condition: None,
         condition_confidence: None,
-        orb_hsv: None,
         text_match_diag: None,
         observed_buffs: None,
         hotbar_gcd: None,

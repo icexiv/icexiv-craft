@@ -16,9 +16,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
     PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -199,6 +199,15 @@ impl WindowsOverlaySurface {
             .map_err(|e| {
                 PlatformError::OverlayUnavailable(format!("CreateWindowExW 创建透明浮层失败: {e}"))
             })?;
+
+            // Exclude the overlay HWND from BitBlt/DXGI/WGC desktop capture (Windows 10 2004+)
+            // so BitBlt fallback capture never reads our own overlay primitives back into OCR.
+            if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+                tracing::warn!(
+                    error = %e,
+                    "win32 overlay SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed"
+                );
+            }
 
             Ok(Self {
                 hwnd_raw: hwnd.0 as isize,

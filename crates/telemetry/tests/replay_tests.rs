@@ -52,7 +52,6 @@ fn build_synthetic_jsonl() -> String {
                     cp: Some(ValuePair::new(764, 764)),
                     condition: Some(CraftCondition::Normal),
                     condition_confidence: Some(0.99),
-                    orb_hsv: None,
                     text_match_diag: None,
                     observed_buffs: None,
                     hotbar_gcd: None,

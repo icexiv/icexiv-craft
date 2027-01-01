@@ -615,57 +615,78 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         let lay_p = frame_layout_for_scale(primary_scale);
         let (fw, fh, syn_origin) = (lay_p.frame_w, lay_p.frame_h, lay_p.synth_origin);
         for cond_idx in 0..11u8 {
-            let bg = StressBackground::ALL[(cond_idx as usize + theme.id() as usize) % 4];
-            let (dur, dur_max) = dur_presets[(cond_idx as usize) % dur_presets.len()];
-            let mode = modes_cycle[(cond_idx as usize) % modes_cycle.len()];
-            let prog_max = 2700 + u32::from(cond_idx % 3) * 1100;
-            let prog = ((prog_max as f32) * (0.15 + 0.06 * f32::from(cond_idx))) as u32;
-            let qual_max = 10_200 + u32::from(cond_idx % 2) * 2400;
-            let qual = ((qual_max as f32) * (0.10 + 0.07 * f32::from(cond_idx))) as u32;
-            let hq_pct = (10 + u32::from(cond_idx) * 8).min(100);
-            let sample_id = format!(
-                "{}_s{:03}_c{:02}_{}_{}",
-                theme.code(),
-                (primary_scale * 100.0).round() as u32,
-                cond_idx,
-                mode.slug(),
-                bg.slug()
-            );
-            synth_tasks.push(SynthTask {
-                sample_id,
-                params: SynthesisParams {
-                    theme,
-                    ui_scale: primary_scale,
-                    mode,
-                    focused: true,
-                    buff_expanded: true,
-                    recipe_name: if mode == SynthesisMode::Collectable {
-                        "收藏用犎牛哔叽工作帽".to_string()
-                    } else {
-                        "犎牛哔叽".to_string()
+            // 为 Excellent（TL=37 彩虹轮播）覆盖多相位，防止回归只测单一相位
+            let phases: &[f32] = if cond_idx == 2 {
+                &[0.00, 0.16, 0.38, 0.62, 0.85]
+            } else {
+                &[0.0]
+            };
+            for (pi, &phase) in phases.iter().enumerate() {
+                let bg =
+                    StressBackground::ALL[(cond_idx as usize + theme.id() as usize + pi) % 4];
+                let (dur, dur_max) = dur_presets[(cond_idx as usize) % dur_presets.len()];
+                let mode = modes_cycle[(cond_idx as usize + pi) % modes_cycle.len()];
+                let prog_max = 2700 + u32::from(cond_idx % 3) * 1100;
+                let prog = ((prog_max as f32) * (0.15 + 0.06 * f32::from(cond_idx))) as u32;
+                let qual_max = 10_200 + u32::from(cond_idx % 2) * 2400;
+                let qual = ((qual_max as f32) * (0.10 + 0.07 * f32::from(cond_idx))) as u32;
+                let hq_pct = (10 + u32::from(cond_idx) * 8).min(100);
+                let sample_id = if cond_idx == 2 {
+                    format!(
+                        "{}_s{:03}_c{:02}_p{:02}_{}_{}",
+                        theme.code(),
+                        (primary_scale * 100.0).round() as u32,
+                        cond_idx,
+                        (phase * 100.0).round() as u32,
+                        mode.slug(),
+                        bg.slug()
+                    )
+                } else {
+                    format!(
+                        "{}_s{:03}_c{:02}_{}_{}",
+                        theme.code(),
+                        (primary_scale * 100.0).round() as u32,
+                        cond_idx,
+                        mode.slug(),
+                        bg.slug()
+                    )
+                };
+                synth_tasks.push(SynthTask {
+                    sample_id,
+                    params: SynthesisParams {
+                        theme,
+                        ui_scale: primary_scale,
+                        mode,
+                        focused: true,
+                        buff_expanded: true,
+                        recipe_name: if mode == SynthesisMode::Collectable {
+                            "收藏用犎牛哔叽工作帽".to_string()
+                        } else {
+                            "犎牛哔叽".to_string()
+                        },
+                        item_icon_id: if mode == SynthesisMode::Collectable {
+                            56_713
+                        } else {
+                            21_601
+                        },
+                        step: u16::from(cond_idx) + 1,
+                        durability: dur,
+                        durability_max: dur_max,
+                        progress: prog,
+                        progress_max: prog_max,
+                        quality: qual,
+                        quality_max: qual_max,
+                        hq_pct,
+                        condition_idx: cond_idx,
+                        condition_phase: phase,
+                        buffs: sample_buffs_for_case(cond_idx as usize),
                     },
-                    item_icon_id: if mode == SynthesisMode::Collectable {
-                        56_713
-                    } else {
-                        21_601
-                    },
-                    step: u16::from(cond_idx) + 1,
-                    durability: dur,
-                    durability_max: dur_max,
-                    progress: prog,
-                    progress_max: prog_max,
-                    quality: qual,
-                    quality_max: qual_max,
-                    hq_pct,
-                    condition_idx: cond_idx,
-                    condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
-                    buffs: sample_buffs_for_case(cond_idx as usize),
-                },
-                bg,
-                frame_w: fw,
-                frame_h: fh,
-                origin_px: syn_origin,
-            });
+                    bg,
+                    frame_w: fw,
+                    frame_h: fh,
+                    origin_px: syn_origin,
+                });
+            }
         }
 
         // B. Other scales (e.g. 1.0x and 2.0x) across all 4 stress backgrounds
@@ -706,7 +727,11 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                         quality_max: 10_200,
                         hq_pct: (20 + bi * 22).min(100) as u32,
                         condition_idx: cond_idx,
-                        condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
+                        condition_phase: if cond_idx == 2 {
+                            [0.00, 0.25, 0.55, 0.82][(theme.id() as usize + bi) % 4]
+                        } else {
+                            0.0
+                        },
                         buffs: sample_buffs_for_case(bi + 1),
                     },
                     bg,

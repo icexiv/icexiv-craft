@@ -46,12 +46,9 @@ pub use character_stats::{
 };
 pub use condition::{
     ALL_CONDITIONS, ConditionClassification, ConditionTextAnalysis, ConditionTextCandidate,
-    ConditionTextHint, OrbClassification, OrbHsvStats, analyze_condition_text,
-    analyze_condition_text_with_polarity, analyze_condition_text_without_templates,
-    classify_condition_joint, classify_condition_joint_with_flag,
-    classify_condition_joint_with_flag_and_polarity, classify_condition_orb,
-    fuse_condition_signals, fuse_condition_signals_with_flag, observable_condition_mask,
-    orb_condition_likelihoods, parse_condition_text, rgb_to_hsv, verify_condition_with_text,
+    ConditionTextHint, MIN_CONDITION_TEXT_ZNCC, analyze_condition_text,
+    analyze_condition_text_with_polarity, classify_condition_text,
+    classify_condition_text_with_polarity, parse_condition_text, rgb_to_hsv,
 };
 pub use cosmic_windows::{
     WKS_MISSION_BASE_HEIGHT, WKS_MISSION_BASE_WIDTH, WKS_MISSION_BOARD_DEBOUNCE_FRAMES,

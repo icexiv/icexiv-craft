@@ -827,9 +827,11 @@ pub(crate) fn topbar_card(
                             for opt in &model_options {
                                 let is_active = state.active_model.loaded_in_memory
                                     && opt.id == state.active_model.id;
-                                if ui.selectable_label(is_active, &opt.label).clicked()
-                                    && !is_active
-                                {
+                                let mut row = ui.selectable_label(is_active, &opt.label);
+                                if let Some(ref summary) = opt.summary {
+                                    row = row.on_hover_text(summary);
+                                }
+                                if row.clicked() && !is_active {
                                     actions.push(Message::ActivateModel(opt.id.clone()));
                                 }
                             }

@@ -25,6 +25,7 @@ use crate::theme::{
     toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
+use crate::ui::notifications::open_https_url;
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
     match state.settings_tab {
@@ -1888,7 +1889,33 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                     p.danger,
                                     p.danger_soft,
                                 );
+                                if let Some(notes_url) = entry.https_notes_url() {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if secondary_button(ui, "说明 ↗", p)
+                                                .on_hover_text(format!(
+                                                    "在浏览器查看模型说明\n{notes_url}"
+                                                ))
+                                                .clicked()
+                                            {
+                                                open_https_url(ui.ctx(), notes_url);
+                                            }
+                                        },
+                                    );
+                                }
                             });
+                            if let Some(summary) = entry.summary_text() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(summary)
+                                            .size(12.2)
+                                            .color(p.disabled_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
                     }
                     CompatibilityStatus::Compatible => {
@@ -1928,6 +1955,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                                         if is_active {
                                             pill_badge(ui, "当前使用", p.progress, p.progress_soft);
                                         } else if is_local {
@@ -1941,9 +1969,27 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                         {
                                             actions.push(Message::DownloadModel(entry.id.clone()));
                                         }
+                                        if let Some(notes_url) = entry.https_notes_url()
+                                            && secondary_button(ui, "说明 ↗", p)
+                                                .on_hover_text(format!(
+                                                    "在浏览器查看模型说明\n{notes_url}"
+                                                ))
+                                                .clicked()
+                                        {
+                                            open_https_url(ui.ctx(), notes_url);
+                                        }
                                     },
                                 );
                             });
+                            if let Some(summary) = entry.summary_text() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(summary).size(12.2).color(p.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
                     }
                 }

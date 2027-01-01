@@ -232,6 +232,14 @@ fn test_committed_manifest_matches_registry_and_contract() {
         assert_eq!(m.arch.action_dim, 38);
         assert_eq!(m.arch.value_heads, 8);
         assert_eq!(m.arch.param_count, 257_518);
+        assert!(m.summary_text().is_some());
+        let expected_notes_url = match *expected_id {
+            "craft-rl-v1" => "https://craft.icexiv.top/docs/models/v1",
+            "craft-rl-v1-1231" => "https://craft.icexiv.top/docs/models/v1#v1-1231",
+            other => panic!("unexpected model id {other}"),
+        };
+        assert_eq!(m.notes_url.as_deref(), Some(expected_notes_url));
+        assert_eq!(m.https_notes_url(), Some(expected_notes_url));
         assert_eq!(
             m.urls.cn_cdn.as_deref(),
             Some(
@@ -437,6 +445,12 @@ suite = "unit-test"
         err.contains("conflicts with manifest version"),
         "unexpected error: {err}"
     );
+
+    // Non-HTTPS notes_url must be rejected
+    let mut bad_notes = baseline.clone();
+    bad_notes.models[0].notes_url = Some("http://craft.icexiv.top/docs/models/v1".to_string());
+    let err = verify_manifest_struct(&bad_notes, &registry, root, None).unwrap_err();
+    assert!(err.contains("https://"), "unexpected error: {err}");
 
     // Corrupted ICXV binary checksum
     let mut corrupted = synth_bytes.clone();

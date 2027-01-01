@@ -949,6 +949,7 @@ impl SimGearsetPreset {
 pub struct LocalModelOption {
     pub id: String,
     pub label: String,
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1857,6 +1858,7 @@ impl AppState {
                             &info.compact_badge(),
                             &entry.display_name,
                         ),
+                        summary: entry.summary_text().map(str::to_string),
                     });
                 }
             }
@@ -1877,6 +1879,7 @@ impl AppState {
                 out.push(LocalModelOption {
                     id,
                     label: format_model_dropdown_label(&meta.compact_badge(), &meta.display_name),
+                    summary: None,
                 });
             }
         }
@@ -1892,6 +1895,7 @@ impl AppState {
                     &self.active_model.compact_badge(),
                     &self.active_model.display_name,
                 ),
+                summary: None,
             });
         }
         out
@@ -7558,7 +7562,8 @@ impl AppState {
                 id: "craft-rl-v2-nextgen".to_string(),
                 version: "v2".to_string(),
                 display_name: "NextGen Craft RL v2 (未来架构预览)".to_string(),
-                summary: "实验性下一代模型架构，需升级新版客户端。".to_string(),
+                summary: Some("实验性下一代模型架构，需升级新版客户端。".to_string()),
+                notes_url: Some("https://craft.icexiv.top/docs/models/".to_string()),
                 released_at: "2027-06-01T00:00:00Z".to_string(),
                 abi_version: 2,
                 format: "icxv".to_string(),
@@ -7887,7 +7892,8 @@ fn audit_sample_manifest() -> ModelManifest {
                 id: "craft-rl-v1".to_string(),
                 version: "v1".to_string(),
                 display_name: "Craft RL v1 (H=192/3B · 38 动作)".to_string(),
-                summary: "128d/38a/8v · 192h/3B · 完整 38 动作支持".to_string(),
+                summary: Some("通用模型：支持 38 动作与全版本配方。".to_string()),
+                notes_url: Some("https://craft.icexiv.top/docs/models/v1".to_string()),
                 released_at: "2026-12-28T00:00:00Z".to_string(),
                 abi_version: 1,
                 format: "icxv".to_string(),
@@ -7922,7 +7928,8 @@ fn audit_sample_manifest() -> ModelManifest {
                 id: "craft-rl-v1-compat".to_string(),
                 version: "v1-1220".to_string(),
                 display_name: "Craft RL v1 兼容档（仅基础能力）".to_string(),
-                summary: "128d/38a/8v · 能力裁剪兼容测试样例".to_string(),
+                summary: Some("能力裁剪兼容测试样例。".to_string()),
+                notes_url: None,
                 released_at: "2026-12-20T00:00:00Z".to_string(),
                 abi_version: 1,
                 format: "icxv".to_string(),

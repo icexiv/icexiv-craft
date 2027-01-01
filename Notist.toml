@@ -15,6 +15,7 @@ to = "katex.math"
 
 [site]
 title = "icexiv-craft 文档"
+base_url = "/docs/"
 content = "docs"
 theme = "builtins.book"
 directory_urls = true

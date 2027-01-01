@@ -1003,3 +1003,165 @@ fn legacy_models_dir_fallback_preserves_existing_icxv_weights_and_prefers_local_
         Some(preferred)
     );
 }
+
+#[test]
+fn model_entry_optional_summary_and_notes_url_deserialization_and_serialization() {
+    let manifest_json = r#"{
+  "schema_version": 1,
+  "generated_at": "2027-01-01T00:00:00Z",
+  "base_mirrors": {
+    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
+  },
+  "default_model_id": "craft-rl-v1-1231",
+  "models": [
+    {
+      "id": "craft-rl-v1-1231",
+      "version": "v1-1231",
+      "display_name": "Craft RL v1-1231",
+      "summary": "默认通用模型：改善强韧状态与高难配方表现。",
+      "notes_url": "https://craft.icexiv.top/docs/models/v1#v1-1231",
+      "released_at": "2026-12-31T01:45:00Z",
+      "abi_version": 1,
+      "format": "icxv",
+      "arch": {
+        "feature_dim": 128,
+        "hidden_dim": 192,
+        "num_res_blocks": 3,
+        "action_dim": 38,
+        "value_heads": 8,
+        "param_count": 257518
+      },
+      "capabilities": ["expert_puct"],
+      "sha256": "609ab4ae67c7cbeb361bc010d4bcb33fe4b1e76573232878f16b5dc8a2526882",
+      "size_bytes": 522032,
+      "filename": "craft-rl-v1-1231.icxv",
+      "urls": {
+        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1231/craft-rl-v1-1231.icxv",
+        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1231/craft-rl-v1-1231.icxv"
+      },
+      "min_app_version": "0.1.0",
+      "deprecated": false
+    },
+    {
+      "id": "craft-rl-v1",
+      "version": "v1",
+      "display_name": "Craft RL v1",
+      "released_at": "2026-12-27T21:35:00Z",
+      "abi_version": 1,
+      "format": "icxv",
+      "arch": {
+        "feature_dim": 128,
+        "hidden_dim": 192,
+        "num_res_blocks": 3,
+        "action_dim": 38,
+        "value_heads": 8,
+        "param_count": 257518
+      },
+      "capabilities": ["expert_puct"],
+      "sha256": "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
+      "size_bytes": 522032,
+      "filename": "craft-rl-v1.icxv",
+      "urls": {
+        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv"
+      },
+      "min_app_version": "0.1.0",
+      "deprecated": false
+    },
+    {
+      "id": "craft-rl-v1-1220",
+      "version": "v1-1220",
+      "display_name": "Craft RL v1-1220",
+      "summary": "   ",
+      "notes_url": "http://insecure.example.com/report",
+      "released_at": "2026-12-20T00:00:00Z",
+      "abi_version": 1,
+      "format": "icxv",
+      "arch": {
+        "feature_dim": 128,
+        "hidden_dim": 192,
+        "num_res_blocks": 3,
+        "action_dim": 38,
+        "value_heads": 8,
+        "param_count": 257518
+      },
+      "capabilities": ["expert_puct"],
+      "sha256": "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
+      "size_bytes": 522032,
+      "filename": "craft-rl-v1-1220.icxv",
+      "urls": {},
+      "min_app_version": "0.1.0",
+      "deprecated": true
+    }
+  ]
+}"#;
+
+    let manifest: ModelManifest =
+        serde_json::from_str(manifest_json).expect("manifest with/without optional fields parses");
+    manifest.validate().expect("manifest passes validation");
+
+    let with_fields = manifest
+        .find_model("craft-rl-v1-1231")
+        .expect("entry with summary and notes_url");
+    assert_eq!(
+        with_fields.summary.as_deref(),
+        Some("默认通用模型：改善强韧状态与高难配方表现。")
+    );
+    assert_eq!(
+        with_fields.summary_text(),
+        Some("默认通用模型：改善强韧状态与高难配方表现。")
+    );
+    assert_eq!(
+        with_fields.notes_url.as_deref(),
+        Some("https://craft.icexiv.top/docs/models/v1#v1-1231")
+    );
+    assert_eq!(
+        with_fields.https_notes_url(),
+        Some("https://craft.icexiv.top/docs/models/v1#v1-1231")
+    );
+
+    let without_fields = manifest
+        .find_model("craft-rl-v1")
+        .expect("legacy entry omitting summary and notes_url");
+    assert_eq!(without_fields.summary, None);
+    assert_eq!(without_fields.notes_url, None);
+    assert_eq!(without_fields.summary_text(), None);
+    assert_eq!(without_fields.https_notes_url(), None);
+
+    // Omitted Option::None fields must not be serialized as null.
+    let serialized_without =
+        serde_json::to_value(without_fields).expect("serialize entry without optional fields");
+    let obj_without = serialized_without.as_object().expect("json object");
+    assert!(!obj_without.contains_key("summary"));
+    assert!(!obj_without.contains_key("notes_url"));
+
+    // Blank summary and non-HTTPS notes_url are filtered out by UI helpers.
+    let sanitized = manifest
+        .find_model("craft-rl-v1-1220")
+        .expect("entry with blank summary and http notes_url");
+    assert_eq!(sanitized.summary_text(), None);
+    assert_eq!(sanitized.https_notes_url(), None);
+
+    // Committed repo manifest parses and exposes both summary and HTTPS notes_url.
+    let repo_raw = include_str!("../../../models/manifest.json");
+    let repo_manifest: ModelManifest =
+        serde_json::from_str(repo_raw).expect("parse committed models/manifest.json");
+    repo_manifest
+        .validate()
+        .expect("committed models/manifest.json is valid");
+    let repo_v1 = repo_manifest.find_model("craft-rl-v1").expect("v1");
+    let repo_1231 = repo_manifest
+        .find_model("craft-rl-v1-1231")
+        .expect("v1-1231");
+    assert!(repo_v1.summary_text().is_some());
+    assert_eq!(
+        repo_v1.https_notes_url(),
+        Some("https://craft.icexiv.top/docs/models/v1")
+    );
+    assert!(repo_1231.summary_text().is_some());
+    assert_eq!(
+        repo_1231.https_notes_url(),
+        Some("https://craft.icexiv.top/docs/models/v1#v1-1231")
+    );
+}

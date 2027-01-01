@@ -563,6 +563,31 @@ def validate_manifest_and_weights(
                 f"model {mid!r}: deprecated flag mismatch manifest={entry.get('deprecated')!r} "
                 f"vs registry={reg.get('deprecated')!r}"
             )
+        man_summary = entry.get("summary")
+        reg_summary = reg.get("summary")
+        if man_summary is not None and not isinstance(man_summary, str):
+            raise ValueError(f"model {mid!r}: summary must be a string if present")
+        if (man_summary or "").strip() != (reg_summary or "").strip():
+            raise ValueError(
+                f"model {mid!r}: summary mismatch between manifest and registry"
+            )
+        man_notes_url = entry.get("notes_url")
+        reg_notes_url = reg.get("notes_url")
+        if man_notes_url is not None:
+            if (
+                not isinstance(man_notes_url, str)
+                or not man_notes_url.startswith("https://")
+                or len(man_notes_url) <= len("https://")
+                or any(ch.isspace() for ch in man_notes_url)
+            ):
+                raise ValueError(
+                    f"model {mid!r}: notes_url must be a valid https:// URL, got {man_notes_url!r}"
+                )
+        if (man_notes_url or "").strip() != (reg_notes_url or "").strip():
+            raise ValueError(
+                f"model {mid!r}: notes_url mismatch manifest={man_notes_url!r} "
+                f"vs registry={reg_notes_url!r}"
+            )
 
         sha256_val = entry.get("sha256", "")
         if not isinstance(sha256_val, str) or not SHA256_RE.match(sha256_val):

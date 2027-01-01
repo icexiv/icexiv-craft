@@ -18,4 +18,5 @@
 # 模型与发布
 
 - [模型与更新](distribution/rl-and-release.md)
-- [v1 系列技术报告](models/v1.md)
+- [模型总览](models/index.md)
+  - [v1 系列技术报告](models/v1.md)

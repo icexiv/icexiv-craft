@@ -40,7 +40,10 @@ pub struct RegistryModelEntry {
     pub id: String,
     pub version: String,
     pub display_name: String,
-    pub summary: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub notes_url: Option<String>,
     pub released_at: String,
     pub source_path: String,
     pub published_filename: String,
@@ -425,11 +428,31 @@ pub fn generate_manifest_with_existing(
             (abi_version, arch, sha256, fnv1a_64, size_bytes)
         };
 
+        let normalized_summary = entry
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let normalized_notes_url = match entry
+            .notes_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => {
+                validate_https_url("notes_url", url)?;
+                Some(url.to_string())
+            }
+            None => None,
+        };
+
         models.push(ModelEntry {
             id: entry.id.clone(),
             version: entry.version.clone(),
             display_name: entry.display_name.clone(),
-            summary: entry.summary.clone(),
+            summary: normalized_summary,
+            notes_url: normalized_notes_url,
             released_at: entry.released_at.clone(),
             abi_version,
             format: ICXV_FORMAT.to_string(),
@@ -718,6 +741,41 @@ pub fn verify_manifest_struct_for_release(
             return Err(format!(
                 "model {:?}: deprecated flag mismatch (manifest {} vs registry {})",
                 entry.id, entry.deprecated, reg.deprecated
+            ));
+        }
+        let reg_summary = reg
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let man_summary = entry
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if man_summary != reg_summary {
+            return Err(format!(
+                "model {:?}: summary mismatch between manifest and registry",
+                entry.id
+            ));
+        }
+        let reg_notes_url = reg
+            .notes_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let man_notes_url = entry
+            .notes_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(url) = man_notes_url {
+            validate_https_url("notes_url", url)?;
+        }
+        if man_notes_url != reg_notes_url {
+            return Err(format!(
+                "model {:?}: notes_url mismatch (manifest {:?} vs registry {:?})",
+                entry.id, man_notes_url, reg_notes_url
             ));
         }
 

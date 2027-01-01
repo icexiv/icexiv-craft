@@ -11160,7 +11160,8 @@ mod tests {
             id: id.to_string(),
             version: version.to_string(),
             display_name: display_name.to_string(),
-            summary: format!("{display_name} summary"),
+            summary: Some(format!("{display_name} summary")),
+            notes_url: None,
             released_at: released_at.to_string(),
             abi_version,
             format: "icxv".to_string(),
@@ -19719,5 +19720,116 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn model_selector_renders_summary_and_opens_notes_url_without_jitter() {
+        let sha_a = "609ab4ae67c7cbeb361bc010d4bcb33fe4b1e76573232878f16b5dc8a2526882";
+        let sha_b = "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a";
+
+        let mut with_notes = make_fix834_model_entry(
+            "craft-rl-v1-1231",
+            "v1-1231",
+            "Craft RL v1-1231 (38 动作)",
+            "2026-12-31T01:45:00Z",
+            1,
+            sha_a,
+            false,
+        );
+        with_notes.summary = Some("默认通用模型：改善强韧状态与高难配方表现。".to_string());
+        with_notes.notes_url = Some("https://craft.icexiv.top/docs/models/v1#v1-1231".to_string());
+
+        let mut without_notes = make_fix834_model_entry(
+            "craft-rl-v1",
+            "v1",
+            "Craft RL v1 (38 动作)",
+            "2026-12-27T21:35:00Z",
+            1,
+            sha_b,
+            false,
+        );
+        without_notes.summary = None;
+        without_notes.notes_url = None;
+
+        let mut s = AppState::audit_settings_state(false);
+        s.settings_tab = state::SettingsTab::Model;
+        s.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        s.local_model_paths.clear();
+        s.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2027-01-01T00:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1-1231".to_string(),
+            models: vec![with_notes, without_notes],
+        });
+
+        let (_, out) = render_audit::render_state_to_image(&mut s, 1180, 960);
+        let texts = render_audit::collect_text_shapes(&out);
+        assert!(
+            texts.iter().any(|t| t
+                .text
+                .contains("默认通用模型：改善强韧状态与高难配方表现。")),
+            "settings model card must display model summary when present"
+        );
+        let notes_btns: Vec<_> = texts.iter().filter(|t| t.text == "说明 ↗").collect();
+        assert_eq!(
+            notes_btns.len(),
+            1,
+            "only entries with valid https notes_url should show 说明 ↗ button"
+        );
+
+        // Clicking 说明 ↗ must emit OpenUrl with the exact notes_url
+        let click_pos = notes_btns[0].rect.center();
+        let click_ctx = eframe::egui::Context::default();
+        crate::theme::setup_fonts(&click_ctx);
+        crate::theme::apply_theme(&click_ctx, s.config.theme_mode);
+        let mut collected_urls = Vec::new();
+        for frame in 0..5 {
+            let mut raw = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(1180.0, 960.0),
+                )),
+                time: Some((frame + 1) as f64 * 0.016),
+                ..Default::default()
+            };
+            match frame {
+                2 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                3 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                _ => {}
+            }
+            let out = click_ctx.run(raw, |ctx| {
+                ui::show(ctx, &mut s);
+            });
+            for cmd in out.platform_output.commands {
+                if let eframe::egui::OutputCommand::OpenUrl(open) = cmd {
+                    collected_urls.push(open.url);
+                }
+            }
+        }
+        assert!(
+            collected_urls
+                .iter()
+                .any(|u| u == "https://craft.icexiv.top/docs/models/v1#v1-1231"),
+            "clicking 说明 ↗ must emit OpenUrl for notes_url, got: {collected_urls:?}"
+        );
     }
 }

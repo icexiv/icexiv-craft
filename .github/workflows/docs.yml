@@ -1,0 +1,142 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "Notist.toml"
+      - "Notist.lock"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "Notist.toml"
+      - "Notist.lock"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Notist docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: docs-build-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build pinned Notist binary
+        run: nix build --no-update-lock-file --max-jobs 1 --cores 2 .#notist --out-link result-notist
+
+      - name: Cache Notist packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/notist
+          key: notist-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Notist.lock') }}
+          restore-keys: |
+            notist-pkgs-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch Notist dependencies
+        run: ./result-notist/bin/notist fetch
+
+      - name: Build static documentation site
+        run: ./result-notist/bin/notist ssg build --offline
+
+      - name: Verify generated HTML paths and model anchors
+        run: |
+          test -s notist-output/icexiv-craft-docs/index.html
+          test -s notist-output/icexiv-craft-docs/models/index.html
+          test -s notist-output/icexiv-craft-docs/models/v1/index.html
+          grep -q 'id="v1-1231"' notist-output/icexiv-craft-docs/models/v1/index.html
+          test ! -e notist-output/icexiv-craft-docs/_analytics
+
+      - name: Upload built docs artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-docs-site
+          path: notist-output/icexiv-craft-docs/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy to craft.icexiv.top/docs/
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: docs-deploy-server
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST || 'deploy@82.156.196.54' }}
+      DEPLOY_PATH: ${{ vars.DOCS_DEPLOY_PATH || '/docs/' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: craft-docs-site
+          path: dist
+
+      - name: Check docs artifact before deployment
+        run: |
+          test -s dist/index.html
+          test -s dist/models/index.html
+          test -s dist/models/v1/index.html
+          test ! -e dist/_analytics
+
+      - name: Configure isolated per-run SSH
+        env:
+          CRAFT_DOCS_DEPLOY_SSH_KEY: ${{ secrets.CRAFT_DOCS_DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          test -n "$CRAFT_DOCS_DEPLOY_SSH_KEY"
+          test -n "$DEPLOY_KNOWN_HOSTS"
+          ssh_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/docs-ssh.XXXXXX")"
+          chmod 700 "$ssh_dir"
+          key_file="${ssh_dir}/id_ed25519"
+          known_hosts_file="${ssh_dir}/known_hosts"
+          wrapper_file="${ssh_dir}/ssh-wrapper.sh"
+          printf '%s\n' "$CRAFT_DOCS_DEPLOY_SSH_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known_hosts_file"
+          chmod 600 "$known_hosts_file"
+          cat > "$wrapper_file" <<EOF
+          #!/bin/sh
+          exec ssh -i "${key_file}" -o "UserKnownHostsFile=${known_hosts_file}" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "\$@"
+          EOF
+          chmod 700 "$wrapper_file"
+          {
+            echo "DOCS_SSH_DIR=$ssh_dir"
+            echo "DOCS_SSH_WRAPPER=$wrapper_file"
+          } >> "$GITHUB_ENV"
+
+      - name: Sync docs to craft.icexiv.top:/docs/ (rrsync root /srv/craft.icexiv.top/www)
+        run: |
+          rsync -rlt --delete --delay-updates --chmod=D755,F644 \
+            --exclude='/_analytics/***' \
+            -e "$DOCS_SSH_WRAPPER" \
+            dist/ "${DEPLOY_HOST}:${DEPLOY_PATH}"
+
+      - name: Clean up per-run temporary SSH credentials
+        if: always()
+        run: |
+          if [ -n "${DOCS_SSH_DIR:-}" ] && [ -d "$DOCS_SSH_DIR" ]; then
+            rm -rf "$DOCS_SSH_DIR"
+          fi

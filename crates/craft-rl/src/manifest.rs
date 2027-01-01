@@ -286,8 +286,10 @@ pub struct ModelEntry {
     pub id: String,
     pub version: String,
     pub display_name: String,
-    #[serde(default)]
-    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_url: Option<String>,
     pub released_at: String,
     pub abi_version: u32,
     pub format: String,
@@ -313,6 +315,23 @@ fn default_min_app_version() -> String {
 }
 
 impl ModelEntry {
+    /// Return trimmed non-empty summary copy for UI display, if provided.
+    pub fn summary_text(&self) -> Option<&str> {
+        self.summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Return trimmed valid `https://` notes/report URL, if provided.
+    pub fn https_notes_url(&self) -> Option<&str> {
+        self.notes_url.as_deref().map(str::trim).filter(|u| {
+            u.starts_with("https://")
+                && u.len() > "https://".len()
+                && !u.contains(char::is_whitespace)
+        })
+    }
+
     pub fn compatibility(&self) -> CompatibilityStatus {
         self.compatibility_against(ICXV_MAX_ABI)
     }

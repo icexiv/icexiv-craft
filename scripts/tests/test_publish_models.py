@@ -258,6 +258,10 @@ class PublishModelsTest(unittest.TestCase):
         self.assertEqual(man_by_id["craft-rl-v1"]["format"], "icxv")
         self.assertEqual(man_by_id["craft-rl-v1"]["abi_version"], 1)
         self.assertEqual(
+            man_by_id["craft-rl-v1"]["notes_url"],
+            "https://craft.icexiv.top/docs/models/v1",
+        )
+        self.assertEqual(
             by_id["craft-rl-v1"]["tos_key"],
             "releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
         )
@@ -275,6 +279,10 @@ class PublishModelsTest(unittest.TestCase):
         self.assertEqual(man_by_id["craft-rl-v1-1231"]["version"], "v1-1231")
         self.assertEqual(man_by_id["craft-rl-v1-1231"]["format"], "icxv")
         self.assertEqual(man_by_id["craft-rl-v1-1231"]["abi_version"], 1)
+        self.assertEqual(
+            man_by_id["craft-rl-v1-1231"]["notes_url"],
+            "https://craft.icexiv.top/docs/models/v1#v1-1231",
+        )
         self.assertEqual(
             by_id["craft-rl-v1-1231"]["tos_key"],
             "releases/icexiv-craft/model-v1-1231/craft-rl-v1-1231.icxv",

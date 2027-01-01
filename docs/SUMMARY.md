@@ -20,3 +20,4 @@
 - [模型与更新](distribution/rl-and-release.md)
 - [模型总览](models/index.md)
   - [v1 系列技术报告](models/v1.md)
+  - [v2 系列技术报告](models/v2.md)

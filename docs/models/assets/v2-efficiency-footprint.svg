@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 514" role="img" aria-label="模型体积、1P 独占延迟与峰值内存对比">
+  <style>
+    .t-title { font-size: 13.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-panel { font-size: 11px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-sec { font-size: 10.5px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-sec-hi { font-size: 10.5px; font-weight: 700; fill: var(--fig-blue, #2563eb); }
+    .t-sub { font-size: 9.5px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-leg { font-size: 9.8px; fill: var(--fig-fg, #1f2430); }
+    .t-axis { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-val-hi { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.4px; font-weight: 700; fill: var(--fig-fg, #1f2430); }
+    .t-val { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-pill-teal { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .t-ref { font-size: 9px; font-weight: 600; fill: var(--fig-amber, #c26d06); }
+  </style>
+
+  <!-- Header -->
+  <circle cx="22" cy="22" r="4.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="34" y="26.5" class="t-title">模型体积与 1P 独占延迟 / 峰值内存对比</text>
+  <text x="704" y="26" text-anchor="end" class="t-sub">单物理核独占 · Ryzen 9 9950X3D2 · 通用 Release</text>
+  <line x1="16" y1="38" x2="704" y2="38" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+
+  <!-- Panel A: Model Weight Footprint -->
+  <rect x="16" y="48" width="688" height="108" rx="8" fill="var(--fig-muted, #f7f8fa)" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+  <text x="28" y="67" class="t-panel">(a) 模型权重落盘体积（FP16 / 原生二进制）</text>
+  <text x="692" y="67" text-anchor="end" class="t-sub">线性比例尺 0 – 600 KiB</text>
+  <text x="28" y="91" class="t-sec-hi">icexiv model-v2 (abi=2)</text>
+  <rect x="176.0" y="80" width="258.0" height="14" rx="3.5" fill="var(--fig-pill, #eef1f6)"/>
+  <rect x="176.0" y="80" width="107.7" height="14" rx="3.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="444.0" y="90.5" class="t-val-hi">250.5 KiB</text>
+  <text x="692" y="90.5" text-anchor="end" class="t-pill-teal">-50.9% · FP32 491.7 KiB 驻 L2</text>
+  <text x="28" y="115" class="t-sec">SirenCraft 2-ply (expert)</text>
+  <rect x="176.0" y="104" width="258.0" height="14" rx="3.5" fill="var(--fig-pill, #eef1f6)"/>
+  <rect x="176.0" y="104" width="165.6" height="14" rx="3.5" fill="var(--fig-amber, #c26d06)"/>
+  <text x="444.0" y="114.5" class="t-val">385.0 KiB</text>
+  <text x="692" y="114.5" text-anchor="end" class="t-sub">394,248 B (expert.net)</text>
+  <text x="28" y="139" class="t-sec">icexiv v1-1231 (abi=1)</text>
+  <rect x="176.0" y="128" width="258.0" height="14" rx="3.5" fill="var(--fig-pill, #eef1f6)"/>
+  <rect x="176.0" y="128" width="219.2" height="14" rx="3.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="444.0" y="138.5" class="t-val">509.8 KiB</text>
+  <text x="692" y="138.5" text-anchor="end" class="t-sub">FP32 1,019 KiB</text>
+
+  <!-- Shared Track Legend for (b) and (c) -->
+  <text x="16" y="178" class="t-panel">1P 单物理核实时开销对照</text>
+  <rect x="466" y="169" width="10" height="10" rx="2.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="481" y="177.5" class="t-leg">单炉赛道 1P (4 题)</text>
+  <rect x="598" y="169" width="10" height="10" rx="2.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="613" y="177.5" class="t-leg">宇宙赛道 1P (2 例)</text>
+
+  <rect x="150" y="187" width="256" height="19" rx="4" fill="var(--fig-muted, #f7f8fa)"/>
+  <text x="278" y="200" text-anchor="middle" class="t-panel">(b) 1P 单步均值延迟 (ms)</text>
+  <rect x="434" y="187" width="270" height="19" rx="4" fill="var(--fig-muted, #f7f8fa)"/>
+  <text x="569" y="200" text-anchor="middle" class="t-panel">(c) 1P 峰值内存 Peak RSS (MiB)</text>
+  <!-- Gridlines B & C -->
+  <g>
+    <line x1="150.0" y1="226" x2="150.0" y2="462" stroke="var(--fig-axis, #b8c2d1)" stroke-width="1.2"/>
+    <text x="150.0" y="476" text-anchor="middle" class="t-axis">0ms</text>
+    <line x1="218.0" y1="212" x2="218.0" y2="462" stroke="var(--fig-amber, #c26d06)" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="218.0" y="476" text-anchor="middle" class="t-axis">20ms</text>
+    <line x1="286.0" y1="226" x2="286.0" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="286.0" y="476" text-anchor="middle" class="t-axis">40ms</text>
+    <line x1="354.0" y1="226" x2="354.0" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="354.0" y="476" text-anchor="middle" class="t-axis">60ms</text>
+    <text x="223.0" y="222" class="t-ref">20ms 实时预算</text>
+    <line x1="434.0" y1="226" x2="434.0" y2="462" stroke="var(--fig-axis, #b8c2d1)" stroke-width="1.2"/>
+    <text x="434.0" y="476" text-anchor="middle" class="t-axis">0</text>
+    <line x1="482.5" y1="226" x2="482.5" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="482.5" y="476" text-anchor="middle" class="t-axis">30</text>
+    <line x1="530.9" y1="226" x2="530.9" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="530.9" y="476" text-anchor="middle" class="t-axis">60</text>
+    <line x1="579.4" y1="226" x2="579.4" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="579.4" y="476" text-anchor="middle" class="t-axis">90</text>
+    <line x1="627.8" y1="226" x2="627.8" y2="462" stroke="var(--fig-grid, #e6ebf2)" stroke-width="1" stroke-dasharray="2 3"/>
+    <text x="627.8" y="476" text-anchor="middle" class="t-axis">120</text>
+  </g>
+  <line x1="418" y1="188" x2="418" y2="476" stroke="var(--fig-border, #dfe4ec)" stroke-width="1" stroke-dasharray="3 3"/>
+  <rect x="12" y="229.0" width="696" height="29.5" rx="5" fill="var(--fig-blue-bg, #eff6ff)" stroke="var(--fig-blue-bd, #bfd8fe)" stroke-width="1"/>
+  <text x="18" y="248.5" class="t-sec-hi">model-v2 (20ms)</text>
+  <rect x="150.0" y="235.0" width="45.7" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="199.7" y="242.8" class="t-val-hi">13.4</text>
+  <rect x="150.0" y="245.5" width="35.5" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="189.5" y="253.3" class="t-val-hi">10.4</text>
+  <rect x="434.0" y="235.0" width="18.8" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="456.8" y="242.8" class="t-val-hi">11.7</text>
+  <rect x="434.0" y="245.5" width="16.2" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="454.2" y="253.3" class="t-val-hi">10.0</text>
+  <text x="18" y="281.0" class="t-sec">v1-1231 PUCT (20ms)</text>
+  <rect x="150.0" y="267.5" width="30.4" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="184.4" y="275.3" class="t-val">8.9</text>
+  <rect x="150.0" y="278.0" width="35.9" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="189.9" y="285.8" class="t-val">10.6</text>
+  <rect x="434.0" y="267.5" width="12.8" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="450.8" y="275.3" class="t-val">7.9</text>
+  <rect x="434.0" y="278.0" width="12.7" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="450.7" y="285.8" class="t-val">7.9</text>
+  <rect x="12" y="294.0" width="696" height="29.5" rx="5" fill="var(--fig-muted, #f7f8fa)" opacity="0.55"/>
+  <text x="18" y="313.5" class="t-sec">v1-1231 SH-Det (20ms)</text>
+  <rect x="150.0" y="300.0" width="57.3" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <rect x="209.3" y="299.5" width="26" height="9.5" rx="2" fill="var(--fig-muted, #f7f8fa)"/>
+  <rect x="205.7" y="310.0" width="26" height="9.5" rx="2" fill="var(--fig-muted, #f7f8fa)"/>
+  <text x="211.3" y="307.8" class="t-val">16.9</text>
+  <rect x="150.0" y="310.5" width="53.7" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="207.7" y="318.3" class="t-val">15.8</text>
+  <rect x="434.0" y="300.0" width="12.9" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="450.9" y="307.8" class="t-val">8.0</text>
+  <rect x="434.0" y="310.5" width="12.4" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="450.4" y="318.3" class="t-val">7.7</text>
+  <text x="18" y="346.0" class="t-sec">v1-1231 SH-Det (50ms)</text>
+  <rect x="150.0" y="332.5" width="142.2" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="296.2" y="340.3" class="t-val">41.8</text>
+  <rect x="150.0" y="343.0" width="134.6" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="288.6" y="350.8" class="t-val">39.6</text>
+  <rect x="434.0" y="332.5" width="17.0" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="455.0" y="340.3" class="t-val">10.5</text>
+  <rect x="434.0" y="343.0" width="16.3" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="454.3" y="350.8" class="t-val">10.1</text>
+  <rect x="12" y="359.0" width="696" height="29.5" rx="5" fill="var(--fig-muted, #f7f8fa)" opacity="0.55"/>
+  <text x="18" y="378.5" class="t-sec">SirenCraft 2-ply</text>
+  <rect x="150.0" y="365.0" width="9.2" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="163.2" y="372.8" class="t-val">2.7</text>
+  <rect x="150.0" y="375.5" width="22.1" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="176.1" y="383.3" class="t-val">6.5</text>
+  <rect x="434.0" y="365.0" width="146.3" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="584.3" y="372.8" class="t-val">90.5</text>
+  <rect x="434.0" y="375.5" width="136.0" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="574.0" y="383.3" class="t-val">84.2</text>
+  <text x="18" y="411.0" class="t-sec">CraftZero v2 Pure Net</text>
+  <rect x="150.0" y="397.5" width="14.2" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="168.2" y="405.3" class="t-val">4.2</text>
+  <rect x="150.0" y="408.0" width="13.7" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="167.7" y="415.8" class="t-val">4.0</text>
+  <rect x="434.0" y="397.5" width="24.9" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="462.9" y="405.3" class="t-val">15.4</text>
+  <rect x="434.0" y="408.0" width="24.4" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="462.4" y="415.8" class="t-val">15.1</text>
+  <rect x="12" y="424.0" width="696" height="29.5" rx="5" fill="var(--fig-muted, #f7f8fa)" opacity="0.55"/>
+  <text x="18" y="443.5" class="t-sec">CraftZero v2 512</text>
+  <rect x="150.0" y="430.0" width="126.5" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="280.5" y="437.8" class="t-val">37.2</text>
+  <rect x="150.0" y="440.5" width="195.0" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="349.0" y="448.3" class="t-val">57.3</text>
+  <rect x="434.0" y="430.0" width="192.7" height="8.5" rx="2" fill="var(--fig-blue, #2563eb)"/>
+  <text x="630.7" y="437.8" class="t-val">119.3</text>
+  <rect x="434.0" y="440.5" width="76.7" height="8.5" rx="2" fill="var(--fig-teal, #0f766e)"/>
+  <text x="514.7" y="448.3" class="t-val">47.5</text>
+
+  <!-- Footer Notes -->
+  <line x1="16" y1="484" x2="704" y2="484" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+  <text x="16" y="498" class="t-sub">静态宏参考 Raphael-RS Optimal：单炉 1,106 ms/宏 · 300.2 MiB，宇宙 13,593 ms/宏 · 2,026.5 MiB。</text>
+  <text x="16" y="510" class="t-sub">宇宙 16 档全量 Max RSS：model-v2 DualBox 20.69 MiB / cap1 14.59 MiB（v1-1231 为 24.09 / 17.93 MiB）。</text>
+</svg>

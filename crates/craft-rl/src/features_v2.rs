@@ -38,8 +38,8 @@ use craft_sim::{
 use crate::features_v1::CraftStateExtView;
 use crate::icxv::{FeatureGroupEntry, FeatureSchema};
 
-/// Total `features_v2` dimension (`16 * 16 = 256`, strictly 16-lane SIMD aligned).
-pub const ICXV_FEATURE_DIM_V2: usize = 256;
+/// Total `features_v2` dimension (`17 * 16 = 272`, strictly 16-lane SIMD aligned).
+pub const ICXV_FEATURE_DIM_V2: usize = 272;
 
 /// Native 11-state condition count (`Sturdy` and `Robust` separated).
 pub const RL_NUM_CONDITIONS_V2: usize = 11;
@@ -47,10 +47,10 @@ pub const RL_NUM_CONDITIONS_V2: usize = 11;
 /// Stationary orb feature count (`10`, omitting dead `Poor`).
 pub const RL_NUM_STATIC_ORB_V2: usize = 10;
 
-/// Stack capacity for [`SparseFeatureVecV2`] (comfortably exceeds max possible nonzeros <= 128).
-pub const SPARSE_V2_MAX_ENTRIES: usize = 160;
+/// Stack capacity for [`SparseFeatureVecV2`] (comfortably exceeds max possible nonzeros <= 136).
+pub const SPARSE_V2_MAX_ENTRIES: usize = 168;
 
-/// Group offsets & dimensions for compact 256-dim `features_v2`.
+/// Group offsets & dimensions for compact 272-dim `features_v2` (256d base + 16d MultiTier Tents).
 pub const V2_OFF_TENT_REM_QUALITY: usize = 0;
 pub const V2_DIM_TENT_REM_QUALITY: usize = 32;
 pub const V2_OFF_TENT_REM_PROGRESS: usize = 32;
@@ -85,8 +85,13 @@ pub const V2_OFF_DENSE_CONTEXT: usize = 224;
 pub const V2_DIM_DENSE_CONTEXT: usize = 25;
 pub const V2_OFF_CONDITIONING: usize = 249;
 pub const V2_DIM_CONDITIONING: usize = 7;
+pub const V2_OFF_TENT_REM_Q_T1: usize = 256;
+pub const V2_DIM_TENT_REM_Q_T1: usize = 8;
+pub const V2_OFF_TENT_REM_Q_T2: usize = 264;
+pub const V2_DIM_TENT_REM_Q_T2: usize = 8;
 
-const _: () = assert!(V2_OFF_CONDITIONING + V2_DIM_CONDITIONING == ICXV_FEATURE_DIM_V2);
+const _: () = assert!(V2_OFF_TENT_REM_Q_T2 + V2_DIM_TENT_REM_Q_T2 == ICXV_FEATURE_DIM_V2);
+const _: () = assert!(ICXV_FEATURE_DIM_V2.is_multiple_of(16));
 
 /// Index of `splendorous_good_bonus` (`1.75x` Good bonus flag) in `features_v2`.
 pub const V2_IDX_SPLENDOROUS_GOOD_BONUS: usize = V2_OFF_CHARGES_FLAGS + 6;
@@ -133,10 +138,15 @@ pub const TENT_CP_KNOTS: [f32; V2_DIM_TENT_CP] = [
 /// Compact tent knots for active `MaterialMiracle` remaining seconds (`1..=45`, 6 knots).
 pub const TENT_MATERIAL_MIRACLE_KNOTS: [f32; V2_DIM_TENT_MM] = [1.0, 6.0, 12.0, 20.0, 32.0, 45.0];
 
-/// Canonical default `feature_mask_lo` for the 17-group 256-dim `features_v2` schema (bits `0..17` = `0x1_FFFF`).
-pub const ICXV_V2_DEFAULT_FEATURE_MASK_LO: u64 = 0x1_FFFF;
+/// Non-uniform tent knots for MultiTier `remaining_quality_to_tier_k / base_quality` (8 knots,
+/// matching `features_v2_afterstate` v2.1 `V21_REM_Q_TIER_KNOTS`).
+pub const TENT_REM_Q_TIER_KNOTS: [f32; V2_DIM_TENT_REM_Q_T1] =
+    [0.0, 3.0, 8.0, 16.0, 28.0, 48.0, 80.0, 130.0];
 
-/// Canonical 17-group 256-dim `FeatureSchema` for `features_v2`.
+/// Canonical default `feature_mask_lo` for the 19-group 272-dim `features_v2` schema (bits `0..19` = `0x7_FFFF`).
+pub const ICXV_V2_DEFAULT_FEATURE_MASK_LO: u64 = 0x7_FFFF;
+
+/// Canonical 19-group 272-dim `FeatureSchema` for `features_v2`.
 pub fn canonical_feature_schema_v2() -> FeatureSchema {
     FeatureSchema {
         schema_ver: 2,
@@ -241,6 +251,18 @@ pub fn canonical_feature_schema_v2() -> FeatureSchema {
                 group_id: 17,
                 offset: V2_OFF_CONDITIONING as u16,
                 dim: V2_DIM_CONDITIONING as u16,
+                flags: 1,
+            },
+            FeatureGroupEntry {
+                group_id: 18,
+                offset: V2_OFF_TENT_REM_Q_T1 as u16,
+                dim: V2_DIM_TENT_REM_Q_T1 as u16,
+                flags: 1,
+            },
+            FeatureGroupEntry {
+                group_id: 19,
+                offset: V2_OFF_TENT_REM_Q_T2 as u16,
+                dim: V2_DIM_TENT_REM_Q_T2 as u16,
                 flags: 1,
             },
         ],
@@ -762,6 +784,7 @@ pub struct StaticFeatureContextV2 {
     quality_tiers: [u32; 3],
     weights: UtilityWeights,
     goal_q: u32,
+    is_multi_tier: bool,
     q_ref: f32,
     inv_max_p: f32,
     inv_bp: f32,
@@ -889,6 +912,7 @@ impl StaticFeatureContextV2 {
             quality_tiers,
             weights: clean_weights,
             goal_q,
+            is_multi_tier,
             q_ref,
             inv_max_p: 1.0 / (spec.max_progress.max(1) as f32),
             inv_bp: 1.0 / params.bp,
@@ -1402,6 +1426,14 @@ impl StaticFeatureContextV2 {
         // ---- Group 17 dynamic horizon_active mirror [254] ----
         if view.max_steps_remaining.is_some() {
             out.push(V2_OFF_CONDITIONING + 5, 1.0);
+        }
+
+        // ---- Groups 18 & 19 [256..272): MultiTier remaining quality to Tier 1 & Tier 2 Tents ----
+        if self.is_multi_tier {
+            let rem_q1 = tiers[0].saturating_sub(state.quality) as f32 * self.inv_bq;
+            push_tent_basis(out, V2_OFF_TENT_REM_Q_T1, &TENT_REM_Q_TIER_KNOTS, rem_q1);
+            let rem_q2 = tiers[1].saturating_sub(state.quality) as f32 * self.inv_bq;
+            push_tent_basis(out, V2_OFF_TENT_REM_Q_T2, &TENT_REM_Q_TIER_KNOTS, rem_q2);
         }
     }
 }
@@ -1955,5 +1987,65 @@ fn compute_white_orb_quality_ub(
         q_ub_white,
         q_gain_ub,
         byregot_now,
+    }
+}
+
+#[cfg(test)]
+mod multitier_v2_tests {
+    use super::*;
+    use craft_sim::{CrafterProfile, damaged_waterway_component_preset};
+
+    #[test]
+    fn features_v2_272d_multitier_tents_activate_only_on_multitier_and_sum_to_one() {
+        assert_eq!(ICXV_FEATURE_DIM_V2, 272);
+        let schema = canonical_feature_schema_v2();
+        let total_dim: usize = schema.entries.iter().map(|e| usize::from(e.dim)).sum();
+        assert_eq!(total_dim, 272);
+
+        let spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        let st = ExpertState::initial(&spec);
+
+        // Single-tier recipe: MultiTier Tents [256..272) must stay strictly zero
+        let single_ctx = StaticFeatureContextV2::new(
+            &spec,
+            [spec.max_quality, spec.max_quality, spec.max_quality],
+            UtilityWeights::continuous_hq(),
+            0.5,
+            false,
+        );
+        let single_dense = single_ctx.encode_state_dense(&st, None);
+        assert!(
+            single_dense[V2_OFF_TENT_REM_Q_T1..ICXV_FEATURE_DIM_V2]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+
+        // MultiTier recipe: both rem_q_t1 and rem_q_t2 tents activate and each sums to 1.0
+        let multi_ctx = StaticFeatureContextV2::new(
+            &spec,
+            [
+                spec.max_quality / 3,
+                spec.max_quality * 2 / 3,
+                spec.max_quality,
+            ],
+            UtilityWeights {
+                w_hq: 0.0,
+                w_tiers: [0.3, 0.3, 0.4],
+            },
+            0.5,
+            false,
+        );
+        let multi_dense = multi_ctx.encode_state_dense(&st, None);
+        let sum_t1: f32 = multi_dense[V2_OFF_TENT_REM_Q_T1..V2_OFF_TENT_REM_Q_T2]
+            .iter()
+            .sum();
+        let sum_t2: f32 = multi_dense[V2_OFF_TENT_REM_Q_T2..ICXV_FEATURE_DIM_V2]
+            .iter()
+            .sum();
+        assert!((sum_t1 - 1.0).abs() < 1e-6, "sum_t1={sum_t1}");
+        assert!((sum_t2 - 1.0).abs() < 1e-6, "sum_t2={sum_t2}");
+        // Verify sparse vs dense exact parity
+        let multi_sp = multi_ctx.encode_state_sparse(&st, None);
+        assert_eq!(multi_sp.to_dense(), multi_dense);
     }
 }

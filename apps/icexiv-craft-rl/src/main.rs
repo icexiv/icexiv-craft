@@ -1925,12 +1925,18 @@ fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
     };
     let dyn_f =
         encode_afterstate_dynamic_versioned(v_model.feature_version, &af, &spec, &v_ctx, None, 85);
-    let v0 = v_model.eval_sparse(&v_model.prepare_static(&v_ctx), &dyn_f);
+    let v0 = v_model.eval_sparse_with_dueling(&v_model.prepare_static(&v_ctx), &dyn_f);
     let v1 = reloaded
         .value_model
-        .eval_sparse(&reloaded.value_model.prepare_static(&v_ctx), &dyn_f);
-    let dv = (v0.v_craft - v1.v_craft).abs();
-    let ds = (v0.seconds - v1.seconds).abs();
+        .eval_sparse_with_dueling(&reloaded.value_model.prepare_static(&v_ctx), &dyn_f);
+    let dv = (v0.value.v_craft - v1.value.v_craft).abs();
+    let ds = (v0.value.seconds - v1.value.seconds).abs();
+    let max_dduel = v0
+        .d_raw
+        .iter()
+        .zip(v1.d_raw.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
 
     let mut max_logit_diff = 0.0f32;
     if let (Some(p0), Some(p1)) = (pi_model.as_ref(), reloaded.policy_model.as_ref()) {
@@ -1951,7 +1957,7 @@ fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
             .as_ref()
             .map_or(0, |_| PiTiny::fp32_weight_bytes());
     println!(
-        "export-icxv2 OK -> {} | disk={} B ({:.2} KiB) | ram_fp32={} B ({:.2} KiB) | sha256={} | drift: dv={:.2e} ds={:.2e}s max_dlogit={:.2e} | v_blocks={} pi_blocks={}",
+        "export-icxv2 OK -> {} | disk={} B ({:.2} KiB) | ram_fp32={} B ({:.2} KiB) | sha256={} | drift: dv={:.2e} ds={:.2e}s max_dduel={:.2e} max_dlogit={:.2e} | v_blocks={} pi_blocks={}",
         op.display(),
         raw.len(),
         raw.len() as f64 / 1024.0,
@@ -1960,6 +1966,7 @@ fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
         sha_hex,
         dv,
         ds,
+        max_dduel,
         max_logit_diff,
         reloaded.value_model.metadata.feature_blocks.len(),
         reloaded

@@ -17,7 +17,8 @@ use craft_rl::features_v2::StaticFeatureContextV2;
 use craft_rl::simd_ops::detected_simd_isa;
 use craft_rl::{
     AfterstateNnue, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
-    AfterstateStaticContext, AfterstateV2, AnyIcxvCheckpoint, ICXV_MAGIC, NextOrbMode, PiTiny,
+    AfterstateStaticContext, AfterstateV2, AnyIcxvCheckpoint, ICXV_MAGIC, NextOrbMode,
+    PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny,
     apply_zero_step_free_action, encode_afterstate_dynamic_versioned, is_zero_step_free_action,
 };
 use craft_sim::{ExpertAction, ExpertSim, ExpertState};
@@ -415,17 +416,33 @@ pub fn run_val_ood_v2_afterstate(
         }
     };
 
+    let v_arch_mid = if model.pairwise {
+        "256->[PW128]"
+    } else {
+        "256"
+    };
+    let v_arch_out = if model.has_condition_dueling {
+        "2+11D"
+    } else {
+        "2"
+    };
     if let Some(_pi) = policy.as_deref() {
         let total_kib =
             (model.instance_fp32_weight_bytes() + PiTiny::fp32_weight_bytes()) as f64 / 1024.0;
         println!(
-            "[val-ood-v2-afterstate] loaded ({fmt_tag}) V_as: feat={} ({}d) {}->256->{}->32->2 ({:.1} KiB) act={} | PiTiny: 256->96->48->38 ({:.1} KiB) | total={:.1} KiB FP32 | reuse={} atm={} | SIMD={:?}",
+            "[val-ood-v2-afterstate] loaded ({fmt_tag}) V_as: feat={} ({}d) {}->{}->{}->32->{} ({:.2} KiB) act={} | PiTiny: {}->{}->{}->{} ({:.2} KiB) | total={:.2} KiB FP32 | reuse={} atm={} | SIMD={:?}",
             model.feature_version.name(),
             model.in_dim,
             model.in_dim,
+            v_arch_mid,
             model.h2_dim,
+            v_arch_out,
             model.instance_fp32_weight_bytes() as f64 / 1024.0,
             model.activation.name(),
+            PI_TINY_IN_DIM,
+            PI_TINY_H1_DIM,
+            PI_TINY_H2_DIM,
+            PI_TINY_OUT_DIM,
             PiTiny::fp32_weight_bytes() as f64 / 1024.0,
             total_kib,
             cfg.enable_tree_reuse,
@@ -434,11 +451,13 @@ pub fn run_val_ood_v2_afterstate(
         );
     } else {
         println!(
-            "[val-ood-v2-afterstate] loaded ({fmt_tag}) model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={} | SIMD={:?}",
+            "[val-ood-v2-afterstate] loaded ({fmt_tag}) model: feat={} ({}d) shape={}->{}->{}->32->{} ({} params, {:.2} KiB) act={} | SIMD={:?}",
             model.feature_version.name(),
             model.in_dim,
             model.in_dim,
+            v_arch_mid,
             model.h2_dim,
+            v_arch_out,
             model.instance_param_count(),
             model.instance_fp32_weight_bytes() as f64 / 1024.0,
             model.activation.name(),
@@ -547,11 +566,7 @@ pub fn run_bench_v2_afterstate(
     budget_ms: u64,
     width: usize,
 ) -> Result<(), String> {
-    let model = AfterstateNnue::load_from_file(weights_path)?;
-    let policy = match policy_path {
-        Some(pp) => Some(PiTiny::load_from_file(pp)?),
-        None => None,
-    };
+    let (model, policy, _fmt_tag) = load_v2_weights_and_policy(weights_path, policy_path)?;
     let suite = build_frozen_val_ood_v1();
     let expert_case = suite
         .iter()
@@ -660,11 +675,13 @@ pub fn run_bench_v2_afterstate(
 
     println!("=== v2-afterstate / v2-hybrid Microbenchmark ===");
     println!(
-        "V_as: {} | feat={} ({}d) h2={} act={} | params={} | FP32={:.2} KiB | SIMD={:?}",
+        "V_as: {} | feat={} ({}d) h2={} pairwise={} duel11={} act={} | params={} | FP32={:.2} KiB | SIMD={:?}",
         weights_path.display(),
         model.feature_version.name(),
         model.in_dim,
         model.h2_dim,
+        model.pairwise,
+        model.has_condition_dueling,
         model.activation.name(),
         model.instance_param_count(),
         model.instance_fp32_weight_bytes() as f64 / 1024.0,

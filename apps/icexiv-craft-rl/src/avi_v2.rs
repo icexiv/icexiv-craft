@@ -19,17 +19,19 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use craft_rl::features_v2::condition_index_v2;
 use craft_rl::{
     AfterstateActivation, AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue,
     AfterstateNnueGrads, AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
-    NNUE_H1_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_OUT_DIM, SparseFeature,
+    NNUE_COND_DUEL_DIM, NNUE_H1_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_OUT_DIM, SparseFeature,
     afterstate_feature_blocks, apply_zero_step_free_action, encode_afterstate_dynamic_versioned,
     eval_action_1ply_with_max_steps, eval_state_1ply_best_with_max_steps,
     expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
     speed_pref_to_lambda,
 };
 use craft_sim::{
-    EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState, unified_terminal_reward,
+    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState,
+    unified_terminal_reward,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,14 @@ pub(crate) struct AviSample {
     pub features: Vec<SparseFeature>,
     pub target_v: f32,
     pub target_s: f32,
+    /// Native 11-state condition index realized right after this Afterstate.
+    pub duel_cond_idx: u8,
+    /// True when this Afterstate had >= 2 stochastic orb outcomes AND a realized Bellman backup `B_{t+1}`.
+    pub duel_valid: bool,
+    /// Realized next-state Bellman value `B_{t+1}` for stop-grad Condition-Dueling Huber supervision.
+    pub duel_next_b_v: f32,
+    /// Exact orb transition distribution `p(c | τ)` for zero-mean centering.
+    pub duel_orb_probs: [f32; NNUE_COND_DUEL_DIM],
 }
 
 /// Pre-allocated per-chunk gradient scratch for zero-allocation deterministic Rayon minibatch SGD.
@@ -192,6 +202,15 @@ pub(crate) fn accumulate_minibatch_grads_scalar(
         b_v += f64::from(lv);
         b_s += f64::from(ls);
         model.backward_accumulate_sparse(&sample.features, &cache, d_o0, d_o1, grads);
+        if model.has_condition_dueling && sample.duel_valid {
+            let _ = AfterstateNnue::accumulate_condition_dueling_grad_stop_grad(
+                &cache,
+                usize::from(sample.duel_cond_idx),
+                &sample.duel_orb_probs,
+                sample.duel_next_b_v,
+                grads,
+            );
+        }
     }
     (b_tot, b_v, b_s)
 }
@@ -244,6 +263,15 @@ pub(crate) fn accumulate_minibatch_grads_parallel(
                     c_v += f64::from(lv);
                     c_s += f64::from(ls);
                     model.backward_accumulate_sparse(&sample.features, &cache, d_o0, d_o1, local_g);
+                    if model.has_condition_dueling && sample.duel_valid {
+                        let _ = AfterstateNnue::accumulate_condition_dueling_grad_stop_grad(
+                            &cache,
+                            usize::from(sample.duel_cond_idx),
+                            &sample.duel_orb_probs,
+                            sample.duel_next_b_v,
+                            local_g,
+                        );
+                    }
                 }
                 (c_tot, c_v, c_s)
             })
@@ -312,20 +340,25 @@ pub(crate) struct AdamState {
     v_w4: [f32; NNUE_H3_DIM * NNUE_OUT_DIM],
     m_b4: [f32; NNUE_OUT_DIM],
     v_b4: [f32; NNUE_OUT_DIM],
+    m_w_dv: [f32; NNUE_H3_DIM * NNUE_COND_DUEL_DIM],
+    v_w_dv: [f32; NNUE_H3_DIM * NNUE_COND_DUEL_DIM],
+    m_b_dv: [f32; NNUE_COND_DUEL_DIM],
+    v_b_dv: [f32; NNUE_COND_DUEL_DIM],
 }
 
 impl AdamState {
     pub(crate) fn new_for_model(model: &AfterstateNnue) -> Self {
         let in_dim = model.in_dim;
         let h2_dim = model.h2_dim;
+        let w2_len = model.w2.len();
         Self {
             t: 0,
             m_w1: vec![0.0; in_dim * NNUE_H1_DIM],
             v_w1: vec![0.0; in_dim * NNUE_H1_DIM],
             m_b1: [0.0; NNUE_H1_DIM],
             v_b1: [0.0; NNUE_H1_DIM],
-            m_w2: vec![0.0; NNUE_H1_DIM * h2_dim],
-            v_w2: vec![0.0; NNUE_H1_DIM * h2_dim],
+            m_w2: vec![0.0; w2_len],
+            v_w2: vec![0.0; w2_len],
             m_b2: vec![0.0; h2_dim],
             v_b2: vec![0.0; h2_dim],
             m_w3: vec![0.0; h2_dim * NNUE_H3_DIM],
@@ -336,6 +369,10 @@ impl AdamState {
             v_w4: [0.0; NNUE_H3_DIM * NNUE_OUT_DIM],
             m_b4: [0.0; NNUE_OUT_DIM],
             v_b4: [0.0; NNUE_OUT_DIM],
+            m_w_dv: [0.0; NNUE_H3_DIM * NNUE_COND_DUEL_DIM],
+            v_w_dv: [0.0; NNUE_H3_DIM * NNUE_COND_DUEL_DIM],
+            m_b_dv: [0.0; NNUE_COND_DUEL_DIM],
+            v_b_dv: [0.0; NNUE_COND_DUEL_DIM],
         }
     }
 
@@ -428,6 +465,22 @@ impl AdamState {
             &mut self.v_b4,
             false,
         );
+        if model.has_condition_dueling {
+            update_slice(
+                &mut model.w_dv,
+                &grads.w_dv,
+                &mut self.m_w_dv,
+                &mut self.v_w_dv,
+                true,
+            );
+            update_slice(
+                &mut model.b_dv,
+                &grads.b_dv,
+                &mut self.m_b_dv,
+                &mut self.v_b_dv,
+                false,
+            );
+        }
     }
 }
 
@@ -436,10 +489,14 @@ struct RecordedAfterstate {
     /// Exact 1-ply Bellman backup `(B^V, B^S)` at the decision state immediately following this Afterstate.
     next_b_v: f32,
     next_b_s: f32,
+    has_next_b_v: bool,
     /// Whether the action taken at the decision state immediately following this Afterstate was greedy.
     next_was_greedy: bool,
     /// Animation seconds elapsed between this Afterstate and the next recorded Afterstate (or terminal).
     dt_after: f32,
+    duel_cond_idx: u8,
+    duel_valid: bool,
+    duel_orb_probs: [f32; NNUE_COND_DUEL_DIM],
 }
 
 struct EpisodeRollout {
@@ -708,6 +765,7 @@ fn run_avi_episode(
         {
             prev.next_b_v = greedy_vp.v_craft.clamp(0.0, 1.0);
             prev.next_b_s = greedy_vp.seconds.clamp(1.0, 180.0);
+            prev.has_next_b_v = true;
             prev.next_was_greedy = is_greedy;
         }
         if let Some(prev) = traj.last_mut() {
@@ -769,14 +827,25 @@ fn run_avi_episode(
                     h_rem,
                     max_steps_u16,
                 );
+                let mut orb_buf = [(CraftCondition::Normal, 0.0f32); NNUE_COND_DUEL_DIM];
+                let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+                let mut duel_orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
+                for &(cond, p) in &orb_buf[..orb_len] {
+                    duel_orb_probs[condition_index_v2(cond)] += p.max(0.0);
+                }
+                let next_st = afterstate.sample_next_state(spec, rng.next_f32());
                 traj.push(RecordedAfterstate {
                     features: feats,
                     next_b_v: 0.0,
                     next_b_s: BROKEN_TERMINAL_PENALTY_SECONDS,
+                    has_next_b_v: false,
                     next_was_greedy: true,
                     dt_after: 0.0,
+                    duel_cond_idx: condition_index_v2(next_st.condition) as u8,
+                    duel_valid: orb_len >= 2,
+                    duel_orb_probs,
                 });
-                state = afterstate.sample_next_state(spec, rng.next_f32());
+                state = next_st;
             }
         }
     }
@@ -832,6 +901,10 @@ fn run_avi_episode(
                 features: rec.features,
                 target_v: g_v.clamp(0.0, 1.0),
                 target_s: g_s.clamp(1.0, 180.0),
+                duel_cond_idx: rec.duel_cond_idx,
+                duel_valid: rec.duel_valid && rec.has_next_b_v,
+                duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
+                duel_orb_probs: rec.duel_orb_probs,
             });
         }
         samples.reverse();
@@ -1207,6 +1280,8 @@ mod tests {
         check_slice("b3", &g_scalar.b3, &g_par1.b3, &g_par2.b3);
         check_slice("w4", &g_scalar.w4, &g_par1.w4, &g_par2.w4);
         check_slice("b4", &g_scalar.b4, &g_par1.b4, &g_par2.b4);
+        check_slice("w_dv", &g_scalar.w_dv, &g_par1.w_dv, &g_par2.w_dv);
+        check_slice("b_dv", &g_scalar.b_dv, &g_par1.b_dv, &g_par2.b_dv);
     }
 
     #[test]

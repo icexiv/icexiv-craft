@@ -24,8 +24,9 @@ use thiserror::Error;
 use crate::features_v2_afterstate::AfterstateFeatureVersion;
 use crate::neural::fnv1a_64;
 use crate::nnue_v2::{
-    AfterstateActivation, AfterstateNnue, Axv2Metadata, FeatureBlockDesc, NNUE_H1_DIM, NNUE_H3_DIM,
-    NNUE_MAX_H2_DIM, NNUE_OUT_DIM, afterstate_feature_blocks,
+    AfterstateActivation, AfterstateNnue, Axv2Metadata, FeatureBlockDesc, NNUE_COND_DUEL_DIM,
+    NNUE_H1_DIM, NNUE_H3_DIM, NNUE_MAX_H2_DIM, NNUE_OUT_DIM, NNUE_PAIRWISE_DIM,
+    afterstate_feature_blocks,
 };
 use crate::policy_v2_tiny::{
     PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, Pxv2Metadata,
@@ -58,7 +59,14 @@ const ICXV_KNOWN_HEADER_FLAGS: u16 = ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT
 /// Header flag bit 0 (`abi=2`): checkpoint bundles Pre-state `PiTiny` policy network alongside `V_as`.
 pub const ICXV_V2_FLAG_HAS_POLICY: u16 = 1 << 0;
 
-const ICXV_V2_KNOWN_HEADER_FLAGS: u16 = ICXV_V2_FLAG_HAS_POLICY;
+/// Header flag bit 1 (`abi=2`): `V_as` uses Stockfish-style Pairwise multiplicative gating (`256 -> 128 -> h2`).
+pub const ICXV_V2_FLAG_V_PAIRWISE: u16 = 1 << 1;
+
+/// Header flag bit 2 (`abi=2`): `V_as` includes the parallel `32 -> 11` zero-mean Condition-Dueling orb head.
+pub const ICXV_V2_FLAG_V_COND_DUELING: u16 = 1 << 2;
+
+const ICXV_V2_KNOWN_HEADER_FLAGS: u16 =
+    ICXV_V2_FLAG_HAS_POLICY | ICXV_V2_FLAG_V_PAIRWISE | ICXV_V2_FLAG_V_COND_DUELING;
 
 /// TLV flag bit 0: reader MUST understand this tag or reject the checkpoint.
 pub const TLV_FLAG_REQUIRED: u16 = 1 << 0;
@@ -2267,6 +2275,16 @@ impl IcxvHeaderV2 {
         (self.flags & ICXV_V2_FLAG_HAS_POLICY) != 0
     }
 
+    #[inline]
+    pub const fn has_v_pairwise(&self) -> bool {
+        (self.flags & ICXV_V2_FLAG_V_PAIRWISE) != 0
+    }
+
+    #[inline]
+    pub const fn has_v_cond_dueling(&self) -> bool {
+        (self.flags & ICXV_V2_FLAG_V_COND_DUELING) != 0
+    }
+
     pub fn to_bytes(&self) -> [u8; ICXV_HEADER_SIZE] {
         let mut buf = [0u8; ICXV_HEADER_SIZE];
         buf[0..4].copy_from_slice(&ICXV_MAGIC);
@@ -2422,10 +2440,21 @@ pub fn expected_tensor_bytes_v2(hdr: &IcxvHeaderV2) -> Result<usize, IcxvError> 
         .ok_or(IcxvError::UnsupportedWeightDtype(hdr.weight_dtype as u8))?;
     let v_in = usize::from(hdr.v_in_dim);
     let v_h1 = usize::from(hdr.v_h1_dim);
+    let v_w2_in = if hdr.has_v_pairwise() { v_h1 / 2 } else { v_h1 };
     let v_h2 = usize::from(hdr.v_h2_dim);
     let v_h3 = usize::from(hdr.v_h3_dim);
-    let v_mat = v_in * v_h1 + v_h1 * v_h2 + v_h2 * v_h3 + v_h3 * NNUE_OUT_DIM;
-    let v_bias = v_h1 + v_h2 + v_h3 + NNUE_OUT_DIM;
+    let v_duel_mat = if hdr.has_v_cond_dueling() {
+        v_h3 * NNUE_COND_DUEL_DIM
+    } else {
+        0
+    };
+    let v_duel_bias = if hdr.has_v_cond_dueling() {
+        NNUE_COND_DUEL_DIM
+    } else {
+        0
+    };
+    let v_mat = v_in * v_h1 + v_w2_in * v_h2 + v_h2 * v_h3 + v_h3 * NNUE_OUT_DIM + v_duel_mat;
+    let v_bias = v_h1 + v_h2 + v_h3 + NNUE_OUT_DIM + v_duel_bias;
     let mut total = v_mat * eb + v_bias * 4;
     if hdr.has_policy() {
         let p_in = usize::from(hdr.pi_in_dim);
@@ -2545,11 +2574,17 @@ impl IcxvCheckpointV2 {
             return Err(IcxvError::UnsupportedWeightDtype(weight_dtype as u8));
         }
         let has_policy = policy.is_some();
-        let flags = if has_policy {
+        let mut flags = if has_policy {
             ICXV_V2_FLAG_HAS_POLICY
         } else {
             0
         };
+        if value.pairwise {
+            flags |= ICXV_V2_FLAG_V_PAIRWISE;
+        }
+        if value.has_condition_dueling {
+            flags |= ICXV_V2_FLAG_V_COND_DUELING;
+        }
         let header = IcxvHeaderV2 {
             abi_version: ICXV_ABI_VERSION_V2,
             header_size: ICXV_HEADER_SIZE as u16,
@@ -2651,10 +2686,16 @@ impl IcxvCheckpointV2 {
         write_matrix_v2(&mut out, &self.value_model.w2, hdr.weight_dtype)?;
         write_matrix_v2(&mut out, &self.value_model.w3, hdr.weight_dtype)?;
         write_matrix_v2(&mut out, &self.value_model.w4, hdr.weight_dtype)?;
+        if hdr.has_v_cond_dueling() {
+            write_matrix_v2(&mut out, &self.value_model.w_dv, hdr.weight_dtype)?;
+        }
         write_f32_vec_v2(&mut out, &self.value_model.b1)?;
         write_f32_vec_v2(&mut out, &self.value_model.b2)?;
         write_f32_vec_v2(&mut out, &self.value_model.b3)?;
         write_f32_vec_v2(&mut out, &self.value_model.b4)?;
+        if hdr.has_v_cond_dueling() {
+            write_f32_vec_v2(&mut out, &self.value_model.b_dv)?;
+        }
 
         // Pack PiTiny (when HAS_POLICY is set): 2D matrices in weight_dtype, 1D biases in FP32
         if hdr.has_policy() {
@@ -2835,6 +2876,14 @@ impl IcxvCheckpointV2 {
         let tensor_slice = &bytes[tensor_offset..end];
         let mut cursor = 0usize;
 
+        let v_pairwise = header.has_v_pairwise();
+        let v_cond_duel = header.has_v_cond_dueling();
+        let v_w2_in = if v_pairwise {
+            NNUE_PAIRWISE_DIM
+        } else {
+            NNUE_H1_DIM
+        };
+
         let w1 = read_matrix_v2(
             tensor_slice,
             &mut cursor,
@@ -2844,7 +2893,7 @@ impl IcxvCheckpointV2 {
         let w2 = read_matrix_v2(
             tensor_slice,
             &mut cursor,
-            NNUE_H1_DIM * v_h2,
+            v_w2_in * v_h2,
             header.weight_dtype,
         )?;
         let w3 = read_matrix_v2(
@@ -2859,10 +2908,25 @@ impl IcxvCheckpointV2 {
             NNUE_H3_DIM * NNUE_OUT_DIM,
             header.weight_dtype,
         )?;
+        let mut w_dv = [0.0f32; NNUE_H3_DIM * NNUE_COND_DUEL_DIM];
+        if v_cond_duel {
+            let w_dv_vec = read_matrix_v2(
+                tensor_slice,
+                &mut cursor,
+                NNUE_H3_DIM * NNUE_COND_DUEL_DIM,
+                header.weight_dtype,
+            )?;
+            w_dv.copy_from_slice(&w_dv_vec);
+        }
         let b1_vec = read_f32_vec_v2(tensor_slice, &mut cursor, NNUE_H1_DIM)?;
         let b2 = read_f32_vec_v2(tensor_slice, &mut cursor, v_h2)?;
         let b3_vec = read_f32_vec_v2(tensor_slice, &mut cursor, NNUE_H3_DIM)?;
         let b4_vec = read_f32_vec_v2(tensor_slice, &mut cursor, NNUE_OUT_DIM)?;
+        let mut b_dv = [0.0f32; NNUE_COND_DUEL_DIM];
+        if v_cond_duel {
+            let b_dv_vec = read_f32_vec_v2(tensor_slice, &mut cursor, NNUE_COND_DUEL_DIM)?;
+            b_dv.copy_from_slice(&b_dv_vec);
+        }
 
         let mut b1 = [0.0f32; NNUE_H1_DIM];
         b1.copy_from_slice(&b1_vec);
@@ -2878,6 +2942,8 @@ impl IcxvCheckpointV2 {
             in_dim: v_in,
             h2_dim: v_h2,
             activation: v_act,
+            pairwise: v_pairwise,
+            has_condition_dueling: v_cond_duel,
             w1,
             b1,
             w2,
@@ -2886,11 +2952,15 @@ impl IcxvCheckpointV2 {
             b3,
             w4,
             b4,
+            w_dv,
+            b_dv,
             metadata: Axv2Metadata {
                 activation: v_act.name().to_string(),
                 feature_dim: v_in,
                 feature_version: v_fv.name().to_string(),
                 h2_dim: v_h2,
+                pairwise: v_pairwise,
+                has_condition_dueling: v_cond_duel,
                 feature_blocks: hybrid_spec.value_feature_blocks.clone(),
                 note: "loaded from ICXV abi=2".to_string(),
                 ..Axv2Metadata::default()
@@ -3030,37 +3100,51 @@ mod icxv_v2_tests {
 
     #[test]
     fn icxv_abi2_fp16_roundtrip_size_precision_feature_blocks_and_auto_dispatch() {
-        let v_orig = AfterstateNnue::new_random_with_config(
+        let mut v_orig = AfterstateNnue::new_random_with_config(
             AfterstateFeatureVersion::V2_1,
             NNUE_H2_DIM_V21,
             AfterstateActivation::LeakyRelu,
             202_701,
         );
+        for (i, w) in v_orig.w_dv.iter_mut().enumerate() {
+            *w = ((i % 9) as f32 - 4.0) * 0.02;
+        }
+        for (k, b) in v_orig.b_dv.iter_mut().enumerate() {
+            *b = (k as f32 - 5.0) * 0.015;
+        }
         let pi_orig = PiTiny::new_random(202_702);
         let ckpt = IcxvCheckpointV2::from_models(
             &v_orig,
             Some(&pi_orig),
             WeightDtype::Fp16,
             HybridSearchDefaults::default(),
-            Some(r#"{"tag":"model-v2-test"}"#.to_string()),
+            Some(r#"{"tag":"model-v2-arch-test"}"#.to_string()),
         )
         .expect("build abi=2 ckpt");
 
         let bytes = ckpt.to_bytes().expect("encode abi=2 fp16");
-        // Verify compact ~250 KiB single-file footprint on disk (< 265 KiB)
+        // Verify compact ~250 KiB single-file footprint on disk (< 265 KiB) & < 505 KiB FP32 RAM
         assert!(
             bytes.len() > 245 * 1024 && bytes.len() < 265 * 1024,
             "expected ~250 KiB FP16 ICXV abi=2 file, got {} bytes",
             bytes.len()
         );
+        assert!(
+            v_orig.instance_fp32_weight_bytes() + PiTiny::fp32_weight_bytes() <= 505 * 1024,
+            "combined FP32 RAM must stay <= 505 KiB (< 512 KiB L2)"
+        );
 
-        // Auto-dispatch recognizes abi=2 and restores exact feature_blocks + biases
+        // Auto-dispatch recognizes abi=2 and restores exact arch flags + feature_blocks + biases
         let AnyIcxvCheckpoint::V2(loaded) =
             AnyIcxvCheckpoint::from_bytes(&bytes).expect("auto-dispatch abi=2")
         else {
             panic!("expected AnyIcxvCheckpoint::V2");
         };
         assert_eq!(loaded.header.abi_version, ICXV_ABI_VERSION_V2);
+        assert!(loaded.header.has_v_pairwise());
+        assert!(loaded.header.has_v_cond_dueling());
+        assert!(loaded.value_model.pairwise);
+        assert!(loaded.value_model.has_condition_dueling);
         assert_eq!(
             loaded.value_model.metadata.feature_blocks,
             v_orig.metadata.feature_blocks
@@ -3071,9 +3155,10 @@ mod icxv_v2_tests {
             pi_orig.metadata.feature_blocks
         );
         assert_eq!(loaded.value_model.b4, v_orig.b4);
+        assert_eq!(loaded.value_model.b_dv, v_orig.b_dv);
         assert_eq!(pi_loaded.b3, pi_orig.b3);
 
-        // FP16 precision drift check on a real craft state
+        // FP16 precision drift check on main V_as + Condition-Dueling head + 272d PiTiny
         let spec = damaged_waterway_component_preset(&CrafterProfile::default());
         let st = ExpertState::initial(&spec);
         let v_ctx = AfterstateStaticContext::new(
@@ -3095,15 +3180,25 @@ mod icxv_v2_tests {
             None,
             85,
         );
-        let v_out_orig = v_orig.eval_sparse(&v_orig.prepare_static(&v_ctx), &dyn_f);
+        let v_out_orig = v_orig.eval_sparse_with_dueling(&v_orig.prepare_static(&v_ctx), &dyn_f);
         let v_out_fp16 = loaded
             .value_model
-            .eval_sparse(&loaded.value_model.prepare_static(&v_ctx), &dyn_f);
+            .eval_sparse_with_dueling(&loaded.value_model.prepare_static(&v_ctx), &dyn_f);
         assert!(
-            (v_out_orig.v_craft - v_out_fp16.v_craft).abs() < 1e-3,
+            (v_out_orig.value.v_craft - v_out_fp16.value.v_craft).abs() < 1e-3,
             "FP16 V_as v_craft drift too large: {} vs {}",
-            v_out_orig.v_craft,
-            v_out_fp16.v_craft
+            v_out_orig.value.v_craft,
+            v_out_fp16.value.v_craft
+        );
+        let max_duel_diff = v_out_orig
+            .d_raw
+            .iter()
+            .zip(v_out_fp16.d_raw.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_duel_diff < 2e-3,
+            "FP16 V_as Condition-Dueling max drift too large: {max_duel_diff}"
         );
 
         let pi_ctx = StaticFeatureContextV2::from_spec(&spec, 0.5, false);

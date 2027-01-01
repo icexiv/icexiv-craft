@@ -1201,8 +1201,15 @@ fn test_p1_axv2_v20_and_v21_coexistence_roundtrip() {
     assert_eq!(r20.h2_dim, 32);
     assert_eq!(r20.activation, AfterstateActivation::Relu);
 
-    // 2. New v2.1 (296d / h2=64 / LeakyRelu) -> writes AXV2 v2 header and reloads cleanly
-    let m21 = AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, AfterstateActivation::LeakyRelu, 222);
+    // 2. Legacy non-pairwise v2.1 (296d / h2=64 / LeakyRelu) -> writes AXV2 v2 header
+    let m21 = AfterstateNnue::new_random_with_arch(
+        AfterstateFeatureVersion::V2_1,
+        NNUE_H2_DIM_V21,
+        AfterstateActivation::LeakyRelu,
+        false,
+        false,
+        222,
+    );
     let bytes21 = m21.to_bytes().expect("serialize v2.1");
     assert_eq!(
         u32::from_le_bytes([bytes21[4], bytes21[5], bytes21[6], bytes21[7]]),
@@ -1212,10 +1219,24 @@ fn test_p1_axv2_v20_and_v21_coexistence_roundtrip() {
     assert_eq!(r21.feature_version, AfterstateFeatureVersion::V2_1);
     assert_eq!(r21.in_dim, AFTERSTATE_FEATURE_DIM_V21);
     assert_eq!(r21.h2_dim, 64);
+    assert!(!r21.pairwise && !r21.has_condition_dueling);
     assert_eq!(r21.activation, AfterstateActivation::LeakyRelu);
 
-    // 3. Both v2.0 and v2.1 run seamlessly through AfterstateSolver (Expectimax & B-Deep)
-    for model in [&r20, &r21] {
+    // 3. New v2.2 Pairwise + Condition-Dueling (296d -> 256 -> PW128 -> 64 -> 32 -> 2+11D) -> AXV2 v3
+    let m22 = AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, AfterstateActivation::LeakyRelu, 333);
+    let bytes22 = m22.to_bytes().expect("serialize v2.2");
+    assert_eq!(
+        u32::from_le_bytes([bytes22[4], bytes22[5], bytes22[6], bytes22[7]]),
+        craft_rl::AXV2_FORMAT_VERSION_V22
+    );
+    let r22 = AfterstateNnue::from_bytes(&bytes22).expect("deserialize v2.2");
+    assert_eq!(r22.feature_version, AfterstateFeatureVersion::V2_1);
+    assert_eq!(r22.in_dim, AFTERSTATE_FEATURE_DIM_V21);
+    assert_eq!(r22.h2_dim, 64);
+    assert!(r22.pairwise && r22.has_condition_dueling);
+
+    // 4. All three (v2.0, v2.1, v2.2) run seamlessly through AfterstateSolver (Expectimax & B-Deep)
+    for model in [&r20, &r21, &r22] {
         let acc = model.prepare_static(&ctx);
         for mode in [
             AfterstateSearchMode::Expectimax,

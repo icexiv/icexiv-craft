@@ -98,7 +98,7 @@ fn features_v2_tent_basis_bounds_and_unit_sum() {
 
 #[test]
 fn features_v2_unlock_levels_and_native_11_orb_g9_g10_g11_parity() {
-    assert_eq!(ICXV_FEATURE_DIM_V2, 256);
+    assert_eq!(ICXV_FEATURE_DIM_V2, 272);
     assert_eq!(UNLOCK_LEVEL_MILESTONES_V2.len(), 17);
     assert_eq!(UNLOCK_LEVEL_MILESTONES_V2[UNLOCK_MANIPULATION_INDEX_V2], 65);
 

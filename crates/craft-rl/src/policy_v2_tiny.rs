@@ -29,25 +29,26 @@ use crate::features_v2::{
     V2_DIM_CHARGES_FLAGS, V2_DIM_CONDITIONING, V2_DIM_DENSE_CONTEXT, V2_DIM_ENDGAME_G9,
     V2_DIM_ENDGAME_G10, V2_DIM_GS_AND_INNO, V2_DIM_ORB_CURRENT, V2_DIM_ORB_NEXT, V2_DIM_ORB_STATIC,
     V2_DIM_SKILL_PREVIEW_G11, V2_DIM_TENT_CP, V2_DIM_TENT_DURABILITY, V2_DIM_TENT_MM,
-    V2_DIM_TENT_REM_PROGRESS, V2_DIM_TENT_REM_QUALITY, V2_DIM_UNLOCK_LEVELS, V2_OFF_BUFFS_COMBO,
-    V2_OFF_CHARGES_FLAGS, V2_OFF_CONDITIONING, V2_OFF_DENSE_CONTEXT, V2_OFF_ENDGAME_G9,
-    V2_OFF_ENDGAME_G10, V2_OFF_GS_AND_INNO, V2_OFF_ORB_CURRENT, V2_OFF_ORB_NEXT, V2_OFF_ORB_STATIC,
-    V2_OFF_SKILL_PREVIEW_G11, V2_OFF_TENT_CP, V2_OFF_TENT_DURABILITY, V2_OFF_TENT_MM,
-    V2_OFF_TENT_REM_PROGRESS, V2_OFF_TENT_REM_QUALITY, V2_OFF_UNLOCK_LEVELS,
+    V2_DIM_TENT_REM_PROGRESS, V2_DIM_TENT_REM_Q_T1, V2_DIM_TENT_REM_Q_T2, V2_DIM_TENT_REM_QUALITY,
+    V2_DIM_UNLOCK_LEVELS, V2_OFF_BUFFS_COMBO, V2_OFF_CHARGES_FLAGS, V2_OFF_CONDITIONING,
+    V2_OFF_DENSE_CONTEXT, V2_OFF_ENDGAME_G9, V2_OFF_ENDGAME_G10, V2_OFF_GS_AND_INNO,
+    V2_OFF_ORB_CURRENT, V2_OFF_ORB_NEXT, V2_OFF_ORB_STATIC, V2_OFF_SKILL_PREVIEW_G11,
+    V2_OFF_TENT_CP, V2_OFF_TENT_DURABILITY, V2_OFF_TENT_MM, V2_OFF_TENT_REM_PROGRESS,
+    V2_OFF_TENT_REM_Q_T1, V2_OFF_TENT_REM_Q_T2, V2_OFF_TENT_REM_QUALITY, V2_OFF_UNLOCK_LEVELS,
 };
 use crate::neural::action_index;
 use crate::nnue_v2::{FeatureBlockDesc, WarmStartReport, warm_start_w1_by_named_blocks};
 use crate::simd_ops::{SimdDispatchOp, SimdIsa, dispatch_simd, dispatch_simd_with_isa};
 
-pub const PI_TINY_IN_DIM: usize = ICXV_FEATURE_DIM_V2; // 256
-pub const PI_TINY_H1_DIM: usize = 96;
-pub const PI_TINY_H2_DIM: usize = 48;
+pub const PI_TINY_IN_DIM: usize = ICXV_FEATURE_DIM_V2; // 272 (256 + 16d MultiTier Tent)
+pub const PI_TINY_H1_DIM: usize = 112;
+pub const PI_TINY_H2_DIM: usize = 56;
 pub const PI_TINY_OUT_DIM: usize = EXPERT_ACTION_COUNT; // 38
 
 /// Negative-slope leak factor for `LeakyReLU(0.01)`.
 pub const PI_TINY_LEAKY_ALPHA: f32 = 0.01;
 
-/// Exact FP32 parameter count of `PiTiny` (`256 → 96 → 48 → 38`): `31,190`.
+/// Exact FP32 parameter count of `PiTiny` (`272 → 112 → 56 → 38`): `39,070`.
 pub const PI_TINY_PARAM_COUNT: usize = PI_TINY_IN_DIM * PI_TINY_H1_DIM
     + PI_TINY_H1_DIM
     + PI_TINY_H1_DIM * PI_TINY_H2_DIM
@@ -55,7 +56,7 @@ pub const PI_TINY_PARAM_COUNT: usize = PI_TINY_IN_DIM * PI_TINY_H1_DIM
     + PI_TINY_H2_DIM * PI_TINY_OUT_DIM
     + PI_TINY_OUT_DIM;
 
-/// Exact FP32 weight size in bytes (`124,760 B` ≈ `121.84 KiB`).
+/// Exact FP32 weight size in bytes (`156,280 B` ≈ `152.62 KiB`).
 pub const PI_TINY_FP32_BYTES: usize = PI_TINY_PARAM_COUNT * std::mem::size_of::<f32>();
 
 /// Magic bytes for the Route 4 `PiTiny` checkpoint format.
@@ -65,20 +66,21 @@ const PXV2_HEADER_BYTES: usize = 40;
 const PXV2_ACT_ID_LEAKY_RELU: u32 = 2;
 const PXV2_FEAT_VER_V2: u32 = 2;
 
-const _: () = assert!(PI_TINY_PARAM_COUNT == 31_190);
+const _: () = assert!(PI_TINY_PARAM_COUNT == 39_070);
+const _: () = assert!(PI_TINY_IN_DIM.is_multiple_of(16));
 const _: () = assert!(PI_TINY_H1_DIM.is_multiple_of(16));
-const _: () = assert!(PI_TINY_H2_DIM.is_multiple_of(16));
+const _: () = assert!(PI_TINY_H2_DIM.is_multiple_of(8));
 
-/// `384 B` (`96 × f32`) per-craft pre-accumulated static first-layer hidden vector for `PiTiny`.
+/// `448 B` (`112 × f32`) per-craft pre-accumulated static first-layer hidden vector for `PiTiny`.
 #[derive(Debug, Clone, Copy)]
 #[repr(align(64))]
 pub struct PiTinyStaticAcc {
     pub h1: [f32; PI_TINY_H1_DIM],
 }
 
-const _: () = assert!(std::mem::size_of::<PiTinyStaticAcc>() == 384);
+const _: () = assert!(std::mem::size_of::<PiTinyStaticAcc>() == 448);
 
-/// Canonical 17-block named descriptor for the 256-dim Pre-state `features_v2` encoder.
+/// Canonical 19-block named descriptor for the 272-dim Pre-state `features_v2` encoder.
 pub fn features_v2_blocks() -> Vec<FeatureBlockDesc> {
     vec![
         FeatureBlockDesc::new(
@@ -126,6 +128,8 @@ pub fn features_v2_blocks() -> Vec<FeatureBlockDesc> {
             V2_DIM_DENSE_CONTEXT,
         ),
         FeatureBlockDesc::new("conditioning", V2_OFF_CONDITIONING, V2_DIM_CONDITIONING),
+        FeatureBlockDesc::new("tent_rem_q_t1", V2_OFF_TENT_REM_Q_T1, V2_DIM_TENT_REM_Q_T1),
+        FeatureBlockDesc::new("tent_rem_q_t2", V2_OFF_TENT_REM_Q_T2, V2_DIM_TENT_REM_Q_T2),
     ]
 }
 
@@ -753,7 +757,7 @@ impl PiTiny {
             || out_dim != PI_TINY_OUT_DIM
         {
             return Err(format!(
-                "PXV2 unsupported shape: {in_dim}->{h1_dim}->{h2_dim}->{out_dim} (expected 256->96->48->38)"
+                "PXV2 unsupported shape: {in_dim}->{h1_dim}->{h2_dim}->{out_dim} (expected {PI_TINY_IN_DIM}->{PI_TINY_H1_DIM}->{PI_TINY_H2_DIM}->{PI_TINY_OUT_DIM})"
             ));
         }
         if act_id != PXV2_ACT_ID_LEAKY_RELU {
@@ -947,20 +951,26 @@ impl SimdDispatchOp for EvalPiTinySparseOp<'_> {
             }
         }
 
-        // 2. Layer 2: [96 -> 48] + LeakyReLU(0.01) (zero horizontal reduction, zero tail)
+        // 2. Layer 2: [112 -> 56] + LeakyReLU(0.01) (SIMD head + scalar tail for 16-lane AVX-512)
         let mut h2 = m.b2;
         {
-            let (dst2, _) = S::as_mut_simd_f32s(h2.as_mut_slice());
+            let (dst2, dst2_tail) = S::as_mut_simd_f32s(h2.as_mut_slice());
             for (i, &a) in h1.iter().enumerate() {
                 let av = simd.splat_f32s(a);
                 let row = &m.w2[i * PI_TINY_H2_DIM..(i + 1) * PI_TINY_H2_DIM];
-                let (src, _) = S::as_simd_f32s(row);
+                let (src, src_tail) = S::as_simd_f32s(row);
                 for (d, &s) in dst2.iter_mut().zip(src.iter()) {
                     *d = simd.mul_add_e_f32s(s, av, *d);
+                }
+                for (d, &s) in dst2_tail.iter_mut().zip(src_tail.iter()) {
+                    *d += a * s;
                 }
             }
             for d in dst2.iter_mut() {
                 *d = leaky_relu_simd(simd, *d);
+            }
+            for d in dst2_tail.iter_mut() {
+                *d = leaky_relu_scalar(*d);
             }
         }
 
@@ -1044,15 +1054,16 @@ impl SimdDispatchOp for EvalPiTinySparseOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nnue_v2::NNUE_FP32_BYTES_V21;
+    use crate::nnue_v2::NNUE_FP32_BYTES_V22;
     use craft_sim::{CrafterProfile, ExpertState, damaged_waterway_component_preset};
 
     #[test]
     fn pi_tiny_l2_budget_and_action_index_alignment() {
-        assert_eq!(PiTiny::param_count(), 31_190);
-        assert_eq!(PiTiny::fp32_weight_bytes(), 124_760);
-        // Combined FP32 weights of V_as v2.1 (369.6 KiB) + PiTiny (121.8 KiB) < 512 KiB L2!
-        assert!(NNUE_FP32_BYTES_V21 + PiTiny::fp32_weight_bytes() < 512 * 1024);
+        assert_eq!(PiTiny::param_count(), 39_070);
+        assert_eq!(PiTiny::fp32_weight_bytes(), 156_280);
+        // Combined FP32 weights of V_as v2.2 Pairwise+CondDuel (339.05 KiB) + PiTiny 272->112->56->38 (152.62 KiB) = 491.67 KiB <= 505 KiB (< 512 KiB L2)!
+        assert!(NNUE_FP32_BYTES_V22 + PiTiny::fp32_weight_bytes() <= 505 * 1024);
+        assert!(NNUE_FP32_BYTES_V22 + PiTiny::fp32_weight_bytes() < 512 * 1024);
         for &a in ExpertAction::ALL {
             assert_eq!(action_index(a), a.bit_index() as usize);
         }
@@ -1179,21 +1190,18 @@ mod tests {
 
         // Named-block warm-start with one renamed/new block zero-initializes the new block & copies the rest
         let mut dst = PiTiny::new_random(888);
-        dst.metadata.feature_blocks[16].name = "conditioning_v2_new".to_string();
+        dst.metadata.feature_blocks[18].name = "tent_rem_q_t2_new".to_string();
         let rep = dst.warm_start_from_named_blocks(&src);
         assert!(rep.downstream_copied);
-        assert_eq!(rep.copied_dims, PI_TINY_IN_DIM - V2_DIM_CONDITIONING);
-        assert_eq!(rep.zero_init_dims, V2_DIM_CONDITIONING);
+        assert_eq!(rep.copied_dims, PI_TINY_IN_DIM - V2_DIM_TENT_REM_Q_T2);
+        assert_eq!(rep.zero_init_dims, V2_DIM_TENT_REM_Q_T2);
+        assert_eq!(rep.zero_init_blocks, vec!["tent_rem_q_t2_new".to_string()]);
         assert_eq!(
-            rep.zero_init_blocks,
-            vec!["conditioning_v2_new".to_string()]
-        );
-        assert_eq!(
-            &dst.w1[0..V2_OFF_CONDITIONING * PI_TINY_H1_DIM],
-            &src.w1[0..V2_OFF_CONDITIONING * PI_TINY_H1_DIM]
+            &dst.w1[0..V2_OFF_TENT_REM_Q_T2 * PI_TINY_H1_DIM],
+            &src.w1[0..V2_OFF_TENT_REM_Q_T2 * PI_TINY_H1_DIM]
         );
         assert!(
-            dst.w1[V2_OFF_CONDITIONING * PI_TINY_H1_DIM..]
+            dst.w1[V2_OFF_TENT_REM_Q_T2 * PI_TINY_H1_DIM..]
                 .iter()
                 .all(|&v| v == 0.0)
         );

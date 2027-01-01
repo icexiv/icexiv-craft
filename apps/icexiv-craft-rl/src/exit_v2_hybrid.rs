@@ -23,20 +23,21 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use craft_rl::features_v2::StaticFeatureContextV2;
+use craft_rl::features_v2::{StaticFeatureContextV2, condition_index_v2};
 use craft_rl::{
     AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue, AfterstateNnueGrads,
     AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver, AfterstateStaticContext,
-    AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS, HybridRootActionStats, PI_TINY_H1_DIM,
-    PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, SparseFeature,
-    action_index, apply_zero_step_free_action, compute_completed_q_and_policy,
+    AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS, HybridRootActionStats, NNUE_COND_DUEL_DIM,
+    PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, PiTinyGrads,
+    SparseFeature, action_index, apply_zero_step_free_action, compute_completed_q_and_policy,
     encode_afterstate_dynamic_versioned, eval_action_1ply_with_max_steps,
     eval_action_2ply_with_max_steps, eval_state_1ply_best_with_max_steps,
     expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
     speed_pref_to_lambda,
 };
 use craft_sim::{
-    EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState, unified_terminal_reward,
+    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState,
+    unified_terminal_reward,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -435,8 +436,12 @@ struct RecordedAfterstate {
     features: Vec<SparseFeature>,
     next_b_v: f32,
     next_b_s: f32,
+    has_next_b_v: bool,
     next_was_greedy: bool,
     dt_after: f32,
+    duel_cond_idx: u8,
+    duel_valid: bool,
+    duel_orb_probs: [f32; NNUE_COND_DUEL_DIM],
 }
 
 struct WorkerRolloutAcc {
@@ -907,6 +912,7 @@ fn run_exit_game(
         {
             prev.next_b_v = root_v;
             prev.next_b_s = root_s;
+            prev.has_next_b_v = true;
             prev.next_was_greedy = is_greedy;
         }
         if let Some(prev) = traj.last_mut() {
@@ -966,14 +972,25 @@ fn run_exit_game(
                     h_rem,
                     max_steps_u16,
                 );
+                let mut orb_buf = [(CraftCondition::Normal, 0.0f32); NNUE_COND_DUEL_DIM];
+                let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+                let mut duel_orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
+                for &(cond, p) in &orb_buf[..orb_len] {
+                    duel_orb_probs[condition_index_v2(cond)] += p.max(0.0);
+                }
+                let next_st = afterstate.sample_next_state(spec, rng.next_f32());
                 traj.push(RecordedAfterstate {
                     features: feats,
                     next_b_v: 0.0,
                     next_b_s: BROKEN_TERMINAL_PENALTY_SECONDS,
+                    has_next_b_v: false,
                     next_was_greedy: true,
                     dt_after: 0.0,
+                    duel_cond_idx: condition_index_v2(next_st.condition) as u8,
+                    duel_valid: orb_len >= 2,
+                    duel_orb_probs,
                 });
-                state = afterstate.sample_next_state(spec, rng.next_f32());
+                state = next_st;
             }
         }
     }
@@ -1031,6 +1048,10 @@ fn run_exit_game(
                 features: rec.features,
                 target_v: g_v.clamp(0.0, 1.0),
                 target_s: g_s.clamp(1.0, 180.0),
+                duel_cond_idx: rec.duel_cond_idx,
+                duel_valid: rec.duel_valid && rec.has_next_b_v,
+                duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
+                duel_orb_probs: rec.duel_orb_probs,
             });
         }
         ep_samples.reverse();
@@ -1244,6 +1265,7 @@ fn run_anchor_game(
         {
             prev.next_b_v = root_v;
             prev.next_b_s = root_s;
+            prev.has_next_b_v = true;
             prev.next_was_greedy = is_greedy;
         }
         if let Some(prev) = traj.last_mut() {
@@ -1300,14 +1322,25 @@ fn run_anchor_game(
                     h_rem,
                     max_steps_u16,
                 );
+                let mut orb_buf = [(CraftCondition::Normal, 0.0f32); NNUE_COND_DUEL_DIM];
+                let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+                let mut duel_orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
+                for &(cond, p) in &orb_buf[..orb_len] {
+                    duel_orb_probs[condition_index_v2(cond)] += p.max(0.0);
+                }
+                let next_st = afterstate.sample_next_state(spec, rng.next_f32());
                 traj.push(RecordedAfterstate {
                     features: feats,
                     next_b_v: 0.0,
                     next_b_s: BROKEN_TERMINAL_PENALTY_SECONDS,
+                    has_next_b_v: false,
                     next_was_greedy: true,
                     dt_after: 0.0,
+                    duel_cond_idx: condition_index_v2(next_st.condition) as u8,
+                    duel_valid: orb_len >= 2,
+                    duel_orb_probs,
                 });
-                state = afterstate.sample_next_state(spec, rng.next_f32());
+                state = next_st;
             }
         }
     }
@@ -1353,6 +1386,10 @@ fn run_anchor_game(
                 features: rec.features,
                 target_v: g_v.clamp(0.0, 1.0),
                 target_s: g_s.clamp(1.0, 180.0),
+                duel_cond_idx: rec.duel_cond_idx,
+                duel_valid: rec.duel_valid && rec.has_next_b_v,
+                duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
+                duel_orb_probs: rec.duel_orb_probs,
             });
         }
         ep_samples.reverse();
@@ -1433,11 +1470,18 @@ fn add_value_l2_anchor_grad(
     add_slice(&mut grads.b3, &model.b3, &anchor.b3);
     add_slice(&mut grads.w4, &model.w4, &anchor.w4);
     add_slice(&mut grads.b4, &model.b4, &anchor.b4);
+    if model.has_condition_dueling && anchor.has_condition_dueling {
+        add_slice(&mut grads.w_dv, &model.w_dv, &anchor.w_dv);
+        add_slice(&mut grads.b_dv, &model.b_dv, &anchor.b_dv);
+    }
 }
 
 /// Compute RMS parameter distance `sqrt(mean((theta - theta_anchor)^2))` between `model` and `anchor`.
 fn compute_value_anchor_rms(model: &AfterstateNnue, anchor: &AfterstateNnue) -> f32 {
-    if model.in_dim != anchor.in_dim || model.h2_dim != anchor.h2_dim {
+    if model.in_dim != anchor.in_dim
+        || model.h2_dim != anchor.h2_dim
+        || model.pairwise != anchor.pairwise
+    {
         return 0.0;
     }
     let mut sum_sq = 0.0f64;
@@ -1457,6 +1501,10 @@ fn compute_value_anchor_rms(model: &AfterstateNnue, anchor: &AfterstateNnue) -> 
     acc_slice(&model.b3, &anchor.b3);
     acc_slice(&model.w4, &anchor.w4);
     acc_slice(&model.b4, &anchor.b4);
+    if model.has_condition_dueling && anchor.has_condition_dueling {
+        acc_slice(&model.w_dv, &anchor.w_dv);
+        acc_slice(&model.b_dv, &anchor.b_dv);
+    }
     if count == 0 {
         0.0
     } else {
@@ -1481,11 +1529,18 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
 
     let value_l2_anchor = cfg.value_l2_anchor.clamp(0.0, 1.0);
     if value_l2_anchor > 0.0
-        && (value_model.in_dim != anchor_v.in_dim || value_model.h2_dim != anchor_v.h2_dim)
+        && (value_model.in_dim != anchor_v.in_dim
+            || value_model.h2_dim != anchor_v.h2_dim
+            || value_model.pairwise != anchor_v.pairwise)
     {
         return Err(format!(
-            "exit-v2-hybrid anchor value model shape mismatch: model=({}d, h2={}) vs anchor=({}d, h2={})",
-            value_model.in_dim, value_model.h2_dim, anchor_v.in_dim, anchor_v.h2_dim
+            "exit-v2-hybrid anchor value model shape mismatch: model=({}d, h2={}, pw={}) vs anchor=({}d, h2={}, pw={})",
+            value_model.in_dim,
+            value_model.h2_dim,
+            value_model.pairwise,
+            anchor_v.in_dim,
+            anchor_v.h2_dim,
+            anchor_v.pairwise
         ));
     }
 

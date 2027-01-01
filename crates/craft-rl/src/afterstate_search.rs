@@ -30,14 +30,22 @@ use crate::afterstate_v2::{
     AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,
     count_active_orb_outcomes, expand_action_afterstates_into, is_zero_step_free_action,
 };
-use crate::features_v2::StaticFeatureContextV2;
+use crate::features_v2::{StaticFeatureContextV2, condition_index_v2};
 use crate::features_v2_afterstate::{AfterstateStaticContext, encode_afterstate_dynamic_versioned};
 use crate::finish_oracle::{
     UNLIMITED_FINISH_HORIZON, is_low_margin_for_finish, with_tls_finish_oracle,
 };
 use crate::neural::speed_pref_to_lambda;
-use crate::nnue_v2::{AfterstateNnue, StaticHiddenAcc};
+use crate::nnue_v2::{
+    AfterstateNnue, NNUE_COND_DUEL_DIM, StaticHiddenAcc, center_condition_dueling,
+};
 use crate::policy_v2_tiny::{PiTiny, PiTinyStaticAcc};
+
+/// Neyman VoI orb-child selection constants:
+/// `prio_i = p_i * (VOI_SIGMA0 + VOI_ALPHA * |ΔV_i| + VOI_BETA * |V_curr - V_prior|) / (1 + N_i)`.
+const HYBRID_VOI_SIGMA0: f32 = 0.05;
+const HYBRID_VOI_ALPHA: f32 = 1.0;
+const HYBRID_VOI_BETA: f32 = 1.5;
 
 const MAX_ZERO_STEP_STREAK: u8 = 2;
 const MAX_DEEP_NODES: usize = 12_288;
@@ -2791,6 +2799,10 @@ struct DeepOrbChild {
     zero_step_streak: u8,
     visits: u32,
     val: ValuePair,
+    /// Initial orb prior `clip(V_as + ΔV(c), 0, 1)` used for empirical surprise `|V_curr - V_prior|`.
+    prior_v: f32,
+    /// Magnitude `|ΔV(c)|` from Condition-Dueling head (`0.0` when disabled or deterministic).
+    abs_dv: f32,
     /// Optional expanded decision node index (`u32::MAX` = unexpanded leaf).
     child_node: u32,
     /// True once its child decision node is saturated (terminal / depth-capped / fully solved).
@@ -2975,6 +2987,8 @@ fn build_action_orb_children(
                         v_craft: init_val.v_craft,
                         seconds: (init_val.seconds - arena.actions[edge_idx].dt()).max(0.0),
                     },
+                    prior_v: init_val.v_craft,
+                    abs_dv: 0.0,
                     child_node: u32::MAX,
                     saturated: false,
                 });
@@ -3048,6 +3062,8 @@ fn build_action_orb_children(
                         zero_step_streak: 0,
                         visits: 0,
                         val: prior_vp,
+                        prior_v: prior_vp.v_craft,
+                        abs_dv: 0.0,
                         child_node: u32::MAX,
                         saturated: false,
                     });
@@ -4387,6 +4403,8 @@ fn lazy_eval_hybrid_edge(
                 zero_step_streak: zero_step_streak + 1,
                 visits: 0,
                 val: child_vp,
+                prior_v: child_vp.v_craft,
+                abs_dv: 0.0,
                 child_node: u32::MAX,
                 saturated: false,
             });
@@ -4636,38 +4654,75 @@ fn materialize_hybrid_orb_children_cached(
             if next_h == Some(0) || eff_next_step >= max_steps {
                 continue;
             }
-            let prior_vp = if non_term_count <= 1 {
-                let denom = (1.0 - e_copy.terminal_prob).max(1e-6);
-                ValuePair {
-                    v_craft: ((e_copy.val.v_craft - e_copy.terminal_v_sum) / denom).clamp(0.0, 1.0),
-                    seconds: ((e_copy.val.seconds - dt - e_copy.terminal_s_sum) / denom).max(0.0),
-                }
-            } else {
-                eval_afterstate_nnue_inner(
-                    value_model,
-                    v_acc,
+            let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
+            let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+
+            let (prior_vp, centered_dv) = if value_model.has_condition_dueling && orb_len >= 2 {
+                let dyn_f = encode_afterstate_dynamic_versioned(
+                    value_model.feature_version,
                     afterstate,
                     spec,
                     v_ctx,
                     next_h,
                     max_steps,
-                    leaf_evals,
+                );
+                let out_d = value_model.eval_sparse_with_dueling(v_acc, &dyn_f);
+                *leaf_evals = leaf_evals.saturating_add(1);
+                let mut orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
+                for &(cond, c_prob) in &orb_buf[..orb_len] {
+                    orb_probs[condition_index_v2(cond)] += c_prob.max(0.0);
+                }
+                let dv = center_condition_dueling(&out_d.d_raw, &orb_probs);
+                (
+                    ValuePair {
+                        v_craft: out_d.value.v_craft,
+                        seconds: out_d.value.seconds,
+                    },
+                    dv,
                 )
+            } else {
+                let vp = if non_term_count <= 1 {
+                    let denom = (1.0 - e_copy.terminal_prob).max(1e-6);
+                    ValuePair {
+                        v_craft: ((e_copy.val.v_craft - e_copy.terminal_v_sum) / denom)
+                            .clamp(0.0, 1.0),
+                        seconds: ((e_copy.val.seconds - dt - e_copy.terminal_s_sum) / denom)
+                            .max(0.0),
+                    }
+                } else {
+                    eval_afterstate_nnue_inner(
+                        value_model,
+                        v_acc,
+                        afterstate,
+                        spec,
+                        v_ctx,
+                        next_h,
+                        max_steps,
+                        leaf_evals,
+                    )
+                };
+                (vp, [0.0; NNUE_COND_DUEL_DIM])
             };
-            let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
-            let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+
             for &(cond, c_prob) in &orb_buf[..orb_len] {
                 let p = prob * c_prob;
                 if p <= 1e-6 {
                     continue;
                 }
+                let dv = centered_dv[condition_index_v2(cond)];
+                let init_v = (prior_vp.v_craft + dv).clamp(0.0, 1.0);
                 arena.orbs.push(DeepOrbChild {
                     prob: p,
                     state: afterstate.reveal_condition(cond),
                     horizon_rem: next_h,
                     zero_step_streak: 0,
                     visits: 0,
-                    val: prior_vp,
+                    val: ValuePair {
+                        v_craft: init_v,
+                        seconds: prior_vp.seconds,
+                    },
+                    prior_v: init_v,
+                    abs_dv: dv.abs().min(0.5),
                     child_node: u32::MAX,
                     saturated: false,
                 });
@@ -4886,7 +4941,8 @@ fn hybrid_drill(
         return (arena.decisions[node_idx].val, false);
     }
 
-    // 4. Deterministic VoI orb child selection strictly over unsaturated orb children
+    // 4. Deterministic Neyman VoI orb child selection strictly over unsaturated orb children:
+    //    prio_i = p_i * (sigma_0 + alpha * |ΔV_i| + beta * |V_curr - V_prior|) / (1 + N_i)
     let mut chosen_orb: Option<usize> = None;
     let mut best_prio = f32::NEG_INFINITY;
     for o_idx in orb_start..orb_start + orb_len {
@@ -4894,7 +4950,10 @@ fn hybrid_drill(
         if o.saturated {
             continue;
         }
-        let prio = o.prob / (o.visits as f32 + 1.0);
+        let voi_scale = HYBRID_VOI_SIGMA0
+            + HYBRID_VOI_ALPHA * o.abs_dv
+            + HYBRID_VOI_BETA * (o.val.v_craft - o.prior_v).abs();
+        let prio = o.prob * voi_scale / (o.visits as f32 + 1.0);
         if prio > best_prio {
             best_prio = prio;
             chosen_orb = Some(o_idx);
@@ -5356,6 +5415,8 @@ mod tests {
                 v_craft: 0.82,
                 seconds: 22.0,
             },
+            prior_v: 0.82,
+            abs_dv: 0.0,
             child_node: child_node_id as u32,
             saturated: false,
         });
@@ -5395,5 +5456,102 @@ mod tests {
         assert_eq!(arena.orbs[0].child_node, 1);
         // O(1) generation clear invalidated old TT slots after compaction
         assert_eq!(arena.probe_dag_tt(&as_v2, Some(19), 0, key_exact), None);
+    }
+
+    #[test]
+    fn condition_dueling_orb_init_and_neyman_voi_prioritizes_high_advantage_orbs() {
+        let mut v_model = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            6060,
+        );
+        // Set a strong positive advantage on Good (1) and negative on Normal (0)
+        v_model.b_dv[condition_index_v2(CraftCondition::Good)] = 0.25;
+        v_model.b_dv[condition_index_v2(CraftCondition::Normal)] = -0.05;
+        let pi_model = PiTiny::new_random(6061);
+
+        let spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        let v_ctx = AfterstateStaticContext::new(
+            &spec,
+            spec.effective_quality_tiers(),
+            spec.effective_utility_weights(),
+            0.5,
+            false,
+        );
+        let v_acc = v_model.prepare_static(&v_ctx);
+        let pi_ctx = StaticFeatureContextV2::from_spec(&spec, 0.5, false);
+        let pi_acc = pi_model.prepare_static(&pi_ctx);
+
+        let st = ExpertState::initial(&spec);
+        let mut arena = DeepArena::default();
+        let root_id = push_decision_node(&mut arena, st, None, 0, ValuePair::default());
+        let e_idx = arena.actions.len();
+        arena.actions.push(DeepActionEdge::new(
+            ExpertAction::MuscleMemory,
+            1.0,
+            0,
+            ValuePair::default(),
+        ));
+        let mut probes = 0u64;
+        let mut hits = 0u64;
+        let mut leaves = 0u64;
+        let _ = lazy_eval_hybrid_edge(
+            &mut arena,
+            root_id,
+            e_idx,
+            true,
+            &v_model,
+            &pi_model,
+            &v_acc,
+            &pi_ctx,
+            &pi_acc,
+            &spec,
+            &v_ctx,
+            0.002,
+            85,
+            false,
+            &mut probes,
+            &mut hits,
+            &mut leaves,
+        );
+        materialize_hybrid_orb_children_cached(
+            &mut arena,
+            root_id,
+            e_idx,
+            &v_model,
+            &v_acc,
+            &spec,
+            &v_ctx,
+            85,
+            false,
+            &mut probes,
+            &mut hits,
+            &mut leaves,
+        );
+        let o_start = arena.actions[e_idx].orb_start as usize;
+        let o_len = usize::from(arena.actions[e_idx].orb_len);
+        assert!(o_len >= 2);
+        let orbs = &arena.orbs[o_start..o_start + o_len];
+        let good_orb = orbs
+            .iter()
+            .find(|o| o.state.condition == CraftCondition::Good)
+            .expect("Good orb present");
+        let normal_orb = orbs
+            .iter()
+            .find(|o| o.state.condition == CraftCondition::Normal)
+            .expect("Normal orb present");
+        assert!(
+            good_orb.val.v_craft > normal_orb.val.v_craft,
+            "Condition-Dueling must initialize Good orb higher than Normal: {} vs {}",
+            good_orb.val.v_craft,
+            normal_orb.val.v_craft
+        );
+        assert!(good_orb.abs_dv > 0.10);
+        assert_eq!(good_orb.prior_v, good_orb.val.v_craft);
+        // Verify Neyman VoI boosts Good orb priority relative to pure probability p_i
+        let good_ratio = (HYBRID_VOI_SIGMA0 + HYBRID_VOI_ALPHA * good_orb.abs_dv)
+            / (HYBRID_VOI_SIGMA0 + HYBRID_VOI_ALPHA * normal_orb.abs_dv);
+        assert!(good_ratio > 1.5);
     }
 }

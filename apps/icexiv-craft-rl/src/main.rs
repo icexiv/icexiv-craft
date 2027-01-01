@@ -1745,6 +1745,10 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
             "--fixed-max-mix" => cfg.enable_adaptive_max_mix = false,
             "--dag-tt" => cfg.enable_dag_tt = true,
             "--no-dag-tt" => cfg.enable_dag_tt = false,
+            "--cond-duel" => cfg.enable_cond_duel = true,
+            "--no-cond-duel" => cfg.enable_cond_duel = false,
+            "--neyman-voi" => cfg.enable_neyman_voi = true,
+            "--no-neyman-voi" => cfg.enable_neyman_voi = false,
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()

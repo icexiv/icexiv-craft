@@ -175,6 +175,14 @@ fn default_enable_dag_tt() -> bool {
     false
 }
 
+fn default_enable_cond_duel() -> bool {
+    false
+}
+
+fn default_enable_neyman_voi() -> bool {
+    false
+}
+
 /// Configuration for [`AfterstateSolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AfterstateSearchConfig {
@@ -220,6 +228,14 @@ pub struct AfterstateSearchConfig {
     /// Enable fixed-size (`32,768` slots, `512 KiB`) Afterstate-layer DAG transposition table (default `true`).
     #[serde(default = "default_enable_dag_tt")]
     pub enable_dag_tt: bool,
+    /// Enable 11-condition Dueling `ΔV(c)` child orb prior initialization when supported by `V_as` (default `false`;
+    /// when `false`, uses zero-NNUE algebraic reconstruction with zero orb offset).
+    #[serde(default = "default_enable_cond_duel")]
+    pub enable_cond_duel: bool,
+    /// Enable Neyman VoI orb child selection `p_i * (sigma_0 + alpha*|ΔV_i| + beta*|V-V0|) / (1+N_i)` (default `false`;
+    /// when `false`, uses pure `p_i / (1+N_i)`).
+    #[serde(default = "default_enable_neyman_voi")]
+    pub enable_neyman_voi: bool,
     /// Optional Dirichlet exploration noise weight injected into root priors during ExIt 2.0 full-search
     /// training steps (`0.0` = disabled for online inference; clean un-noised priors remain in root stats).
     #[serde(default)]
@@ -256,6 +272,8 @@ impl Default for AfterstateSearchConfig {
             enable_adaptive_max_mix: default_enable_adaptive_max_mix(),
             enable_closeout_cert: default_enable_closeout_cert(),
             enable_dag_tt: default_enable_dag_tt(),
+            enable_cond_duel: default_enable_cond_duel(),
+            enable_neyman_voi: default_enable_neyman_voi(),
             hybrid_root_noise_eps: 0.0,
             hybrid_root_noise_seed: 0,
             step_cost_u: 0.5,
@@ -3740,6 +3758,8 @@ fn solve_hybrid_mcts(
     let adaptive_max_mix = cfg.enable_adaptive_max_mix;
     let enable_closeout_cert = cfg.enable_closeout_cert;
     let enable_dag_tt = cfg.enable_dag_tt;
+    let enable_cond_duel = cfg.enable_cond_duel;
+    let enable_neyman_voi = cfg.enable_neyman_voi;
     let mut dag_tt_probes = 0u64;
     let mut dag_tt_hits = 0u64;
 
@@ -3841,6 +3861,7 @@ fn solve_hybrid_mcts(
                     v_ctx,
                     max_steps,
                     enable_dag_tt,
+                    enable_cond_duel,
                     &mut dag_tt_probes,
                     &mut dag_tt_hits,
                     leaf_evals,
@@ -3909,6 +3930,7 @@ fn solve_hybrid_mcts(
                     v_ctx,
                     max_steps,
                     enable_dag_tt,
+                    enable_cond_duel,
                     &mut dag_tt_probes,
                     &mut dag_tt_hits,
                     leaf_evals,
@@ -4056,6 +4078,8 @@ fn solve_hybrid_mcts(
             adaptive_max_mix,
             enable_closeout_cert,
             enable_dag_tt,
+            enable_cond_duel,
+            enable_neyman_voi,
             sec_cost,
             max_steps,
             &mut dag_tt_probes,
@@ -4558,6 +4582,7 @@ fn materialize_hybrid_orb_children_cached(
     v_ctx: &AfterstateStaticContext,
     max_steps: u16,
     enable_dag_tt: bool,
+    enable_cond_duel: bool,
     dag_tt_probes: &mut u64,
     dag_tt_hits: &mut u64,
     leaf_evals: &mut u64,
@@ -4657,52 +4682,53 @@ fn materialize_hybrid_orb_children_cached(
             let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
             let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
 
-            let (prior_vp, centered_dv) = if value_model.has_condition_dueling && orb_len >= 2 {
-                let dyn_f = encode_afterstate_dynamic_versioned(
-                    value_model.feature_version,
-                    afterstate,
-                    spec,
-                    v_ctx,
-                    next_h,
-                    max_steps,
-                );
-                let out_d = value_model.eval_sparse_with_dueling(v_acc, &dyn_f);
-                *leaf_evals = leaf_evals.saturating_add(1);
-                let mut orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
-                for &(cond, c_prob) in &orb_buf[..orb_len] {
-                    orb_probs[condition_index_v2(cond)] += c_prob.max(0.0);
-                }
-                let dv = center_condition_dueling(&out_d.d_raw, &orb_probs);
-                (
-                    ValuePair {
-                        v_craft: out_d.value.v_craft,
-                        seconds: out_d.value.seconds,
-                    },
-                    dv,
-                )
-            } else {
-                let vp = if non_term_count <= 1 {
-                    let denom = (1.0 - e_copy.terminal_prob).max(1e-6);
-                    ValuePair {
-                        v_craft: ((e_copy.val.v_craft - e_copy.terminal_v_sum) / denom)
-                            .clamp(0.0, 1.0),
-                        seconds: ((e_copy.val.seconds - dt - e_copy.terminal_s_sum) / denom)
-                            .max(0.0),
-                    }
-                } else {
-                    eval_afterstate_nnue_inner(
-                        value_model,
-                        v_acc,
+            let (prior_vp, centered_dv) =
+                if enable_cond_duel && value_model.has_condition_dueling && orb_len >= 2 {
+                    let dyn_f = encode_afterstate_dynamic_versioned(
+                        value_model.feature_version,
                         afterstate,
                         spec,
                         v_ctx,
                         next_h,
                         max_steps,
-                        leaf_evals,
+                    );
+                    let out_d = value_model.eval_sparse_with_dueling(v_acc, &dyn_f);
+                    *leaf_evals = leaf_evals.saturating_add(1);
+                    let mut orb_probs = [0.0f32; NNUE_COND_DUEL_DIM];
+                    for &(cond, c_prob) in &orb_buf[..orb_len] {
+                        orb_probs[condition_index_v2(cond)] += c_prob.max(0.0);
+                    }
+                    let dv = center_condition_dueling(&out_d.d_raw, &orb_probs);
+                    (
+                        ValuePair {
+                            v_craft: out_d.value.v_craft,
+                            seconds: out_d.value.seconds,
+                        },
+                        dv,
                     )
+                } else {
+                    let vp = if non_term_count <= 1 {
+                        let denom = (1.0 - e_copy.terminal_prob).max(1e-6);
+                        ValuePair {
+                            v_craft: ((e_copy.val.v_craft - e_copy.terminal_v_sum) / denom)
+                                .clamp(0.0, 1.0),
+                            seconds: ((e_copy.val.seconds - dt - e_copy.terminal_s_sum) / denom)
+                                .max(0.0),
+                        }
+                    } else {
+                        eval_afterstate_nnue_inner(
+                            value_model,
+                            v_acc,
+                            afterstate,
+                            spec,
+                            v_ctx,
+                            next_h,
+                            max_steps,
+                            leaf_evals,
+                        )
+                    };
+                    (vp, [0.0; NNUE_COND_DUEL_DIM])
                 };
-                (vp, [0.0; NNUE_COND_DUEL_DIM])
-            };
 
             for &(cond, c_prob) in &orb_buf[..orb_len] {
                 let p = prob * c_prob;
@@ -4824,6 +4850,8 @@ fn hybrid_drill(
     adaptive_max_mix: bool,
     enable_closeout_cert: bool,
     enable_dag_tt: bool,
+    enable_cond_duel: bool,
+    enable_neyman_voi: bool,
     sec_cost: f32,
     max_steps: u16,
     dag_tt_probes: &mut u64,
@@ -4928,6 +4956,7 @@ fn hybrid_drill(
             v_ctx,
             max_steps,
             enable_dag_tt,
+            enable_cond_duel,
             dag_tt_probes,
             dag_tt_hits,
             leaf_evals,
@@ -4943,6 +4972,7 @@ fn hybrid_drill(
 
     // 4. Deterministic Neyman VoI orb child selection strictly over unsaturated orb children:
     //    prio_i = p_i * (sigma_0 + alpha * |ΔV_i| + beta * |V_curr - V_prior|) / (1 + N_i)
+    //    (or pure p_i / (1 + N_i) when `enable_neyman_voi == false`).
     let mut chosen_orb: Option<usize> = None;
     let mut best_prio = f32::NEG_INFINITY;
     for o_idx in orb_start..orb_start + orb_len {
@@ -4950,10 +4980,14 @@ fn hybrid_drill(
         if o.saturated {
             continue;
         }
-        let voi_scale = HYBRID_VOI_SIGMA0
-            + HYBRID_VOI_ALPHA * o.abs_dv
-            + HYBRID_VOI_BETA * (o.val.v_craft - o.prior_v).abs();
-        let prio = o.prob * voi_scale / (o.visits as f32 + 1.0);
+        let prio = if enable_neyman_voi {
+            let voi_scale = HYBRID_VOI_SIGMA0
+                + HYBRID_VOI_ALPHA * o.abs_dv
+                + HYBRID_VOI_BETA * (o.val.v_craft - o.prior_v).abs();
+            o.prob * voi_scale / (o.visits as f32 + 1.0)
+        } else {
+            o.prob / (o.visits as f32 + 1.0)
+        };
         if prio > best_prio {
             best_prio = prio;
             chosen_orb = Some(o_idx);
@@ -5004,6 +5038,8 @@ fn hybrid_drill(
                     adaptive_max_mix,
                     enable_closeout_cert,
                     enable_dag_tt,
+                    enable_cond_duel,
+                    enable_neyman_voi,
                     sec_cost,
                     max_steps,
                     dag_tt_probes,
@@ -5033,6 +5069,8 @@ fn hybrid_drill(
                 adaptive_max_mix,
                 enable_closeout_cert,
                 enable_dag_tt,
+                enable_cond_duel,
+                enable_neyman_voi,
                 sec_cost,
                 max_steps,
                 dag_tt_probes,
@@ -5525,6 +5563,7 @@ mod tests {
             &v_ctx,
             85,
             false,
+            true,
             &mut probes,
             &mut hits,
             &mut leaves,
@@ -5553,5 +5592,75 @@ mod tests {
         let good_ratio = (HYBRID_VOI_SIGMA0 + HYBRID_VOI_ALPHA * good_orb.abs_dv)
             / (HYBRID_VOI_SIGMA0 + HYBRID_VOI_ALPHA * normal_orb.abs_dv);
         assert!(good_ratio > 1.5);
+
+        // Verify defaults keep Condition-Dueling and Neyman VoI disabled and `enable_cond_duel=false`
+        // reconstructs uniform zero-offset orb priors with 0 extra leaf evals.
+        let def_cfg = AfterstateSearchConfig::default();
+        assert!(!def_cfg.enable_cond_duel);
+        assert!(!def_cfg.enable_neyman_voi);
+
+        let mut arena_off = DeepArena::default();
+        let r_off = push_decision_node(&mut arena_off, st, None, 0, ValuePair::default());
+        let e_off = arena_off.actions.len();
+        arena_off.actions.push(DeepActionEdge::new(
+            ExpertAction::MuscleMemory,
+            1.0,
+            0,
+            ValuePair::default(),
+        ));
+        let mut leaves_off = 0u64;
+        let _ = lazy_eval_hybrid_edge(
+            &mut arena_off,
+            r_off,
+            e_off,
+            true,
+            &v_model,
+            &pi_model,
+            &v_acc,
+            &pi_ctx,
+            &pi_acc,
+            &spec,
+            &v_ctx,
+            0.002,
+            85,
+            false,
+            &mut probes,
+            &mut hits,
+            &mut leaves_off,
+        );
+        let before_mat = leaves_off;
+        materialize_hybrid_orb_children_cached(
+            &mut arena_off,
+            r_off,
+            e_off,
+            &v_model,
+            &v_acc,
+            &spec,
+            &v_ctx,
+            85,
+            false,
+            false,
+            &mut probes,
+            &mut hits,
+            &mut leaves_off,
+        );
+        assert_eq!(
+            leaves_off, before_mat,
+            "enable_cond_duel=false must use zero-NNUE algebraic reconstruction"
+        );
+        let os = arena_off.actions[e_off].orb_start as usize;
+        let ol = usize::from(arena_off.actions[e_off].orb_len);
+        assert!(ol >= 2);
+        let orbs_off = &arena_off.orbs[os..os + ol];
+        let g_off = orbs_off
+            .iter()
+            .find(|o| o.state.condition == CraftCondition::Good)
+            .expect("Good orb present");
+        let n_off = orbs_off
+            .iter()
+            .find(|o| o.state.condition == CraftCondition::Normal)
+            .expect("Normal orb present");
+        assert!((g_off.val.v_craft - n_off.val.v_craft).abs() < 1e-6);
+        assert_eq!(g_off.abs_dv, 0.0);
     }
 }

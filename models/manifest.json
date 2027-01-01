@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-31T01:45:00Z",
+  "generated_at": "2027-01-01T15:35:00Z",
   "base_mirrors": {
     "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
     "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
   },
-  "default_model_id": "craft-rl-v1-1231",
+  "default_model_id": "craft-rl-v2",
   "models": [
     {
       "id": "craft-rl-v1",
@@ -57,7 +57,7 @@
       "id": "craft-rl-v1-1231",
       "version": "v1-1231",
       "display_name": "Craft RL v1-1231 (H=192/3B · ICXV v1 FP16 · 38 动作)",
-      "summary": "默认通用模型：完整支持 11 态强韧与 2.x–7.x 全版本配方，重点提升 6.x Lv90 高难与宇宙探索标准任务表现。",
+      "summary": "v1 系列主力兼容模型（v0.1.x 默认，保留共存）：完整支持 11 态强韧与 2.x–7.x 全版本配方，重点提升 6.x Lv90 高难与宇宙探索标准任务表现。",
       "notes_url": "https://craft.icexiv.top/docs/models/v1#v1-1231",
       "released_at": "2026-12-31T01:45:00Z",
       "abi_version": 1,
@@ -92,6 +92,48 @@
         "notes": "同架构纯权重热更新（ICXV abi=1 FP16，257,518 参数，522,032 B）。craft-solver-bench @ 76fb7fa 同二进制纯权重盲测（45 题单炉 3,220 局/档，dataset 球色，era_bis，max_steps=250）：PUCT 20ms 全集 97.73%（+0.52pp vs v1，87W-46L，z=+3.56）/ 11 高难 93.45%（+1.82pp）/ 6.x Lv90 高难 4 题 88.12%（+4.87pp，z=+4.44）/ 7.x 普通 8 题 98.33%（+1.25pp）；SH-Det 50ms 全集 97.76%（+0.12pp）/ 11 高难 93.55%（+0.50pp）/ 6.x Lv90 高难 87.88%（+2.13pp）；Pure RL 全集 94.30%（完工 99.91%）。宇宙探索 CORE4 4 档配装盲测：7 项标准任务 Pass 2 金星率 PUCT 20ms 86.19%（+2.50pp，z=+2.73）、SH-Det 50ms 86.79%（+2.86pp，z=+3.00），强韧任务 U1065/U1067 提升显著；3 阶段超难在无食药吃紧档提升（SH-Det 50ms +450 分），顶配 1.75x 档略有回落，按需可切回共存的 v1。val_ood_v1 530 局 11 桶空闲复核：1T 20ms Util 0.8654（+0.0046，致命过早比尔格 5->0），1T SH-Det 50ms Util 0.8696（+0.0054，超时 6->3）。"
       },
       "min_app_version": "0.1.0",
+      "deprecated": false
+    },
+    {
+      "id": "craft-rl-v2",
+      "version": "v2",
+      "display_name": "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)",
+      "summary": "默认新一代双小网模型（250.5 KiB，需客户端 >= 0.2.0）：单炉 45 题 98.43%（高难 +2.23pp），宇宙 16 档 DualBox 与 cap1-litas1 全口径提升。",
+      "notes_url": "https://craft.icexiv.top/docs/models/v2",
+      "released_at": "2027-01-01T15:35:00Z",
+      "abi_version": 2,
+      "format": "icxv",
+      "arch": {
+        "feature_dim": 296,
+        "hidden_dim": 256,
+        "num_res_blocks": 0,
+        "action_dim": 38,
+        "value_heads": 2,
+        "param_count": 125867
+      },
+      "capabilities": [
+        "expert_puct",
+        "unified_utility",
+        "splendorous_175",
+        "cosmic_steady_hand",
+        "step_penalty_slider",
+        "expected_steps",
+        "auto_speed_mode"
+      ],
+      "sha256": "4979b6f0d08df2882bb7c0db40932c544b4082dc3a65c9d0273d778f18fd95bf",
+      "fnv1a_64": "ca7ce3eecf018b86",
+      "size_bytes": 256516,
+      "filename": "craft-rl-v2.icxv",
+      "urls": {
+        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v2.icxv",
+        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v2.icxv"
+      },
+      "benchmarks": {
+        "suite": "craft-solver-bench (45 single + 16-tier cosmic DualBox & cap1-litas1)",
+        "pure_latency_us": 1.03,
+        "notes": "ICXV abi=2 FP16（256,516 B，125,867 参数，FP32 常驻 491.7 KiB；V_as 0.734 us + PiTiny 0.294 us；提交 5d53103 通用 Release 构建）。45 题单炉外部盲测（1T 20ms，era_bis，max_steps=250）：全集 98.43%（+1.06pp vs v1-1231 PUCT 20ms，p=0.0000，完工 99.32%）、高难 11 题 95.09%（+2.23pp，均步 40.61，ew_6_5 82.50% +14.00pp，ew_6_3 88.00% +7.50pp，dt_7_55 99.00% +2.50pp，5.51/6.51 5 题均值 96.80%）。宇宙 16 档全量盲测（1T 20ms）：DualBox 全 16 档 Std7 77.89% / Timed3 12,592.2（CORE4 88.81% / 14,531.8，最低配 4 档 52.14%，Max RSS 20.69 MiB）；cap1-litas1 全 16 档 Std7 75.33% / Timed3 12,670.3（CORE4 86.67% / 14,771.5，U1067 76.67%，Max RSS 14.59 MiB）。1P 独占微基准：单炉均耗 13.43 ms（P50 11.51 / P95 31.21 ms，RSS 11.66 MiB），宇宙均耗 10.45 ms（P50 11.53 / P95 13.02 ms，单炉 267.2 ms，RSS 10.03 MiB）。本地 530 局 val_ood_v1：Util 0.8793，349.1k sims/s，Peak RSS 15.09 MiB，4a+4b 0 炸炉，8.0 OOD 1.0000。"
+      },
+      "min_app_version": "0.2.0",
       "deprecated": false
     }
   ]

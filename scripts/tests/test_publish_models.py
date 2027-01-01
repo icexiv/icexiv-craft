@@ -334,6 +334,7 @@ class PublishModelsTest(unittest.TestCase):
         has_local_weights = (
             (REPO_ROOT / "artifacts" / "v1" / "craft-rl-v1.icxv").is_file()
             and (REPO_ROOT / "artifacts" / "v1" / "craft-rl-v1-1231.icxv").is_file()
+            and (REPO_ROOT / "artifacts" / "v2_planb" / "release-ready" / "craft-rl-v2.icxv").is_file()
         )
         manifest, _reg, records = publish_models.validate_manifest_and_weights(
             REPO_ROOT,
@@ -342,7 +343,7 @@ class PublishModelsTest(unittest.TestCase):
             verify_weights=has_local_weights,
         )
         self.assertEqual(manifest["schema_version"], 1)
-        self.assertEqual(manifest["default_model_id"], "craft-rl-v1-1231")
+        self.assertEqual(manifest["default_model_id"], "craft-rl-v2")
         self.assertEqual(
             manifest["base_mirrors"]["cn_cdn"],
             "https://cdn.icexiv.top/releases/icexiv-craft",
@@ -351,7 +352,7 @@ class PublishModelsTest(unittest.TestCase):
             manifest["base_mirrors"]["github_release"],
             "https://github.com/icexiv/icexiv-craft/releases/download",
         )
-        self.assertEqual(len(records), 2)
+        self.assertEqual(len(records), 3)
         by_id = {rec["id"]: rec for rec in records}
         man_by_id = {entry["id"]: entry for entry in manifest["models"]}
 
@@ -397,6 +398,29 @@ class PublishModelsTest(unittest.TestCase):
         self.assertEqual(
             v1_1231_urls["github_release"],
             "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1231/craft-rl-v1-1231.icxv",
+        )
+
+        self.assertEqual(by_id["craft-rl-v2"]["filename"], "craft-rl-v2.icxv")
+        self.assertEqual(man_by_id["craft-rl-v2"]["version"], "v2")
+        self.assertEqual(man_by_id["craft-rl-v2"]["format"], "icxv")
+        self.assertEqual(man_by_id["craft-rl-v2"]["abi_version"], 2)
+        self.assertEqual(man_by_id["craft-rl-v2"]["min_app_version"], "0.2.0")
+        self.assertEqual(
+            man_by_id["craft-rl-v2"]["notes_url"],
+            "https://craft.icexiv.top/docs/models/v2",
+        )
+        self.assertEqual(
+            by_id["craft-rl-v2"]["tos_key"],
+            "releases/icexiv-craft/model-v2/craft-rl-v2.icxv",
+        )
+        v2_urls = man_by_id["craft-rl-v2"]["urls"]
+        self.assertEqual(
+            v2_urls["cn_cdn"],
+            "https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v2.icxv",
+        )
+        self.assertEqual(
+            v2_urls["github_release"],
+            "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v2.icxv",
         )
 
     def test_dual_arch_icxv_inspection_model_a_and_model_b(self) -> None:

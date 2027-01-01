@@ -35,6 +35,15 @@ const CANONICAL_EXPECTED: &[(&str, &str, &str, u32, u64, &str, &str)] = &[
         "609ab4ae67c7cbeb361bc010d4bcb33fe4b1e76573232878f16b5dc8a2526882",
         "b635775f6d99e7bc",
     ),
+    (
+        "craft-rl-v2",
+        "v2",
+        "craft-rl-v2.icxv",
+        2,
+        256_516,
+        "4979b6f0d08df2882bb7c0db40932c544b4082dc3a65c9d0273d778f18fd95bf",
+        "ca7ce3eecf018b86",
+    ),
 ];
 
 fn workspace_root() -> &'static Path {
@@ -191,8 +200,8 @@ fn test_committed_manifest_matches_registry_and_contract() {
     .expect("committed models/manifest.json must pass verification");
 
     assert_eq!(verified.schema_version, MANIFEST_SCHEMA_VERSION);
-    assert_eq!(registry.release_tag, "model-v1-1231");
-    assert_eq!(verified.default_model_id, "craft-rl-v1-1231");
+    assert_eq!(registry.release_tag, "model-v2");
+    assert_eq!(verified.default_model_id, "craft-rl-v2");
     assert_eq!(verified.models.len(), CANONICAL_EXPECTED.len());
     assert_eq!(
         verified.base_mirrors.cn_cdn.as_deref(),
@@ -226,16 +235,26 @@ fn test_committed_manifest_matches_registry_and_contract() {
         assert_eq!(m.sha256, *expected_sha);
         assert_eq!(m.fnv1a_64.as_deref(), Some(*expected_fnv));
         assert_eq!(m.format, "icxv");
-        assert_eq!(m.arch.feature_dim, 128);
-        assert_eq!(m.arch.hidden_dim, 192);
-        assert_eq!(m.arch.num_res_blocks, 3);
-        assert_eq!(m.arch.action_dim, 38);
-        assert_eq!(m.arch.value_heads, 8);
-        assert_eq!(m.arch.param_count, 257_518);
+        if *expected_abi == 2 {
+            assert_eq!(m.arch.feature_dim, 296);
+            assert_eq!(m.arch.hidden_dim, 256);
+            assert_eq!(m.arch.num_res_blocks, 0);
+            assert_eq!(m.arch.action_dim, 38);
+            assert_eq!(m.arch.value_heads, 2);
+            assert_eq!(m.arch.param_count, 125_867);
+        } else {
+            assert_eq!(m.arch.feature_dim, 128);
+            assert_eq!(m.arch.hidden_dim, 192);
+            assert_eq!(m.arch.num_res_blocks, 3);
+            assert_eq!(m.arch.action_dim, 38);
+            assert_eq!(m.arch.value_heads, 8);
+            assert_eq!(m.arch.param_count, 257_518);
+        }
         assert!(m.summary_text().is_some());
         let expected_notes_url = match *expected_id {
             "craft-rl-v1" => "https://craft.icexiv.top/docs/models/v1",
             "craft-rl-v1-1231" => "https://craft.icexiv.top/docs/models/v1#v1-1231",
+            "craft-rl-v2" => "https://craft.icexiv.top/docs/models/v2",
             other => panic!("unexpected model id {other}"),
         };
         assert_eq!(m.notes_url.as_deref(), Some(expected_notes_url));

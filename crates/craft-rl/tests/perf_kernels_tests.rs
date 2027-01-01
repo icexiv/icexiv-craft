@@ -159,6 +159,9 @@ fn build_test_model(
                 gate_up: rand_linear(&mut rng, 2 * ff, h, 0.10),
                 down: rand_linear(&mut rng, h, ff, 0.10),
             }),
+            BackboneId::HybridAfterstateNnue => {
+                unreachable!("abi=1 test fixture does not use HybridAfterstateNnue")
+            }
         }
     }
 

@@ -3,7 +3,12 @@
 use std::env;
 use std::path::PathBuf;
 
-use craft_rl::ExpertSolverEngine;
+use craft_rl::features_v2::StaticFeatureContextV2;
+use craft_rl::{
+    AfterstateActivation, AfterstateNnue, AfterstateSearchMode, AfterstateStaticContext,
+    AfterstateV2, AnyIcxvCheckpoint, ExpertSolverEngine, HybridSearchDefaults, IcxvCheckpointV2,
+    NextOrbMode, PiTiny, WeightDtype, encode_afterstate_dynamic_versioned,
+};
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
     ActorV1Config, ActorV1Oracle, BcTeacherConfig, ChancePuctConfig, PpoRolloutConfig,
@@ -11,13 +16,19 @@ use icexiv_craft_rl::actor_v1::{
     run_reanalyze_trajectories_with_u_search_min, run_refresh_shard_values_only,
     run_val_ood_v1_eval_with_options, run_val_ood_v1_prod_eval,
 };
+use icexiv_craft_rl::avi_v2::{AviTrainConfig, run_avi_train};
 use icexiv_craft_rl::azppo::read_ppo_file;
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
+use icexiv_craft_rl::distill_pi_v2::{DistillPiV2Config, run_distill_pi_v2};
 use icexiv_craft_rl::eval::run_dual_env_eval;
+use icexiv_craft_rl::exit_v2_hybrid::{ExitHybridConfig, run_exit_v2_hybrid};
 use icexiv_craft_rl::metrics::StepCostMode;
 use icexiv_craft_rl::perf_bench::run_perf_bench;
 use icexiv_craft_rl::train::{TrainConfig, run_train};
+use icexiv_craft_rl::val_ood_v2_afterstate::{
+    ValOodV2AfterstateConfig, run_bench_v2_afterstate, run_val_ood_v2_afterstate,
+};
 
 const DEFAULT_WEIGHTS: &str = "artifacts/v1/craft-rl-v1.bin";
 
@@ -157,6 +168,136 @@ fn print_usage() {
     --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
     --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
+
+  icexiv-craft-rl train-v2-afterstate [options]
+    Single-stage pure-CPU 1-ply exact Bellman + TD(lambda) AVI trainer for v2-afterstate NNUE
+    (v2.1: 296 -> 256 -> 64 -> 32 -> 2; v2.0 compat: 367 -> 256 -> 32 -> 32 -> 2).
+    --activation <relu|screlu|leaky-relu>  Hidden activation (default: relu)
+    --feature-version <v2.0|v2.1>          Feature layout version (default: v2.1)
+    --h2 <32|64>            Second hidden layer width, multiple of 8 in 16..=128 (default: 64)
+    --rounds <N>            Total AVI rounds (default: 200)
+    --warmup-rounds <N>     Linear LR warmup rounds (default: 100)
+    --episodes-per-round <N> Self-play episodes per round (default: 256)
+    --sgd-steps <N>         AdamW SGD steps per round (default: 64)
+    --batch-size <N>        Minibatch size (default: 256)
+    --buffer-size <N>       Ring replay buffer capacity (default: 200000)
+    --lr-start <F>          Initial learning rate after warmup (default: 1.5e-3)
+    --lr-end <F>            Final exponential-decay learning rate (default: 1e-4)
+    --weight-decay <F>      Decoupled AdamW weight decay on weights (default: 1e-4)
+    --lambda-start <F>      Initial TD(lambda) (default: 0.95)
+    --lambda-end <F>        Final TD(lambda) (default: 0.70)
+    --eps-start <F>         Initial epsilon-greedy exploration (default: 0.20)
+    --eps-end <F>           Final epsilon-greedy exploration (default: 0.04)
+    --max-steps <N>         Episode max-steps truncation cap (default: 160)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
+    --threads <N>           CPU threads for self-play and parallel SGD, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20261231)
+    --init-weights <FILE>   Optional .axv2 checkpoint (supports named-block warm-start migration)
+    --out <FILE>            Output .axv2 checkpoint path
+    --metrics <FILE>        Optional JSONL metrics log path
+
+  icexiv-craft-rl distill-pi-v2 [options]
+    Route 4 pure-CPU policy distillation trainer for Pre-state PiTiny (256 -> 96 -> 48 -> 38,
+    LeakyReLU(0.01), 121.8 KiB FP32) from a frozen AfterstateNnue value teacher (.axv2).
+    --value-model <FILE>    Frozen AfterstateNnue .axv2 teacher path (required)
+    --games <N>             Teacher self-play games to sample over curriculum_v1 (default: 32000)
+    --epochs <N>            KL distillation epochs with cosine LR decay (default: 10)
+    --batch-size <N>        Minibatch size for Rayon-parallel AdamW (default: 512)
+    --temp <F>              Boltzmann softmax temperature T on exact Q values (default: 0.03)
+    --two-ply-prob <P>      Fraction of states using exact 2-ply Expectimax Q targets (default: 0.25)
+    --explore-eps <P>       Teacher rollout epsilon-greedy exploration rate (default: 0.08)
+    --lr-start <F>          Initial learning rate after 5% warmup (default: 3e-3)
+    --lr-end <F>            Final cosine-annealed learning rate (default: 1e-4)
+    --weight-decay <F>      Decoupled AdamW weight decay (default: 1e-4)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
+    --threads <N>           CPU threads, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20270101)
+    --init-policy <FILE>    Optional .pxv2 checkpoint to warm-start from
+    --out <FILE>            Output .pxv2 checkpoint path
+    --metrics-out <FILE>    Optional JSONL epoch metrics log path
+
+  icexiv-craft-rl exit-v2-hybrid [options]
+    Stage 3 Hybrid-MCTS ExIt 2.1 alternating fine-tuning (100% deep search + V_as L2 anchor + PiTiny KL anchor).
+    --value-model <FILE>    Starting AfterstateNnue .axv2 checkpoint (required)
+    --policy-model <FILE>   Starting PiTiny .pxv2 checkpoint (required)
+    --anchor-value-model <F> Optional explicit frozen Stage 1 V_as anchor path (default: --value-model)
+    --anchor-policy-model <F> Optional explicit frozen Stage 2 PiTiny anchor path (default: --policy-model)
+    --rounds <N>            ExIt 2.1 alternating rounds with global cosine decay (default: 3)
+    --games <N>             HybridMcts self-play games per round (default: 12000)
+    --fast-sims <N>         Fast-search sims cap when full-prob < 1.0 (default: 256)
+    --full-sims <N>         Full-search sims cap for V_as + PiTiny targets (default: 256)
+    --full-prob <P>         Probability of full-search step in [0, 1] (default: 1.0 = 100% deep search)
+    --sims-per-step <N>     Fixed sims override (sets fast=full=N, full_prob=1.0)
+    --anchor-ratio <P>      Optional legacy 1-ply/T=0.03 replay share in [0, 0.75] (default: 0.0)
+    --value-l2-anchor <F>   L2 weight anchor regularization toward frozen Stage 1 V_as (default: 1e-3)
+    --policy-anchor-kl <F>  Soft KL anchor weight toward frozen Stage 2 PiTiny (default: 0.03)
+    --root-noise-eps <P>    Optional Dirichlet root prior noise on full-search steps (default: 0.0)
+    --budget-ms <MS>        Per-step wall safety cap in ms (default: 5000)
+    --lambda <F>            Reverse TD(lambda) mixing parameter (default: 0.75)
+    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.30)
+    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.20)
+    --explore-eps <P>       Root action exploration probability (default: 0.05)
+    --value-epochs <N>      Value fine-tuning epochs per round (default: 3)
+    --value-batch-size <N>  Value minibatch size (default: 256)
+    --value-lr-start <F>    Initial value fine-tuning LR (default: 6e-5)
+    --value-lr-end <F>      Final cosine value LR (default: 1.5e-5)
+    --policy-epochs <N>     Policy re-distillation epochs per round (default: 3)
+    --policy-batch-size <N> Policy minibatch size (default: 512)
+    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 5e-4)
+    --policy-lr-end <F>     Final cosine policy LR (default: 5e-5)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
+    --threads <N>           CPU threads for self-play and parallel SGD, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20270301)
+    --out-value <FILE>      Output fine-tuned .axv2 checkpoint path
+    --out-policy <FILE>     Output fine-tuned .pxv2 checkpoint path
+    --metrics-out <FILE>    Optional JSONL metrics log path
+
+  icexiv-craft-rl val-ood-v2-afterstate [options]
+    Evaluate a v2-afterstate .axv2 checkpoint (plus optional .pxv2 policy for hybrid-mcts)
+    on the frozen 530-episode val_ood_v1 suite.
+    --weights <FILE>        Experimental .axv2 or ICXV abi=2 .icxv checkpoint path (required)
+    --policy <FILE>         Pre-state PiTiny .pxv2 policy checkpoint (optional when --weights is .icxv)
+    --search <expectimax|afterstate-deep|hybrid|hybrid-mcts>  Search engine mode (default: expectimax)
+    --budget-ms <MS>        Per-step wall-clock budget in ms (default: 20)
+    --width <W>             B-Expectimax high-entropy candidate width (default: 12)
+    --selective-top-k <K>   B-Expectimax selective 3-ply top-K count (default: 4)
+    --deep-width <W>        B-Deep interior candidate width (default: 10)
+    --deep-c-ucb <F>        B-Deep UCB exploration constant (default: 0.35)
+    --hybrid-c-puct <F>     HybridMcts PUCT exploration constant (default: 1.05)
+    --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.04)
+    --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.25)
+    --hybrid-max-mix <F>    HybridMcts fixed max/mean backup mix when --fixed-max-mix is set (default: 0.80)
+    --no-tree-reuse         Disable HybridMcts 2-hop Root Advancement tree reuse
+    --no-atm                Disable HybridMcts Zero-Debt Proportional ATM early stopping
+    --no-closeout-cert      Disable 1-3 step deterministic Byregot closeout certificate
+    --adaptive-max-mix      Enable visit-adaptive max_mix(N) = 0.25 + 0.70*N/(N+16) (default: off)
+    --fixed-max-mix         Use fixed --hybrid-max-mix (default: on)
+    --dag-tt                Enable fixed-size Afterstate-layer DAG transposition table (default: off)
+    --no-dag-tt             Disable fixed-size Afterstate-layer DAG transposition table
+    --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
+    --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
+    --buckets <LIST>        Optional comma-separated bucket filter substrings (e.g. 4a,4c)
+    --out-json <FILE>       Optional ValOodReport JSON output path
+
+  icexiv-craft-rl export-icxv2 [options]
+    Pack Route 4 (V_as .axv2 + PiTiny .pxv2) into a single ICXV abi=2 .icxv checkpoint
+    (FP16 ~250 KiB on disk -> 491.5 KiB FP32 in RAM, SHA-256 + feature_blocks preserved).
+    --value <FILE>          AfterstateNnue .axv2 input path (required)
+    --policy <FILE>         Optional PiTiny .pxv2 input path (recommended for HybridMcts)
+    --dtype <fp16|fp32>     2D matrix storage dtype; 1D biases always FP32 (default: fp16)
+    --note <TEXT>           Optional JSON/text metadata note
+    --out <FILE>            Output .icxv file path (required)
+
+  icexiv-craft-rl bench-v2-afterstate [options]
+    Microbenchmark single-leaf NNUE (+ optional PiTiny) latency (us), B-Expectimax vs B-Deep
+    vs HybridMcts per-step throughput & expanded nodes, FP32 size, and Peak RSS.
+    --weights <FILE>        Experimental .axv2 checkpoint path (required)
+    --policy <FILE>         Optional PiTiny .pxv2 checkpoint to also benchmark HybridMcts
+    --budget-ms <MS>        Per-step search budget in ms (default: 20)
+    --width <W>             B-Expectimax candidate width (default: 12)
 "
     );
 }
@@ -1041,6 +1182,809 @@ fn run_ppo_rollout_v1_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = AviTrainConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--activation" => {
+                cfg.activation = AfterstateActivation::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--feature-version" | "--feat-ver" => {
+                cfg.feature_version =
+                    craft_rl::AfterstateFeatureVersion::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--h2" | "--h2-dim" => {
+                let h2: usize = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                if !(16..=craft_rl::NNUE_MAX_H2_DIM).contains(&h2) || !h2.is_multiple_of(8) {
+                    return Err(format!(
+                        "--h2 must be a multiple of 8 in 16..={}, got {h2}",
+                        craft_rl::NNUE_MAX_H2_DIM
+                    ));
+                }
+                cfg.h2_dim = h2;
+            }
+            "--warmup-rounds" => {
+                cfg.warmup_rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "--weight-decay" | "--wd" => {
+                cfg.weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "--rounds" => {
+                cfg.rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--episodes-per-round" | "--episodes" => {
+                cfg.episodes_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sgd-steps" | "--sgd" => {
+                cfg.sgd_steps_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--buffer-size" => {
+                cfg.buffer_capacity = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-start" => {
+                cfg.lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-end" => {
+                cfg.lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda-start" => {
+                cfg.lambda_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda-end" => {
+                cfg.lambda_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--eps-start" => {
+                cfg.eps_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--eps-end" => {
+                cfg.eps_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--init-weights" => {
+                cfg.init_weights = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--out" => cfg.output_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics" => cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown train-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    println!(
+        "train-v2-afterstate: feat={} ({}d) h2={} act={} rounds={} warmup={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} wd={:.1e} lam={:.2}->{:.2} boost=(4c:{:.0}%,lv50:{:.0}%) out={}",
+        cfg.feature_version.name(),
+        cfg.feature_version.feature_dim(),
+        cfg.h2_dim,
+        cfg.activation.name(),
+        cfg.rounds,
+        cfg.warmup_rounds,
+        cfg.episodes_per_round,
+        cfg.sgd_steps_per_round,
+        cfg.batch_size,
+        cfg.buffer_capacity,
+        cfg.num_threads,
+        cfg.lr_start,
+        cfg.lr_end,
+        cfg.weight_decay,
+        cfg.lambda_start,
+        cfg.lambda_end,
+        cfg.curriculum_boost.b4_no_robust_boost * 100.0,
+        cfg.curriculum_boost.lv50_64_no_manip_boost * 100.0,
+        cfg.output_path.display(),
+    );
+    let summary = run_avi_train(&cfg)?;
+    println!(
+        "train-v2-afterstate done -> {} | episodes={} | sgd_steps={} | selfplay={:.2}s | sgd={:.2}s | wall={:.2}s",
+        cfg.output_path.display(),
+        summary.total_episodes,
+        summary.total_sgd_steps,
+        summary.selfplay_secs,
+        summary.sgd_secs,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
+fn run_distill_pi_v2_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = DistillPiV2Config::default();
+    let mut has_value_model = false;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value-model" | "--weights" | "--teacher" => {
+                cfg.value_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_value_model = true;
+            }
+            "--games" | "--episodes" => {
+                cfg.games = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--epochs" => {
+                cfg.epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--temp" | "--temperature" => {
+                cfg.temperature = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--two-ply-prob" => {
+                cfg.two_ply_prob = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--explore-eps" => {
+                cfg.explore_eps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-start" => {
+                cfg.lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-end" => {
+                cfg.lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--weight-decay" => {
+                cfg.weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--init-policy" => {
+                cfg.init_policy = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--out" => cfg.output_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics-out" | "--metrics" => {
+                cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            other => return Err(format!("unknown distill-pi-v2 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_value_model {
+        return Err("distill-pi-v2 requires --value-model <FILE.axv2>".to_string());
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    let summary = run_distill_pi_v2(&cfg)?;
+    println!(
+        "distill-pi-v2 done -> {} | games={} | samples={} (2-ply={}) | sampling={:.2}s | train={:.2}s | wall={:.2}s",
+        cfg.output_path.display(),
+        summary.games_sampled,
+        summary.total_samples,
+        summary.two_ply_samples,
+        summary.sampling_secs,
+        summary.train_secs,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
+fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = ExitHybridConfig::default();
+    let mut has_value_model = false;
+    let mut has_policy_model = false;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value-model" | "--weights" => {
+                cfg.value_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_value_model = true;
+            }
+            "--policy-model" | "--policy" => {
+                cfg.policy_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_policy_model = true;
+            }
+            "--anchor-value-model" => {
+                cfg.anchor_value_model_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--anchor-policy-model" => {
+                cfg.anchor_policy_model_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--rounds" => {
+                cfg.rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--games" | "--episodes" => {
+                cfg.games_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--fast-sims" => {
+                cfg.fast_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-sims" => {
+                cfg.full_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-prob" => {
+                cfg.full_prob = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims-per-step" | "--sims" => {
+                let s: u32 = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                cfg.sims_per_step = s;
+                cfg.fast_sims = s;
+                cfg.full_sims = s;
+                cfg.full_prob = 1.0;
+            }
+            "--anchor-ratio" => {
+                cfg.anchor_ratio = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-l2-anchor" => {
+                cfg.value_l2_anchor = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-anchor-kl" => {
+                cfg.policy_anchor_kl = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--root-noise-eps" => {
+                cfg.root_noise_eps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--budget-ms" => {
+                cfg.budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda" => {
+                cfg.lambda = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--c-scale" => {
+                cfg.c_scale = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--visit-blend" => {
+                cfg.visit_blend = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--explore-eps" => {
+                cfg.explore_eps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--selfplay-cond-duel" => cfg.selfplay_cond_duel = true,
+            "--no-selfplay-cond-duel" => cfg.selfplay_cond_duel = false,
+            "--selfplay-neyman-voi" => cfg.selfplay_neyman_voi = true,
+            "--no-selfplay-neyman-voi" => cfg.selfplay_neyman_voi = false,
+            "--value-epochs" => {
+                cfg.value_epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-batch-size" => {
+                cfg.value_batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-lr-start" => {
+                cfg.value_lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-lr-end" => {
+                cfg.value_lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-weight-decay" => {
+                cfg.value_weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-epochs" => {
+                cfg.policy_epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-batch-size" => {
+                cfg.policy_batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-lr-start" => {
+                cfg.policy_lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-lr-end" => {
+                cfg.policy_lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-weight-decay" => {
+                cfg.policy_weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-value" => cfg.out_value_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--out-policy" => cfg.out_policy_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics-out" | "--metrics" => {
+                cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            other => return Err(format!("unknown exit-v2-hybrid argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_value_model {
+        return Err("exit-v2-hybrid requires --value-model <FILE.axv2>".to_string());
+    }
+    if !has_policy_model {
+        return Err("exit-v2-hybrid requires --policy-model <FILE.pxv2>".to_string());
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    let summary = run_exit_v2_hybrid(&cfg)?;
+    println!(
+        "exit-v2-hybrid done -> V={} Pi={} | games={} | val_samples={} | pi_samples={} | wall={:.2}s",
+        cfg.out_value_path.display(),
+        cfg.out_policy_path.display(),
+        summary.total_games,
+        summary.total_value_samples,
+        summary.total_policy_samples,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
+fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path: Option<PathBuf> = None;
+    let mut cfg = ValOodV2AfterstateConfig::default();
+    let mut out_json: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" | "--model" | "--value-model" => {
+                weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" => {
+                cfg.policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--search" => {
+                cfg.search_mode = AfterstateSearchMode::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--budget-ms" => {
+                cfg.budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--width" => {
+                cfg.width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--selective-top-k" => {
+                cfg.selective_top_k = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--deep-width" => {
+                cfg.deep_interior_width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--deep-c-ucb" => {
+                cfg.deep_c_ucb = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-c-puct" => {
+                cfg.hybrid_c_puct = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-fpu" => {
+                cfg.hybrid_fpu_reduction = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-root-blend" => {
+                cfg.hybrid_root_1ply_blend = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-max-mix" => {
+                cfg.hybrid_max_mix = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--no-tree-reuse" => cfg.enable_tree_reuse = false,
+            "--no-atm" => cfg.enable_adaptive_time = false,
+            "--no-closeout-cert" => cfg.enable_closeout_cert = false,
+            "--adaptive-max-mix" => cfg.enable_adaptive_max_mix = true,
+            "--fixed-max-mix" => cfg.enable_adaptive_max_mix = false,
+            "--dag-tt" => cfg.enable_dag_tt = true,
+            "--no-dag-tt" => cfg.enable_dag_tt = false,
+            "--cond-duel" => cfg.enable_cond_duel = true,
+            "--no-cond-duel" => cfg.enable_cond_duel = false,
+            "--neyman-voi" => cfg.enable_neyman_voi = true,
+            "--no-neyman-voi" => cfg.enable_neyman_voi = false,
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-episodes" => {
+                let n: usize = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                cfg.max_episodes = Some(n.max(1));
+            }
+            "--buckets" | "--bucket" => {
+                cfg.bucket_filter = Some(next_val(args, &mut i, key)?.to_string());
+            }
+            "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown val-ood-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let wp = weights_path
+        .as_deref()
+        .ok_or_else(|| "val-ood-v2-afterstate requires --weights <FILE>".to_string())?;
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    println!(
+        "val-ood-v2-afterstate: weights={} | policy={} | search={} | budget_ms={} | width={} | threads={}",
+        wp.display(),
+        cfg.policy_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        cfg.search_mode.name(),
+        cfg.budget_ms,
+        cfg.width,
+        cfg.num_threads,
+    );
+    let report = run_val_ood_v2_afterstate(wp, &cfg)?;
+    print!("{}", report.format_table());
+    if let Some(jp) = out_json {
+        if let Some(parent) = jp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(&jp, json).map_err(|e| e.to_string())?;
+        println!(
+            "Saved val-ood-v2-afterstate JSON report to {}",
+            jp.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut budget_ms = 20u64;
+    let mut width = 12usize;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" | "--model" | "--value-model" => {
+                weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--budget-ms" => {
+                budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--width" => {
+                width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            other => return Err(format!("unknown bench-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+    let wp = weights_path
+        .as_deref()
+        .ok_or_else(|| "bench-v2-afterstate requires --weights <FILE>".to_string())?;
+    run_bench_v2_afterstate(wp, policy_path.as_deref(), budget_ms, width)
+}
+
+fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
+    let mut value_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut dtype = WeightDtype::Fp16;
+    let mut note: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value" | "--value-model" | "--weights" => {
+                value_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" | "--policy-model" => {
+                policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--dtype" => {
+                dtype = match next_val(args, &mut i, key)?.to_ascii_lowercase().as_str() {
+                    "fp16" | "f16" => WeightDtype::Fp16,
+                    "fp32" | "f32" => WeightDtype::Fp32,
+                    other => return Err(format!("invalid --dtype `{other}` (expected fp16|fp32)")),
+                };
+            }
+            "--note" => note = Some(next_val(args, &mut i, key)?.to_string()),
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown export-icxv2 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let vp = value_path.ok_or_else(|| "export-icxv2 requires --value <FILE.axv2>".to_string())?;
+    let op = out_path.ok_or_else(|| "export-icxv2 requires --out <FILE.icxv>".to_string())?;
+
+    let v_model = AfterstateNnue::load_from_file(&vp)?;
+    let pi_model = match policy_path.as_deref() {
+        Some(pp) => Some(PiTiny::load_from_file(pp)?),
+        None => None,
+    };
+
+    let meta_json = serde_json::json!({
+        "format": "icxv",
+        "abi_version": 2,
+        "dtype": match dtype { WeightDtype::Fp16 => "fp16", _ => "fp32" },
+        "value_source": vp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        "policy_source": policy_path.as_deref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()),
+        "note": note.unwrap_or_default(),
+    })
+    .to_string();
+
+    let ckpt = IcxvCheckpointV2::from_models(
+        &v_model,
+        pi_model.as_ref(),
+        dtype,
+        HybridSearchDefaults::default(),
+        Some(meta_json),
+    )
+    .map_err(|e| e.to_string())?;
+    ckpt.save_to_file(&op)?;
+
+    // Strict read-back verification + FP16 numerical drift check
+    let raw = std::fs::read(&op).map_err(|e| format!("re-read {}: {e}", op.display()))?;
+    let AnyIcxvCheckpoint::V2(reloaded) =
+        AnyIcxvCheckpoint::from_bytes(&raw).map_err(|e| e.to_string())?
+    else {
+        return Err("exported file did not parse back as ICXV abi=2".to_string());
+    };
+    let sha_hex: String = reloaded.sha256.iter().map(|b| format!("{b:02x}")).collect();
+
+    let spec = craft_sim::damaged_waterway_component_preset(&craft_sim::CrafterProfile::default());
+    let st = craft_sim::ExpertState::initial(&spec);
+    let v_ctx = AfterstateStaticContext::new(
+        &spec,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        false,
+    );
+    let af = AfterstateV2 {
+        state: st,
+        next_orb_mode: NextOrbMode::FreshStatic,
+    };
+    let dyn_f =
+        encode_afterstate_dynamic_versioned(v_model.feature_version, &af, &spec, &v_ctx, None, 85);
+    let v0 = v_model.eval_sparse_with_dueling(&v_model.prepare_static(&v_ctx), &dyn_f);
+    let v1 = reloaded
+        .value_model
+        .eval_sparse_with_dueling(&reloaded.value_model.prepare_static(&v_ctx), &dyn_f);
+    let dv = (v0.value.v_craft - v1.value.v_craft).abs();
+    let ds = (v0.value.seconds - v1.value.seconds).abs();
+    let max_dduel = v0
+        .d_raw
+        .iter()
+        .zip(v1.d_raw.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+
+    let mut max_logit_diff = 0.0f32;
+    if let (Some(p0), Some(p1)) = (pi_model.as_ref(), reloaded.policy_model.as_ref()) {
+        let pi_ctx = StaticFeatureContextV2::from_spec(&spec, 0.5, false);
+        let dyn_p = pi_ctx.encode_state_dynamic_sparse(&st, None);
+        let l0 = p0.eval_sparse_logits(&p0.prepare_static(&pi_ctx), &dyn_p);
+        let l1 = p1.eval_sparse_logits(&p1.prepare_static(&pi_ctx), &dyn_p);
+        max_logit_diff = l0
+            .iter()
+            .zip(l1.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+    }
+
+    let ram_bytes = reloaded.value_model.instance_fp32_weight_bytes()
+        + reloaded
+            .policy_model
+            .as_ref()
+            .map_or(0, |_| PiTiny::fp32_weight_bytes());
+    println!(
+        "export-icxv2 OK -> {} | disk={} B ({:.2} KiB) | ram_fp32={} B ({:.2} KiB) | sha256={} | drift: dv={:.2e} ds={:.2e}s max_dduel={:.2e} max_dlogit={:.2e} | v_blocks={} pi_blocks={}",
+        op.display(),
+        raw.len(),
+        raw.len() as f64 / 1024.0,
+        ram_bytes,
+        ram_bytes as f64 / 1024.0,
+        sha_hex,
+        dv,
+        ds,
+        max_dduel,
+        max_logit_diff,
+        reloaded.value_model.metadata.feature_blocks.len(),
+        reloaded
+            .policy_model
+            .as_ref()
+            .map_or(0, |p| p.metadata.feature_blocks.len()),
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1058,6 +2002,12 @@ fn main() {
         "bc-teacher-v1" => run_bc_teacher_v1_cmd(&args[1..]),
         "ppo-rollout-v1" => run_ppo_rollout_v1_cmd(&args[1..]),
         "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
+        "train-v2-afterstate" => run_train_v2_afterstate_cmd(&args[1..]),
+        "distill-pi-v2" => run_distill_pi_v2_cmd(&args[1..]),
+        "exit-v2-hybrid" => run_exit_v2_hybrid_cmd(&args[1..]),
+        "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
+        "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
+        "export-icxv2" => run_export_icxv2_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())

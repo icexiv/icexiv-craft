@@ -5,26 +5,83 @@
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
 //! - Pure `ModelManifest` v1 schema, tiered `vX` / `vX-MMDD` / `vX.Y` / `vX.Y-MMDD` version & `model-*` tag validation
 
+pub mod afterstate_search;
+pub mod afterstate_v2;
 pub mod dualbox;
 pub mod features_v1;
+pub mod features_v2;
+pub mod features_v2_afterstate;
 pub mod finish_oracle;
+pub mod hybrid_v2;
 pub mod icxv;
 pub mod manifest;
 pub mod model_v1;
 pub mod neural;
+pub mod nnue_v2;
+pub mod policy_v2_tiny;
 pub mod robust_macro;
 pub mod simd_ops;
 pub mod solver;
 
+pub use afterstate_search::{
+    AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
+    AfterstateSolver, BROKEN_TERMINAL_PENALTY_SECONDS, DEFAULT_SEARCH_MAX_STEPS,
+    HARD_THRESHOLD_COMPLETION_EPS, HybridRootActionStats, ValuePair, eval_action_1ply,
+    eval_action_1ply_with_max_steps, eval_action_2ply_with_max_steps, eval_afterstate_nnue,
+    eval_state_1ply_best, eval_state_1ply_best_with_max_steps, filter_legal_actions_into,
+    hard_threshold_required_quality, has_safe_durability_recovery, is_dominated_rl_action,
+    is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
+};
+pub use afterstate_v2::{
+    AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,
+    count_active_orb_outcomes, expand_action_afterstates_into, is_zero_step_free_action,
+};
 pub use dualbox::{
     CHAIN_BELLMAN_MARGIN, DEFAULT_DUALBOX_SAVE_RATIO, DEFAULT_DUALBOX_TAU, DualBoxCalibKey,
     DualBoxDutyAction, DualBoxSolveOutput, DualBoxSolverPool, clone_spec_with_duty_charges,
     clone_state_with_duty_charges, decide_dual_slot_choice, derive_dualbox_slot_seed,
     estimate_recipe_nn_zero_shot, refine_mastery3_bracket_from_probs, set_spec_duty_charges,
 };
+pub use features_v2_afterstate::{
+    AFTERSTATE_DYNAMIC_DIM, AFTERSTATE_DYNAMIC_DIM_V21, AFTERSTATE_FEATURE_DIM,
+    AFTERSTATE_FEATURE_DIM_V21, AFTERSTATE_STATIC_DIM, AfterstateFeatureVersion,
+    AfterstateStaticContext, DynamicSparseFeatures, MAX_AFTERSTATE_FEATURE_DIM,
+    MAX_DYNAMIC_NONZEROS, MAX_STATIC_NONZEROS, MAX_TOTAL_NONZEROS, OFF_DYN_SENTINELS,
+    OFF_V21_G9_FINISH, OFF_V21_G10_QUALITY_UB, OFF_V21_G11_PREVIEWS, OFF_V21_HQ_ECONOMY,
+    OFF_V21_SENTINELS, OFF_V21_STEP_CLOCK, SparseFeature, StaticSparseFeatures,
+    UNLOCK_LEVEL_MANIP_INDEX, UNLOCK_LEVELS_35, condition_index_11, encode_afterstate_dense,
+    encode_afterstate_dense_v21, encode_afterstate_dynamic, encode_afterstate_dynamic_v21,
+    encode_afterstate_dynamic_versioned,
+};
+pub use nnue_v2::{
+    AXV2_ARCH_FLAG_COND_DUELING, AXV2_ARCH_FLAG_PAIRWISE, AXV2_FORMAT_VERSION,
+    AXV2_FORMAT_VERSION_V21, AXV2_FORMAT_VERSION_V22, AXV2_MAGIC, AfterstateActivation,
+    AfterstateNnue, AfterstateNnueGrads, AfterstateValue, AfterstateValueWithDueling, Axv2Metadata,
+    COND_DUEL_HUBER_DELTA, COND_DUEL_LOSS_WEIGHT, FeatureBlockDesc, ForwardCache,
+    INITIAL_SECONDS_BIAS, LEAKY_RELU_ALPHA, NNUE_COND_DUEL_DIM, NNUE_FP32_BYTES,
+    NNUE_FP32_BYTES_V21, NNUE_FP32_BYTES_V22, NNUE_H1_DIM, NNUE_H2_DIM, NNUE_H2_DIM_V21,
+    NNUE_H3_DIM, NNUE_IN_DIM, NNUE_IN_DIM_V21, NNUE_MAX_H2_DIM, NNUE_MIN_SECONDS, NNUE_OUT_DIM,
+    NNUE_PAIRWISE_DIM, NNUE_PARAM_COUNT, NNUE_PARAM_COUNT_V21, NNUE_PARAM_COUNT_V22,
+    NNUE_SECONDS_SCALE, PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc, WarmStartReport,
+    afterstate_feature_blocks, center_condition_dueling, nnue_param_count, nnue_param_count_arch,
+    pairwise_gate_deriv_scalar, pairwise_gate_scalar, warm_start_w1_by_named_blocks,
+};
+pub use policy_v2_tiny::{
+    PI_TINY_FP32_BYTES, PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_LEAKY_ALPHA,
+    PI_TINY_OUT_DIM, PI_TINY_PARAM_COUNT, PXV2_FORMAT_VERSION, PXV2_MAGIC, PiTiny,
+    PiTinyForwardCache, PiTinyGrads, PiTinyStaticAcc, Pxv2Metadata, features_v2_blocks,
+};
 pub use finish_oracle::{
     FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
     is_low_margin_for_finish, with_tls_finish_oracle,
+};
+pub use hybrid_v2::{
+    DEFAULT_HYBRID_DUALBOX_SAVE_RATIO, DEFAULT_HYBRID_DUALBOX_TAU, HYBRID_CHAIN_BELLMAN_MARGIN,
+    HybridDualBoxCalibKey, HybridDualBoxPool, HybridDualBoxSolveOutput, HybridDutyAction,
+    HybridV2Model, RlModelHandle, afterstate_output_to_expert_output,
+    clone_spec_with_hybrid_duty_charges, clone_state_with_hybrid_duty_charges,
+    decide_hybrid_dual_slot_choice, estimate_recipe_hybrid_zero_shot,
+    estimate_recipe_zero_shot_handle,
 };
 
 pub use craft_sim::{
@@ -38,16 +95,19 @@ pub use features_v1::{
     encode_features_v1_state as encode_icxv_features_v1_state,
 };
 pub use icxv::{
-    BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry, FeatureSchema,
-    FilmParams, FilmSpec, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1,
+    AnyIcxvCheckpoint, BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry,
+    FeatureSchema, FilmParams, FilmSpec, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform,
+    HybridSearchDefaults, HybridSpecV2, ICXV_ABI_VERSION_V1, ICXV_ABI_VERSION_V2,
     ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM,
     ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, ICXV_MAGIC, ICXV_MAX_BLOCKS, ICXV_MAX_FILM_HIDDEN,
-    ICXV_MAX_KNOWN_FEATURE_GROUP_ID, ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader,
-    IcxvWeights, LayerNormParams, LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
-    TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_METADATA_JSON,
-    WeightDtype, canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
+    ICXV_MAX_KNOWN_FEATURE_GROUP_ID, ICXV_TRAILER_SIZE, ICXV_V2_FLAG_HAS_POLICY,
+    ICXV_V2_FLAG_V_COND_DUELING, ICXV_V2_FLAG_V_PAIRWISE, IcxvCheckpoint, IcxvCheckpointV2,
+    IcxvError, IcxvHeader, IcxvHeaderV2, IcxvWeights, LayerNormParams, LinearParams, RawTlv,
+    TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE, TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC,
+    TLV_TAG_HEAD_SPEC, TLV_TAG_HYBRID_SPEC, TLV_TAG_METADATA_JSON, WeightDtype,
+    canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
     canonical_head_spec_v1, decode_f16_le_slice, decode_f32_le_slice, expected_tensor_bytes,
-    f16_to_f32, f32_to_f16,
+    expected_tensor_bytes_v2, f16_to_f32, f32_to_f16,
 };
 pub use manifest::{
     APP_MAX_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus, DEFAULT_CN_CDN_BASE,

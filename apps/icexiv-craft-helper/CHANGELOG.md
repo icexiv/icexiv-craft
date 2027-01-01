@@ -4,18 +4,20 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2027-01-01
+
 ### 新增
-- 「设置 → 模型与更新」的模型列表支持展示模型简介（`summary`）与「说明 ↗」外链按钮（`notes_url`，点击用系统浏览器打开模型技术报告），兼容未携带这两个字段的旧版模型清单
-- 「设置 → 常规」新增「界面缩放」选项（`90% / 100% / 110% / 125% / 150%`，默认 `100%`），通过 `ctx.set_zoom_factor` 实时生效并持久化，方便低分屏与高分屏玩家微调主界面尺寸
-- 「设置 → 常规」新增「界面字体」自定义选择（默认「跟随系统默认」），支持从本机已安装的中文字体家族中选择并实时热生效至主界面与悬浮浮层（缺失字体时静默安全回退）
+- 「设置 → 模型与更新」的模型列表与顶栏模型切换下拉悬浮提示支持展示模型简介（`summary`），模型卡片新增「说明 ↗」外链按钮（`notes_url`，点击用系统浏览器打开模型技术报告），兼容未携带这两个字段的旧版模型清单 ([76b5d34](https://github.com/icexiv/icexiv-craft/commit/76b5d34))
+- 「设置 → 常规」新增「界面缩放」选项（`90% / 100% / 110% / 125% / 150%`，默认 `100%`），通过 `ctx.set_zoom_factor` 实时生效并持久化，方便低分屏与高分屏玩家微调主界面尺寸 ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
+- 「设置 → 常规」新增「界面字体」自定义选择（默认「跟随系统默认」），支持从本机已安装的中文字体家族中选择并实时热生效至主界面与悬浮浮层（缺失字体时静默安全回退） ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
 
 ### 优化
-- 浮层与主界面全面接入系统粗体/中等字重字体并保留 `.ttc` `face_index` 透传（不内嵌额外字体，继续使用系统默认字体）：主界面在 `egui` 中注册真正的粗体比例与等宽字体族替换原无效的 `.strong()`，同步适度上调高频偏小字号并在浅色主题启用 `Gamma(0.75)` 覆盖率微调，改善 Windows 100%/125% 缩放下文字发细发灰的问题
-- 增强浮层热键推荐标签可读性：采用粗体字重、1px 深色描边与高亮度暖白/浅绿/浅红字色（保留琥珀金/稳斩绿/炸炉红外框与键帽高亮），并提高暗底板扎实度
+- 浮层与主界面全面接入系统粗体/中等字重字体并保留 `.ttc` `face_index` 透传（不内嵌额外字体，继续使用系统默认字体）：主界面在 `egui` 中注册真正的粗体比例与等宽字体族替换原无效的 `.strong()`，同步适度上调高频偏小字号并在浅色主题启用 `Gamma(0.75)` 覆盖率微调，改善 Windows 100%/125% 缩放下文字发细发灰的问题 ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
+- 增强浮层热键推荐标签可读性：采用粗体字重、1px 深色描边与高亮度暖白/浅绿/浅红字色（保留琥珀金/稳斩绿/炸炉红外框与键帽高亮），并提高暗底板扎实度 ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
 
 ### 修复
-- 修复浮层全局不透明度被重复相乘（`overlay_opacity²`）导致半透底板与文字同时发暗的问题，并解耦文字与底板透明度（`opacity > 0` 时文字保持 `>= 95%` 不透明度）
-- 修复浮层 `ab_glyph::PxScale` 未按 `units_per_em` 换算导致微软雅黑等字体实际字号缩水约 24%，以及暗底浅色文字 sRGB 线性混合边缘发暗吃细的问题（启用 `2c - c²` 暗底覆盖率提亮）
+- 修复浮层全局不透明度被重复相乘（`overlay_opacity²`）导致半透底板与文字同时发暗的问题，并解耦文字与底板透明度（`opacity > 0` 时文字保持 `>= 95%` 不透明度） ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
+- 修复浮层 `ab_glyph::PxScale` 未按 `units_per_em` 换算导致微软雅黑等字体实际字号缩水约 24%，以及暗底浅色文字 sRGB 线性混合边缘发暗吃细的问题（启用 `2c - c²` 暗底覆盖率提亮） ([dba1c2c](https://github.com/icexiv/icexiv-craft/commit/dba1c2c), [#12](https://github.com/icexiv/icexiv-craft/issues/12))
 
 ## [0.1.5] - 2026-12-31
 

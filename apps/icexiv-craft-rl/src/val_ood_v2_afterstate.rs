@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! `val_ood_v1` evaluation entrypoint & microbenchmark for `v2-afterstate` dual search engines
-//! (**B-Expectimax** vs **B-Deep**) sharing the exact same NNUE value network.
+//! `val_ood_v1` evaluation entrypoint & microbenchmark for `v2-afterstate` & Route 4 `v2-hybrid`
+//! search engines (**B-Expectimax**, **B-Deep**, **Hybrid**, and **HybridMcts**) sharing the exact
+//! same NNUE value network (`V_as`) plus optional Pre-state `PiTiny` policy network (`π`).
 //!
 //! Produces standard [`ValOodReport`] tables and JSON reports (with sorted per-episode outcomes)
-//! directly comparable side-by-side against `model-v1-1231` and `v2-mcts`.
+//! directly comparable side-by-side against `model-v1-1231`, `v2-mcts`, and `v2-afterstate`,
+//! along with Route 4 20ms single-core throughput metrics (`sims/s`, `sims/step`,
+//! `expanded_nodes/step`, `leaves/step`, and `Peak RSS`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use craft_rl::features_v2::StaticFeatureContextV2;
 use craft_rl::simd_ops::detected_simd_isa;
 use craft_rl::{
     AfterstateNnue, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
-    AfterstateStaticContext, AfterstateV2, NNUE_FP32_BYTES, NNUE_PARAM_COUNT, NextOrbMode,
-    apply_zero_step_free_action, encode_afterstate_dynamic, is_zero_step_free_action,
+    AfterstateStaticContext, AfterstateV2, NextOrbMode, PiTiny, apply_zero_step_free_action,
+    encode_afterstate_dynamic_versioned, is_zero_step_free_action,
 };
 use craft_sim::{ExpertAction, ExpertSim, ExpertState};
 use rayon::prelude::*;
@@ -28,15 +32,21 @@ use crate::val_ood_v1::{
 
 const MAX_EVAL_STEPS: usize = 85;
 
-/// Options for `val-ood-v2-afterstate`.
+/// Options for `val-ood-v2-afterstate` (supporting B-Expectimax, B-Deep, Hybrid, and HybridMcts).
 #[derive(Debug, Clone)]
 pub struct ValOodV2AfterstateConfig {
     pub search_mode: AfterstateSearchMode,
+    /// Optional Pre-state `PiTiny` `.pxv2` checkpoint path (required when `search_mode == HybridMcts`).
+    pub policy_path: Option<PathBuf>,
     pub budget_ms: u64,
     pub width: usize,
     pub selective_top_k: usize,
     pub deep_interior_width: usize,
     pub deep_c_ucb: f32,
+    pub hybrid_c_puct: f32,
+    pub hybrid_fpu_reduction: f32,
+    pub hybrid_root_1ply_blend: f32,
+    pub hybrid_max_mix: f32,
     pub num_threads: usize,
     /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
     pub max_episodes: Option<usize>,
@@ -44,17 +54,32 @@ pub struct ValOodV2AfterstateConfig {
 
 impl Default for ValOodV2AfterstateConfig {
     fn default() -> Self {
+        let def = AfterstateSearchConfig::default();
         Self {
             search_mode: AfterstateSearchMode::Expectimax,
-            budget_ms: 20,
-            width: 12,
-            selective_top_k: 4,
-            deep_interior_width: 10,
-            deep_c_ucb: 0.35,
+            policy_path: None,
+            budget_ms: def.budget_ms,
+            width: def.width,
+            selective_top_k: def.selective_top_k,
+            deep_interior_width: def.deep_interior_width,
+            deep_c_ucb: def.deep_c_ucb,
+            hybrid_c_puct: def.hybrid_c_puct,
+            hybrid_fpu_reduction: def.hybrid_fpu_reduction,
+            hybrid_root_1ply_blend: def.hybrid_root_1ply_blend,
+            hybrid_max_mix: def.hybrid_max_mix,
             num_threads: 1,
             max_episodes: None,
         }
     }
+}
+
+struct CaseEvalResult {
+    outcome: ValOodEpisodeOutcome,
+    search_steps: u64,
+    sims_total: u64,
+    expanded_nodes_total: u64,
+    leaves_total: u64,
+    search_elapsed_us: u64,
 }
 
 fn sample_env_step(
@@ -76,10 +101,11 @@ fn sample_env_step(
 
 fn eval_single_case(
     model: &AfterstateNnue,
+    policy: Option<&PiTiny>,
     solver: &mut AfterstateSolver,
     case: &ValOodCase,
     cfg: &ValOodV2AfterstateConfig,
-) -> ValOodEpisodeOutcome {
+) -> CaseEvalResult {
     let task = &case.task;
     let mut spec = task.spec.clone();
     spec.quality_tiers = task.quality_tiers;
@@ -93,6 +119,18 @@ fn eval_single_case(
         task.horizon_limit.is_some(),
     );
     let static_acc = model.prepare_static(&ctx);
+
+    let pi_prepared = policy.map(|pi| {
+        let pi_ctx = StaticFeatureContextV2::new(
+            &spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u,
+            task.horizon_limit.is_some(),
+        );
+        let pi_acc = pi.prepare_static(&pi_ctx);
+        (pi, pi_ctx, pi_acc)
+    });
 
     let mut state = ExpertState::initial(&spec);
     let mut rng = FastRng::new(case.episode_seed);
@@ -111,6 +149,10 @@ fn eval_single_case(
     let mut steps = 0usize;
     let mut adv_steps = 0usize;
     let mut leaf_evals_total = 0u64;
+    let mut sims_total = 0u64;
+    let mut expanded_nodes_total = 0u64;
+    let mut search_steps = 0u64;
+    let mut search_elapsed_us = 0u64;
     let mut solve_elapsed_us = 0u64;
     let mut step50_steps = 0usize;
     let mut step50_observe_steps = 0usize;
@@ -143,6 +185,10 @@ fn eval_single_case(
             deep_interior_width: cfg.deep_interior_width,
             deep_c_ucb: cfg.deep_c_ucb,
             deep_max_iters: None,
+            hybrid_c_puct: cfg.hybrid_c_puct,
+            hybrid_fpu_reduction: cfg.hybrid_fpu_reduction,
+            hybrid_root_1ply_blend: cfg.hybrid_root_1ply_blend,
+            hybrid_max_mix: cfg.hybrid_max_mix,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
             horizon_rem: rem_h,
             max_steps: state
@@ -151,9 +197,22 @@ fn eval_single_case(
                 .min(MAX_EVAL_STEPS as u16),
         };
 
-        let out = solver.solve(model, &state, &spec, &ctx, &static_acc);
+        let out = if cfg.search_mode == AfterstateSearchMode::HybridMcts
+            && let Some((pi, pi_ctx, pi_acc)) = pi_prepared.as_ref()
+        {
+            solver.solve_hybrid(model, pi, &state, &spec, &ctx, &static_acc, pi_ctx, pi_acc)
+        } else {
+            solver.solve(model, &state, &spec, &ctx, &static_acc)
+        };
+
         leaf_evals_total += out.leaf_evals;
+        sims_total += out.sims;
+        expanded_nodes_total += out.expanded_decision_nodes;
         solve_elapsed_us += out.elapsed_us;
+        if !out.in_deterministic_kill_zone && out.sims > 1 {
+            search_steps += 1;
+            search_elapsed_us += out.elapsed_us;
+        }
         let pred_u = if out.v_craft.is_finite() {
             out.v_craft.clamp(0.0, 1.0)
         } else {
@@ -219,50 +278,96 @@ fn eval_single_case(
     }
     let step50_u_signed_err_sum: f64 = step50_preds_u.iter().map(|&p| f64::from(p - utility)).sum();
 
-    ValOodEpisodeOutcome {
-        case_index: case.case_index,
-        bucket: case.bucket,
-        completed,
-        broken,
-        truncated,
-        full_goal,
-        utility,
-        steps,
-        adv_steps,
-        sims_total: leaf_evals_total,
-        elapsed_us: ep_t0.elapsed().as_micros() as u64,
-        solve_elapsed_us,
-        u_raw_abs_err_sum: u_err_sum,
-        e_steps_abs_err_sum: s_err_sum,
-        cal_samples: preds_u.len(),
-        e_steps_cal_samples: s_cal_samples,
-        step50_steps,
-        step50_u_signed_err_sum,
-        step50_u_cal_samples: step50_preds_u.len(),
-        step50_observe_steps,
-        step50_careful_obs_steps,
-        req_q_episode,
-        premature_byregot,
+    let report_sims = if cfg.search_mode == AfterstateSearchMode::HybridMcts {
+        sims_total
+    } else {
+        leaf_evals_total
+    };
+
+    CaseEvalResult {
+        outcome: ValOodEpisodeOutcome {
+            case_index: case.case_index,
+            bucket: case.bucket,
+            completed,
+            broken,
+            truncated,
+            full_goal,
+            utility,
+            steps,
+            adv_steps,
+            sims_total: report_sims,
+            elapsed_us: ep_t0.elapsed().as_micros() as u64,
+            solve_elapsed_us,
+            u_raw_abs_err_sum: u_err_sum,
+            e_steps_abs_err_sum: s_err_sum,
+            cal_samples: preds_u.len(),
+            e_steps_cal_samples: s_cal_samples,
+            step50_steps,
+            step50_u_signed_err_sum,
+            step50_u_cal_samples: step50_preds_u.len(),
+            step50_observe_steps,
+            step50_careful_obs_steps,
+            req_q_episode,
+            premature_byregot,
+        },
+        search_steps,
+        sims_total,
+        expanded_nodes_total,
+        leaves_total: leaf_evals_total,
+        search_elapsed_us,
     }
 }
 
-/// Evaluate an `.axv2` checkpoint on the frozen 530-episode `val_ood_v1` suite using either
-/// **B-Expectimax** or **B-Deep**.
+/// Evaluate an `.axv2` checkpoint (plus optional `.pxv2` policy for `HybridMcts`) on the frozen
+/// 530-episode `val_ood_v1` suite.
 pub fn run_val_ood_v2_afterstate(
     weights_path: &Path,
     cfg: &ValOodV2AfterstateConfig,
 ) -> Result<ValOodReport, String> {
     let model = Arc::new(AfterstateNnue::load_from_file(weights_path)?);
-    println!(
-        "[val-ood-v2-afterstate] loaded model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={}",
-        model.feature_version.name(),
-        model.in_dim,
-        model.in_dim,
-        model.h2_dim,
-        model.instance_param_count(),
-        model.instance_fp32_weight_bytes() as f64 / 1024.0,
-        model.activation.name(),
-    );
+    let policy = match cfg.policy_path.as_deref() {
+        Some(pp) => Some(Arc::new(PiTiny::load_from_file(pp)?)),
+        None => {
+            if cfg.search_mode == AfterstateSearchMode::HybridMcts {
+                return Err(
+                    "val-ood-v2-afterstate with --search hybrid-mcts requires --policy <FILE.pxv2>"
+                        .to_string(),
+                );
+            }
+            None
+        }
+    };
+
+    if let Some(pi) = policy.as_deref() {
+        let total_kib =
+            (model.instance_fp32_weight_bytes() + PiTiny::fp32_weight_bytes()) as f64 / 1024.0;
+        println!(
+            "[val-ood-v2-afterstate] loaded V_as: feat={} ({}d) {}->256->{}->32->2 ({:.1} KiB) act={} | PiTiny: 256->96->48->38 ({:.1} KiB) | total={:.1} KiB FP32 | SIMD={:?}",
+            model.feature_version.name(),
+            model.in_dim,
+            model.in_dim,
+            model.h2_dim,
+            model.instance_fp32_weight_bytes() as f64 / 1024.0,
+            model.activation.name(),
+            PiTiny::fp32_weight_bytes() as f64 / 1024.0,
+            total_kib,
+            detected_simd_isa(),
+        );
+        let _ = pi;
+    } else {
+        println!(
+            "[val-ood-v2-afterstate] loaded model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={} | SIMD={:?}",
+            model.feature_version.name(),
+            model.in_dim,
+            model.in_dim,
+            model.h2_dim,
+            model.instance_param_count(),
+            model.instance_fp32_weight_bytes() as f64 / 1024.0,
+            model.activation.name(),
+            detected_simd_isa(),
+        );
+    }
+
     let mut suite = build_frozen_val_ood_v1();
     if let Some(limit) = cfg.max_episodes {
         suite.truncate(limit.min(suite.len()));
@@ -270,11 +375,11 @@ pub fn run_val_ood_v2_afterstate(
     let t0 = Instant::now();
     let workers = cfg.num_threads.clamp(1, 64);
 
-    let outcomes: Vec<ValOodEpisodeOutcome> = if workers == 1 {
+    let results: Vec<CaseEvalResult> = if workers == 1 {
         let mut solver = AfterstateSolver::new(AfterstateSearchConfig::default());
         suite
             .iter()
-            .map(|c| eval_single_case(&model, &mut solver, c, cfg))
+            .map(|c| eval_single_case(&model, policy.as_deref(), &mut solver, c, cfg))
             .collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -286,26 +391,57 @@ pub fn run_val_ood_v2_afterstate(
                 .par_iter()
                 .map_init(
                     || AfterstateSolver::new(AfterstateSearchConfig::default()),
-                    |solver, c| eval_single_case(&model, solver, c, cfg),
+                    |solver, c| eval_single_case(&model, policy.as_deref(), solver, c, cfg),
                 )
                 .collect()
         })
     };
 
     let wall_secs = t0.elapsed().as_secs_f64();
+    let total_search_steps: u64 = results.iter().map(|r| r.search_steps).sum();
+    let total_sims: u64 = results.iter().map(|r| r.sims_total).sum();
+    let total_expanded: u64 = results.iter().map(|r| r.expanded_nodes_total).sum();
+    let total_leaves: u64 = results.iter().map(|r| r.leaves_total).sum();
+    let total_search_us: u64 = results.iter().map(|r| r.search_elapsed_us).sum();
+
+    if total_search_steps > 0 {
+        let search_s = (total_search_us as f64 / 1_000_000.0).max(1e-9);
+        let sims_per_sec = total_sims as f64 / search_s;
+        let sims_per_step = total_sims as f64 / total_search_steps as f64;
+        let nodes_per_step = total_expanded as f64 / total_search_steps as f64;
+        let leaves_per_step = total_leaves as f64 / total_search_steps as f64;
+        println!(
+            "[val-ood-v2-afterstate] search throughput ({}, {}ms budget, {} search steps): {:.0} sims/s | {:.1} sims/step | {:.1} expanded_nodes/step | {:.1} leaves/step | Peak RSS={:.2} MiB",
+            cfg.search_mode.name(),
+            cfg.budget_ms,
+            total_search_steps,
+            sims_per_sec,
+            sims_per_step,
+            nodes_per_step,
+            leaves_per_step,
+            read_peak_rss_mib(),
+        );
+    }
+
+    let outcomes: Vec<ValOodEpisodeOutcome> = results.into_iter().map(|r| r.outcome).collect();
     Ok(aggregate_val_ood_report(&outcomes, wall_secs))
 }
 
-/// Lightweight microbenchmark measuring single-leaf NNUE inference latency (μs), parameter count,
-/// FP32 footprint, B-Expectimax vs B-Deep single-step latency & leaves, and Peak RSS (MiB).
+/// Lightweight microbenchmark measuring single-leaf NNUE (+ optional PiTiny) inference latency (μs),
+/// parameter count, FP32 footprint, B-Expectimax vs B-Deep vs HybridMcts per-step throughput &
+/// expanded decision nodes, and Peak RSS (MiB).
 pub fn run_bench_v2_afterstate(
     weights_path: &Path,
+    policy_path: Option<&Path>,
     budget_ms: u64,
     width: usize,
 ) -> Result<(), String> {
     let model = AfterstateNnue::load_from_file(weights_path)?;
+    let policy = match policy_path {
+        Some(pp) => Some(PiTiny::load_from_file(pp)?),
+        None => None,
+    };
     let suite = build_frozen_val_ood_v1();
-    // Pick a high-entropy 11-state expert case (Bucket 4a: Robust+Sturdy) and a 4-ball standard case
     let expert_case = suite
         .iter()
         .find(|c| c.bucket == crate::val_ood_v1::ValOodBucket::B4RobustPlusSturdy)
@@ -329,9 +465,15 @@ pub fn run_bench_v2_afterstate(
         state: init_st,
         next_orb_mode: NextOrbMode::FreshStatic,
     };
-    let dyn_f = encode_afterstate_dynamic(&afterstate, spec, &ctx, None);
+    let dyn_f = encode_afterstate_dynamic_versioned(
+        model.feature_version,
+        &afterstate,
+        spec,
+        &ctx,
+        None,
+        85,
+    );
 
-    // Warmup + single-leaf NNUE microbenchmark (pure eval_sparse & encode+eval_sparse)
     let iters = 100_000usize;
     let mut acc_v = 0.0f32;
     for _ in 0..5_000 {
@@ -346,13 +488,19 @@ pub fn run_bench_v2_afterstate(
 
     let t_enc_eval = Instant::now();
     for _ in 0..iters {
-        let df = encode_afterstate_dynamic(&afterstate, spec, &ctx, None);
+        let df = encode_afterstate_dynamic_versioned(
+            model.feature_version,
+            &afterstate,
+            spec,
+            &ctx,
+            None,
+            85,
+        );
         acc_v += std::hint::black_box(model.eval_sparse(&static_acc, &df).v_craft);
     }
     let enc_eval_ns = t_enc_eval.elapsed().as_nanos() as f64 / iters as f64;
     let _ = std::hint::black_box(acc_v);
 
-    // Benchmark B-Expectimax and B-Deep on both high-entropy (K>=5) and low-entropy (K<=4) roots
     let bench_solver = |label: &str, mode: AfterstateSearchMode, case: &ValOodCase| {
         let s = &case.task.spec;
         let c = AfterstateStaticContext::new(
@@ -371,34 +519,90 @@ pub fn run_bench_v2_afterstate(
             step_cost_u: case.task.step_cost_u,
             ..AfterstateSearchConfig::default()
         });
-        let out = solver.solve(&model, &st, s, &c, &sa);
+        let out = if mode == AfterstateSearchMode::HybridMcts
+            && let Some(pi) = policy.as_ref()
+        {
+            let pi_ctx = StaticFeatureContextV2::new(
+                s,
+                case.task.quality_tiers,
+                case.task.utility_weights,
+                case.task.step_cost_u,
+                false,
+            );
+            let pi_acc = pi.prepare_static(&pi_ctx);
+            solver.solve_hybrid(&model, pi, &st, s, &c, &sa, &pi_ctx, &pi_acc)
+        } else {
+            solver.solve(&model, &st, s, &c, &sa)
+        };
         println!(
-            "  {:<32} | act={:<20} | v={:.4} sec={:.1}s | leaves={:>6} | wall={:.2} ms",
+            "  {:<32} | act={:<20} | v={:.4} sec={:.1}s | sims={:>6} nodes={:>5} leaves={:>6} | wall={:.2} ms",
             label,
             out.action.canonical_name(),
             out.v_craft,
             out.seconds,
+            out.sims,
+            out.expanded_decision_nodes,
             out.leaf_evals,
             out.elapsed_us as f64 / 1000.0,
         );
     };
 
-    println!("=== v2-afterstate Microbenchmark ===");
+    println!("=== v2-afterstate / v2-hybrid Microbenchmark ===");
     println!(
-        "Model: {} | act={} | params={} | FP32={:.2} KiB | SIMD={:?}",
+        "V_as: {} | feat={} ({}d) h2={} act={} | params={} | FP32={:.2} KiB | SIMD={:?}",
         weights_path.display(),
+        model.feature_version.name(),
+        model.in_dim,
+        model.h2_dim,
         model.activation.name(),
-        NNUE_PARAM_COUNT,
-        NNUE_FP32_BYTES as f64 / 1024.0,
+        model.instance_param_count(),
+        model.instance_fp32_weight_bytes() as f64 / 1024.0,
         detected_simd_isa(),
     );
     println!(
-        "Single-leaf NNUE: eval_sparse = {:.3} us ({:.0} ns) | encode+eval_sparse = {:.3} us ({:.0} ns)",
+        "Single-leaf V_as: eval_sparse = {:.3} us ({:.0} ns) | encode+eval_sparse = {:.3} us ({:.0} ns)",
         eval_ns / 1000.0,
         eval_ns,
         enc_eval_ns / 1000.0,
         enc_eval_ns,
     );
+    if let Some(pi) = policy.as_ref() {
+        let pi_ctx = StaticFeatureContextV2::new(
+            spec,
+            expert_case.task.quality_tiers,
+            expert_case.task.utility_weights,
+            expert_case.task.step_cost_u,
+            false,
+        );
+        let pi_acc = pi.prepare_static(&pi_ctx);
+        let dyn_pi = pi_ctx.encode_state_dynamic_sparse(&init_st, None);
+        let mut acc_p = 0.0f32;
+        for _ in 0..5_000 {
+            acc_p += pi.eval_sparse_logits(&pi_acc, &dyn_pi)[0];
+        }
+        let t_pi = Instant::now();
+        for _ in 0..iters {
+            acc_p += std::hint::black_box(pi.eval_sparse_logits(&pi_acc, &dyn_pi)[0]);
+        }
+        let pi_ns = t_pi.elapsed().as_nanos() as f64 / iters as f64;
+        let t_pi_enc = Instant::now();
+        for _ in 0..iters {
+            let dp = pi_ctx.encode_state_dynamic_sparse(&init_st, None);
+            acc_p += std::hint::black_box(pi.eval_sparse_logits(&pi_acc, &dp)[0]);
+        }
+        let pi_enc_ns = t_pi_enc.elapsed().as_nanos() as f64 / iters as f64;
+        let _ = std::hint::black_box(acc_p);
+        println!(
+            "Single-node PiTiny: eval_sparse = {:.3} us ({:.0} ns) | encode+eval_sparse = {:.3} us ({:.0} ns) | FP32={:.2} KiB (total={:.2} KiB)",
+            pi_ns / 1000.0,
+            pi_ns,
+            pi_enc_ns / 1000.0,
+            pi_enc_ns,
+            PiTiny::fp32_weight_bytes() as f64 / 1024.0,
+            (model.instance_fp32_weight_bytes() + PiTiny::fp32_weight_bytes()) as f64 / 1024.0,
+        );
+    }
+
     bench_solver(
         "B-Expectimax (Expert K>=5)",
         AfterstateSearchMode::Expectimax,
@@ -409,6 +613,13 @@ pub fn run_bench_v2_afterstate(
         AfterstateSearchMode::AfterstateDeep,
         expert_case,
     );
+    if policy.is_some() {
+        bench_solver(
+            "HybridMcts   (Expert K>=5)",
+            AfterstateSearchMode::HybridMcts,
+            expert_case,
+        );
+    }
     bench_solver(
         "B-Expectimax (4-ball K<=4)",
         AfterstateSearchMode::Expectimax,
@@ -419,6 +630,13 @@ pub fn run_bench_v2_afterstate(
         AfterstateSearchMode::AfterstateDeep,
         std_case,
     );
+    if policy.is_some() {
+        bench_solver(
+            "HybridMcts   (4-ball K<=4)",
+            AfterstateSearchMode::HybridMcts,
+            std_case,
+        );
+    }
     println!("Peak RSS (VmHWM): {:.2} MiB", read_peak_rss_mib());
 
     Ok(())

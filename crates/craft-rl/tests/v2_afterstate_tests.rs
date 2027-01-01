@@ -294,10 +294,12 @@ fn zero_step_free_actions_do_not_cut_afterstate_or_consume_ply() {
 #[test]
 fn static_preacc_plus_dynamic_sparse_matches_full_dense_within_1e5() {
     assert_eq!(std::mem::size_of::<StaticHiddenAcc>(), 1024);
-    assert!(
-        NNUE_FP32_BYTES < 450 * 1024,
-        "FP32 weights should fit well inside 512 KiB L2"
-    );
+    const {
+        assert!(
+            NNUE_FP32_BYTES < 450 * 1024,
+            "FP32 weights should fit well inside 512 KiB L2"
+        );
+    }
     assert_eq!(NNUE_PARAM_COUNT, 103_554);
 
     let spec = make_expert_11state_spec();
@@ -1020,11 +1022,12 @@ fn test_p0_max_steps_hard_truncation_blocks_observe_loop() {
 fn test_p1_v21_sparse_vs_dense_parity_and_analytic_features() {
     assert_eq!(AFTERSTATE_FEATURE_DIM_V21, 296);
     assert_eq!(NNUE_PARAM_COUNT_V21, 94_626);
-    assert!(
-        NNUE_FP32_BYTES_V21 < 400 * 1024,
-        "v2.1 296->256->64->32->2 must stay comfortably inside 512 KiB L2, got {} bytes",
-        NNUE_FP32_BYTES_V21
-    );
+    const {
+        assert!(
+            NNUE_FP32_BYTES_V21 < 400 * 1024,
+            "v2.1 296->256->64->32->2 must stay comfortably inside 512 KiB L2"
+        );
+    }
 
     let specs = [make_expert_11state_spec(), make_standard_markov_spec()];
     for act in [
@@ -1151,7 +1154,7 @@ fn test_p1_leaky_relu_h2_64_backward_finite_diff_gradients() {
         ("b4_v", grads.b4[0], 7, 0),
         ("b4_s", grads.b4[1], 7, 1),
     ] {
-        let get_mut = |m: &mut AfterstateNnue| -> &mut f32 {
+        fn get_mut(m: &mut AfterstateNnue, mut_ref_kind: usize, idx: usize) -> &mut f32 {
             match mut_ref_kind {
                 0 => &mut m.w1[idx],
                 1 => &mut m.b1[idx],
@@ -1162,13 +1165,13 @@ fn test_p1_leaky_relu_h2_64_backward_finite_diff_gradients() {
                 6 => &mut m.w4[idx],
                 _ => &mut m.b4[idx],
             }
-        };
-        let orig = *get_mut(&mut model);
-        *get_mut(&mut model) = orig + eps;
+        }
+        let orig = *get_mut(&mut model, mut_ref_kind, idx);
+        *get_mut(&mut model, mut_ref_kind, idx) = orig + eps;
         let lp = eval_loss(&model);
-        *get_mut(&mut model) = orig - eps;
+        *get_mut(&mut model, mut_ref_kind, idx) = orig - eps;
         let lm = eval_loss(&model);
-        *get_mut(&mut model) = orig;
+        *get_mut(&mut model, mut_ref_kind, idx) = orig;
         let fd = (lp - lm) / (2.0 * eps);
         let diff = (analytic - fd).abs();
         let tol = 3e-3 + 2e-2 * analytic.abs().max(fd.abs());

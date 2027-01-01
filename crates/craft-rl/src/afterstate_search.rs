@@ -28,16 +28,22 @@ use crate::afterstate_v2::{
     AfterstateBranch, AfterstateV2, apply_zero_step_free_action, count_active_orb_outcomes,
     expand_action_afterstates_into, is_zero_step_free_action,
 };
+use crate::features_v2::StaticFeatureContextV2;
 use crate::features_v2_afterstate::{AfterstateStaticContext, encode_afterstate_dynamic_versioned};
 use crate::finish_oracle::{
     UNLIMITED_FINISH_HORIZON, is_low_margin_for_finish, with_tls_finish_oracle,
 };
 use crate::neural::speed_pref_to_lambda;
 use crate::nnue_v2::{AfterstateNnue, StaticHiddenAcc};
+use crate::policy_v2_tiny::{PiTiny, PiTinyStaticAcc};
 
 const MAX_ZERO_STEP_STREAK: u8 = 2;
 const MAX_DEEP_NODES: usize = 12_288;
 const MAX_DEEP_DEPTH: u8 = 10;
+const MAX_HYBRID_NODES: usize = 16_384;
+const MAX_HYBRID_EDGES: usize = 98_304;
+const MAX_HYBRID_ORBS: usize = 65_536;
+const MAX_HYBRID_DEPTH: u8 = 16;
 
 /// Broken / timed-out terminal penalty in seconds (equivalent to `v1`'s
 /// `BROKEN_TERMINAL_PENALTY_STEPS = 64.0` × `2.5 s/step`), preventing `(v = 0, s = 0)`
@@ -69,6 +75,10 @@ pub enum AfterstateSearchMode {
     /// Zero-retrain regime-adaptive hybrid router: `K <= 4` uses `Expectimax` (exact 3/4-ply),
     /// `K >= 5` uses `AfterstateDeep` (exact top-level orb expansion + asymmetric deep drilling).
     Hybrid,
+    /// Route 4 Hybrid MCTS: Pre-state `PiTiny` PUCT + FPU pruning at Decision Nodes paired with
+    /// lazy `V_as` exact K-ball expectation and deterministic `p_i / (1 + N_i)` deepening at
+    /// Afterstate Chance Edges.
+    HybridMcts,
 }
 
 impl AfterstateSearchMode {
@@ -77,8 +87,9 @@ impl AfterstateSearchMode {
             "expectimax" | "b-expectimax" => Ok(Self::Expectimax),
             "afterstate-deep" | "afterstate_deep" | "deep" | "b-deep" => Ok(Self::AfterstateDeep),
             "hybrid" | "b-hybrid" => Ok(Self::Hybrid),
+            "hybrid-mcts" | "hybrid_mcts" | "route4" | "route-4" => Ok(Self::HybridMcts),
             other => Err(format!(
-                "unknown search mode `{other}` (expected `expectimax`, `afterstate-deep`, or `hybrid`)"
+                "unknown search mode `{other}` (expected `expectimax`, `afterstate-deep`, `hybrid`, or `hybrid-mcts`)"
             )),
         }
     }
@@ -88,6 +99,7 @@ impl AfterstateSearchMode {
             Self::Expectimax => "expectimax",
             Self::AfterstateDeep => "afterstate-deep",
             Self::Hybrid => "hybrid",
+            Self::HybridMcts => "hybrid-mcts",
         }
     }
 
@@ -108,6 +120,22 @@ impl AfterstateSearchMode {
     }
 }
 
+fn default_hybrid_c_puct() -> f32 {
+    0.75
+}
+
+fn default_hybrid_fpu_reduction() -> f32 {
+    0.08
+}
+
+fn default_hybrid_root_1ply_blend() -> f32 {
+    0.20
+}
+
+fn default_hybrid_max_mix() -> f32 {
+    0.25
+}
+
 /// Configuration for [`AfterstateSolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AfterstateSearchConfig {
@@ -122,8 +150,20 @@ pub struct AfterstateSearchConfig {
     pub deep_interior_width: usize,
     /// UCB exploration constant for B-Deep (default `0.35`).
     pub deep_c_ucb: f32,
-    /// Optional deterministic cap on B-Deep iterations (useful in tests; `None` = wall-clock budget).
+    /// Optional deterministic cap on B-Deep / HybridMcts iterations (useful in tests; `None` = wall-clock budget).
     pub deep_max_iters: Option<u32>,
+    /// PUCT exploration constant `c_puct` for `HybridMcts` (default `0.75`).
+    #[serde(default = "default_hybrid_c_puct")]
+    pub hybrid_c_puct: f32,
+    /// First-Play Urgency penalty `fpu_reduction` for unvisited interior edges in `HybridMcts` (default `0.08`).
+    #[serde(default = "default_hybrid_fpu_reduction")]
+    pub hybrid_fpu_reduction: f32,
+    /// Optional root 1-ply `V_as` softmax prior blend weight in `[0, 1]` (default `0.20`; `0.0` = pure `PiTiny` prior).
+    #[serde(default = "default_hybrid_root_1ply_blend")]
+    pub hybrid_root_1ply_blend: f32,
+    /// Decision-node backup mix weight `w ∈ [0, 1]` between visit-weighted mean `(1-w)` and best visited edge `w` (default `0.25`).
+    #[serde(default = "default_hybrid_max_mix")]
+    pub hybrid_max_mix: f32,
     /// Speed preference `u ∈ [0, 1]` mapped via `speed_pref_to_lambda(u) / 2.5` per second.
     pub step_cost_u: f32,
     /// Optional remaining advancing-step horizon limit.
@@ -144,6 +184,10 @@ impl Default for AfterstateSearchConfig {
             deep_interior_width: 10,
             deep_c_ucb: 0.35,
             deep_max_iters: None,
+            hybrid_c_puct: default_hybrid_c_puct(),
+            hybrid_fpu_reduction: default_hybrid_fpu_reduction(),
+            hybrid_root_1ply_blend: default_hybrid_root_1ply_blend(),
+            hybrid_max_mix: default_hybrid_max_mix(),
             step_cost_u: 0.5,
             horizon_rem: None,
             max_steps: DEFAULT_SEARCH_MAX_STEPS,
@@ -176,7 +220,7 @@ pub struct AfterstateActionEval {
     pub visits: u32,
 }
 
-/// Complete decision output of [`AfterstateSolver::solve`].
+/// Complete decision output of [`AfterstateSolver::solve`] / [`AfterstateSolver::solve_hybrid`].
 #[derive(Debug, Clone)]
 pub struct AfterstateSolveOutput {
     pub action: ExpertAction,
@@ -184,6 +228,10 @@ pub struct AfterstateSolveOutput {
     pub seconds: f32,
     pub expected_remaining_steps: f32,
     pub leaf_evals: u64,
+    /// Number of tree search simulations executed (`B-Deep` / `HybridMcts`; `0` for `Expectimax`).
+    pub sims: u64,
+    /// Number of expanded decision nodes in the search tree (`B-Deep` / `HybridMcts`; `0` for `Expectimax`).
+    pub expanded_decision_nodes: u64,
     pub elapsed_us: u64,
     pub in_deterministic_kill_zone: bool,
     pub mode_used: AfterstateSearchMode,
@@ -762,6 +810,170 @@ pub fn eval_state_1ply_best_with_max_steps(
     )
 }
 
+/// Exact 2-ply Afterstate Bellman evaluation of a single legal action from `state`:
+/// enumerates exact `(success/fail) × all next orb conditions`, evaluating each revealed child
+/// state via exact 1-ply `eval_state_1ply_best_inner` (0 orb sampling variance).
+/// Used by Route 4 `distill-pi-v2` to give `PiTiny` 2-step tactical lookahead targets.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_action_2ply_with_max_steps(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    action: ExpertAction,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    let dt = f32::from(action.animation_seconds());
+    if is_zero_step_free_action(action) {
+        if zero_step_streak >= MAX_ZERO_STEP_STREAK {
+            return TIMEOUT_TERMINAL_VALUE;
+        }
+        let Some(next_state) = apply_zero_step_free_action(state, spec, action) else {
+            return TIMEOUT_TERMINAL_VALUE;
+        };
+        if next_state.is_terminal(spec) {
+            let mut tv = terminal_value_pair(&next_state, spec, ctx);
+            tv.seconds += dt;
+            return tv;
+        }
+        if next_state.step.saturating_add(1) >= max_steps {
+            return ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+        }
+        // Keep exact 2-ply lookahead through a single 0-step action, then fall back to 1-ply
+        // on a chained second 0-step action to bound cost.
+        let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+        let n = filter_legal_actions_into(&next_state, spec, ctx, horizon_rem, false, &mut actions);
+        if n == 0 {
+            return ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+        }
+        let mut best_vp = TIMEOUT_TERMINAL_VALUE;
+        let mut best_sc = f32::NEG_INFINITY;
+        for &a2 in &actions[..n] {
+            if zero_step_streak + 1 >= MAX_ZERO_STEP_STREAK && is_zero_step_free_action(a2) {
+                continue;
+            }
+            let vp = if zero_step_streak == 0 {
+                eval_action_2ply_with_max_steps(
+                    model,
+                    static_acc,
+                    &next_state,
+                    spec,
+                    ctx,
+                    a2,
+                    sec_cost,
+                    horizon_rem,
+                    zero_step_streak + 1,
+                    max_steps,
+                    leaf_evals,
+                )
+            } else {
+                eval_action_1ply_inner(
+                    model,
+                    static_acc,
+                    &next_state,
+                    spec,
+                    ctx,
+                    a2,
+                    sec_cost,
+                    horizon_rem,
+                    zero_step_streak + 1,
+                    max_steps,
+                    leaf_evals,
+                )
+            };
+            let sc = vp.score(sec_cost);
+            if sc > best_sc {
+                best_sc = sc;
+                best_vp = vp;
+            }
+        }
+        return ValuePair {
+            v_craft: best_vp.v_craft,
+            seconds: dt + best_vp.seconds,
+        };
+    }
+
+    let next_h = dec_horizon(horizon_rem, action);
+    let mut branches = [AfterstateBranch::Terminal {
+        prob: 0.0,
+        succeeded: false,
+        state: *state,
+    }; 2];
+    let n = expand_action_afterstates_into(state, spec, action, &mut branches);
+    if n == 0 {
+        return TIMEOUT_TERMINAL_VALUE;
+    }
+
+    let mut ev = 0.0f32;
+    let mut es = 0.0f32;
+    for b in &branches[..n] {
+        match b {
+            AfterstateBranch::Terminal {
+                prob, state: ts, ..
+            } => {
+                let tv = terminal_value_pair(ts, spec, ctx);
+                ev += prob * tv.v_craft;
+                es += prob * tv.seconds;
+            }
+            AfterstateBranch::NonTerminal {
+                prob, afterstate, ..
+            } => {
+                let eff_next_step = if action.advances_step() {
+                    afterstate.state.step
+                } else {
+                    afterstate.state.step.saturating_add(1)
+                };
+                if next_h == Some(0) || eff_next_step >= max_steps {
+                    es += prob * BROKEN_TERMINAL_PENALTY_SECONDS;
+                    continue;
+                }
+                let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
+                let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+                let mut orb_v = 0.0f32;
+                let mut orb_s = 0.0f32;
+                for &(cond, c_prob) in &orb_buf[..orb_len] {
+                    if c_prob <= 1e-6 {
+                        continue;
+                    }
+                    let child_state = afterstate.reveal_condition(cond);
+                    let (_, child_vp) = eval_state_1ply_best_inner(
+                        model,
+                        static_acc,
+                        &child_state,
+                        spec,
+                        ctx,
+                        sec_cost,
+                        next_h,
+                        0,
+                        max_steps,
+                        leaf_evals,
+                    );
+                    orb_v += c_prob * child_vp.v_craft;
+                    orb_s += c_prob * child_vp.seconds;
+                }
+                ev += prob * orb_v;
+                es += prob * orb_s;
+            }
+        }
+    }
+
+    ValuePair {
+        v_craft: ev,
+        seconds: dt + es,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_state_1ply_best_inner(
     model: &AfterstateNnue,
@@ -868,6 +1080,8 @@ impl AfterstateSolver {
                 seconds: est_sec,
                 expected_remaining_steps: adv_steps as f32,
                 leaf_evals: 0,
+                sims: 0,
+                expanded_decision_nodes: 0,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: true,
                 mode_used: resolved_mode,
@@ -893,6 +1107,8 @@ impl AfterstateSolver {
                 seconds: 0.0,
                 expected_remaining_steps: 0.0,
                 leaf_evals: 0,
+                sims: 0,
+                expanded_decision_nodes: 0,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: false,
                 mode_used: resolved_mode,
@@ -921,6 +1137,8 @@ impl AfterstateSolver {
                 seconds: vp.seconds,
                 expected_remaining_steps: (vp.seconds / 2.5).max(1.0),
                 leaf_evals,
+                sims: 1,
+                expanded_decision_nodes: 1,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: false,
                 mode_used: resolved_mode,
@@ -937,32 +1155,45 @@ impl AfterstateSolver {
 
         let deadline = t0 + Duration::from_millis(self.config.budget_ms.max(1));
 
-        let mut ranked = match resolved_mode {
-            AfterstateSearchMode::Expectimax | AfterstateSearchMode::Hybrid => solve_expectimax(
-                model,
-                static_acc,
-                state,
-                spec,
-                ctx,
-                &root_actions[..root_n],
-                &self.config,
-                sec_cost,
-                deadline,
-                &mut leaf_evals,
+        let (mut ranked, sims, expanded_decision_nodes) = match resolved_mode {
+            AfterstateSearchMode::Expectimax | AfterstateSearchMode::Hybrid => (
+                solve_expectimax(
+                    model,
+                    static_acc,
+                    state,
+                    spec,
+                    ctx,
+                    &root_actions[..root_n],
+                    &self.config,
+                    sec_cost,
+                    deadline,
+                    &mut leaf_evals,
+                ),
+                0u64,
+                0u64,
             ),
-            AfterstateSearchMode::AfterstateDeep => solve_afterstate_deep(
-                &mut self.deep_arena,
-                model,
-                static_acc,
-                state,
-                spec,
-                ctx,
-                &root_actions[..root_n],
-                &self.config,
-                sec_cost,
-                deadline,
-                &mut leaf_evals,
-            ),
+            AfterstateSearchMode::AfterstateDeep | AfterstateSearchMode::HybridMcts => {
+                let (r, sims) = solve_afterstate_deep(
+                    &mut self.deep_arena,
+                    model,
+                    static_acc,
+                    state,
+                    spec,
+                    ctx,
+                    &root_actions[..root_n],
+                    &self.config,
+                    sec_cost,
+                    deadline,
+                    &mut leaf_evals,
+                );
+                let expanded = self
+                    .deep_arena
+                    .decisions
+                    .iter()
+                    .filter(|d| d.expanded)
+                    .count() as u64;
+                (r, sims, expanded)
+            }
         };
 
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -975,9 +1206,166 @@ impl AfterstateSolver {
             seconds: best.seconds,
             expected_remaining_steps: (best.seconds / 2.5).max(1.0),
             leaf_evals,
+            sims,
+            expanded_decision_nodes,
             elapsed_us: t0.elapsed().as_micros() as u64,
             in_deterministic_kill_zone: false,
             mode_used: resolved_mode,
+            top_actions: ranked,
+        }
+    }
+
+    /// Solve a single decision state using Route 4 **Hybrid MCTS**
+    /// (`Pre-state PiTiny` PUCT + FPU at Decision Nodes + lazy `AfterstateNnue` exact K-ball
+    /// expectation & deterministic `p_i / (1 + N_i)` deepening at Chance Edges).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_hybrid(
+        &mut self,
+        value_model: &AfterstateNnue,
+        policy_model: &PiTiny,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        v_ctx: &AfterstateStaticContext,
+        v_acc: &StaticHiddenAcc,
+        pi_ctx: &StaticFeatureContextV2,
+        pi_acc: &PiTinyStaticAcc,
+    ) -> AfterstateSolveOutput {
+        let t0 = Instant::now();
+        let mut leaf_evals = 0u64;
+        let sec_cost = speed_pref_to_lambda(self.config.step_cost_u) / 2.5;
+        let horizon_rem = self.config.horizon_rem;
+
+        // ── Shared Guardrail 1 & 2: Quality-Met Oracle & TrainedEye 1-step Kill ──
+        if let Some((kill_act, adv_steps, kill_u)) =
+            check_deterministic_kill_fast_path(state, spec, v_ctx, horizon_rem)
+        {
+            let est_sec = (adv_steps as f32) * 2.5;
+            return AfterstateSolveOutput {
+                action: kill_act,
+                v_craft: kill_u,
+                seconds: est_sec,
+                expected_remaining_steps: adv_steps as f32,
+                leaf_evals: 0,
+                sims: 0,
+                expanded_decision_nodes: 0,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                in_deterministic_kill_zone: true,
+                mode_used: AfterstateSearchMode::HybridMcts,
+                top_actions: vec![AfterstateActionEval {
+                    action: kill_act,
+                    v_craft: kill_u,
+                    seconds: est_sec,
+                    score: kill_u - sec_cost * est_sec,
+                    depth_reached: 1,
+                    visits: 1,
+                }],
+            };
+        }
+
+        // ── Filter root actions (P0/P1 hazard + reqQ + ProgressFinishOracle safe mask) ──
+        let mut root_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+        let root_n =
+            filter_legal_actions_into(state, spec, v_ctx, horizon_rem, true, &mut root_actions);
+        if root_n == 0 {
+            return AfterstateSolveOutput {
+                action: ExpertAction::BasicSynthesis,
+                v_craft: 0.0,
+                seconds: 0.0,
+                expected_remaining_steps: 0.0,
+                leaf_evals: 0,
+                sims: 0,
+                expanded_decision_nodes: 0,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                in_deterministic_kill_zone: false,
+                mode_used: AfterstateSearchMode::HybridMcts,
+                top_actions: Vec::new(),
+            };
+        }
+        if root_n == 1 {
+            let a = root_actions[0];
+            let max_steps = self.config.max_steps.max(1);
+            let vp = eval_action_1ply_inner(
+                value_model,
+                v_acc,
+                state,
+                spec,
+                v_ctx,
+                a,
+                sec_cost,
+                horizon_rem,
+                0,
+                max_steps,
+                &mut leaf_evals,
+            );
+            return AfterstateSolveOutput {
+                action: a,
+                v_craft: vp.v_craft,
+                seconds: vp.seconds,
+                expected_remaining_steps: (vp.seconds / 2.5).max(1.0),
+                leaf_evals,
+                sims: 1,
+                expanded_decision_nodes: 1,
+                elapsed_us: t0.elapsed().as_micros() as u64,
+                in_deterministic_kill_zone: false,
+                mode_used: AfterstateSearchMode::HybridMcts,
+                top_actions: vec![AfterstateActionEval {
+                    action: a,
+                    v_craft: vp.v_craft,
+                    seconds: vp.seconds,
+                    score: vp.score(sec_cost),
+                    depth_reached: 1,
+                    visits: 1,
+                }],
+            };
+        }
+
+        let deadline = t0 + Duration::from_millis(self.config.budget_ms.max(1));
+        let (mut ranked, sims) = solve_hybrid_mcts(
+            &mut self.deep_arena,
+            value_model,
+            policy_model,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+            state,
+            spec,
+            v_ctx,
+            &root_actions[..root_n],
+            &self.config,
+            sec_cost,
+            deadline,
+            &mut leaf_evals,
+        );
+        let expanded_decision_nodes = self
+            .deep_arena
+            .decisions
+            .iter()
+            .filter(|d| d.expanded)
+            .count() as u64;
+
+        // Visit-guarded LCB ranking prevents a 1-visit 1-ply optimistic outlier from beating a
+        // deeply drilled principal variation, while respecting exact expectation scores on ties.
+        let max_v = ranked.iter().map(|e| e.visits).max().unwrap_or(1);
+        let lcb_c = if max_v >= 16 { 0.04f32 } else { 0.0 };
+        ranked.sort_by(|a, b| {
+            let ka = a.score - lcb_c / (a.visits.max(1) as f32).sqrt();
+            let kb = b.score - lcb_c / (b.visits.max(1) as f32).sqrt();
+            kb.total_cmp(&ka)
+        });
+        let best = ranked[0];
+        ranked.truncate(5);
+
+        AfterstateSolveOutput {
+            action: best.action,
+            v_craft: best.v_craft,
+            seconds: best.seconds,
+            expected_remaining_steps: (best.seconds / 2.5).max(1.0),
+            leaf_evals,
+            sims,
+            expanded_decision_nodes,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            in_deterministic_kill_zone: false,
+            mode_used: AfterstateSearchMode::HybridMcts,
             top_actions: ranked,
         }
     }
@@ -1502,8 +1890,13 @@ struct DeepDecisionNode {
 struct DeepActionEdge {
     action: ExpertAction,
     dt: f32,
+    /// Policy prior `P(a | x, c)` populated by `PiTiny` in `HybridMcts` (`0.0` in `AfterstateDeep`).
+    prior: f32,
     visits: u32,
     val: ValuePair,
+    /// Cached per-branch `V_as` evaluations from the 1st lazy visit so materializing orb children
+    /// on the 2nd visit requires zero redundant NNUE calls.
+    branch_vals: [ValuePair; 2],
     /// Exact probability-weighted terminal contribution (when action terminates immediately or times out).
     terminal_prob: f32,
     terminal_v_sum: f32,
@@ -1516,6 +1909,8 @@ struct DeepActionEdge {
     /// True for 0-step free non-orb-rolling actions (single deterministic child in `orbs`).
     is_zero_step: bool,
     children_built: bool,
+    /// True when `branch_vals` were populated by lazy `V_as` evaluation.
+    branch_vals_cached: bool,
 }
 
 struct DeepOrbChild {
@@ -1542,7 +1937,7 @@ fn solve_afterstate_deep(
     sec_cost: f32,
     deadline: Instant,
     leaf_evals: &mut u64,
-) -> Vec<AfterstateActionEval> {
+) -> (Vec<AfterstateActionEval>, u64) {
     arena.clear();
     let max_steps = cfg.max_steps.max(1);
 
@@ -1566,8 +1961,10 @@ fn solve_afterstate_deep(
         arena.actions.push(DeepActionEdge {
             action: a,
             dt: f32::from(a.animation_seconds()),
+            prior: 0.0,
             visits: 1,
             val: vp,
+            branch_vals: [ValuePair::default(); 2],
             terminal_prob: 0.0,
             terminal_v_sum: 0.0,
             terminal_s_sum: 0.0,
@@ -1575,6 +1972,7 @@ fn solve_afterstate_deep(
             orb_len: 0,
             is_zero_step: is_zero_step_free_action(a),
             children_built: false,
+            branch_vals_cached: false,
         });
     }
     let edge_len = root_actions.len() as u16;
@@ -1633,7 +2031,7 @@ fn solve_afterstate_deep(
             visits: e.visits,
         });
     }
-    out
+    (out, u64::from(iter))
 }
 
 #[inline]
@@ -1888,8 +2286,10 @@ fn expand_interior_decision_node(
         arena.actions.push(DeepActionEdge {
             action: a,
             dt: f32::from(a.animation_seconds()),
+            prior: 0.0,
             visits: 1,
             val: vp,
+            branch_vals: [ValuePair::default(); 2],
             terminal_prob: 0.0,
             terminal_v_sum: 0.0,
             terminal_s_sum: 0.0,
@@ -1897,6 +2297,7 @@ fn expand_interior_decision_node(
             orb_len: 0,
             is_zero_step: is_zero_step_free_action(a),
             children_built: false,
+            branch_vals_cached: false,
         });
     }
     let best_vp = scored[0].1;
@@ -2030,4 +2431,755 @@ fn deep_drill(
     arena.decisions[node_idx].visits = arena.decisions[node_idx].visits.saturating_add(1);
     arena.decisions[node_idx].val = best_node_vp;
     best_node_vp
+}
+
+// ============================================================================
+// Engine 3: Route 4 Hybrid MCTS (Pre-state PiTiny PUCT + Lazy Afterstate V_as)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn solve_hybrid_mcts(
+    arena: &mut DeepArena,
+    value_model: &AfterstateNnue,
+    policy_model: &PiTiny,
+    v_acc: &StaticHiddenAcc,
+    pi_ctx: &StaticFeatureContextV2,
+    pi_acc: &PiTinyStaticAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    v_ctx: &AfterstateStaticContext,
+    root_actions: &[ExpertAction],
+    cfg: &AfterstateSearchConfig,
+    sec_cost: f32,
+    deadline: Instant,
+    leaf_evals: &mut u64,
+) -> (Vec<AfterstateActionEval>, u64) {
+    arena.clear();
+    let max_steps = cfg.max_steps.max(1);
+    let c_puct = cfg.hybrid_c_puct.clamp(0.05, 4.0);
+    let fpu_red = cfg.hybrid_fpu_reduction.clamp(0.0, 0.5);
+    let root_blend = cfg.hybrid_root_1ply_blend.clamp(0.0, 1.0);
+    let max_mix = cfg.hybrid_max_mix.clamp(0.0, 1.0);
+
+    // 1. Root Decision Node: 1 PiTiny call + lightweight 1-ply V_as safeguard on root actions (~30us)
+    let root_idx = push_decision_node(arena, *state, cfg.horizon_rem, 0, ValuePair::default());
+    let dyn_root = pi_ctx.encode_state_dynamic_sparse(state, cfg.horizon_rem);
+    let mut pi_priors = [0.0f32; EXPERT_ACTION_COUNT];
+    policy_model.eval_sparse_action_priors(pi_acc, &dyn_root, root_actions, &mut pi_priors);
+
+    let edge_start = arena.actions.len() as u32;
+    let mut root_q_scores = [0.0f32; EXPERT_ACTION_COUNT];
+    let mut best_root_score = f32::NEG_INFINITY;
+    let mut best_root_vp = ValuePair::default();
+
+    for (i, &a) in root_actions.iter().enumerate() {
+        let e_idx = arena.actions.len();
+        arena.actions.push(DeepActionEdge {
+            action: a,
+            dt: f32::from(a.animation_seconds()),
+            prior: pi_priors[i],
+            visits: 0,
+            val: ValuePair::default(),
+            branch_vals: [ValuePair::default(); 2],
+            terminal_prob: 0.0,
+            terminal_v_sum: 0.0,
+            terminal_s_sum: 0.0,
+            orb_start: 0,
+            orb_len: 0,
+            is_zero_step: is_zero_step_free_action(a),
+            children_built: false,
+            branch_vals_cached: false,
+        });
+        let vp = lazy_eval_hybrid_edge(
+            arena,
+            root_idx,
+            e_idx,
+            value_model,
+            policy_model,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+            spec,
+            v_ctx,
+            sec_cost,
+            max_steps,
+            leaf_evals,
+        );
+        let sc = vp.score(sec_cost);
+        root_q_scores[i] = sc;
+        if sc > best_root_score {
+            best_root_score = sc;
+            best_root_vp = vp;
+        }
+    }
+
+    // Optional root prior safeguard blend with 1-ply V_as softmax (guards against policy OOD blind spots)
+    let edge_len = root_actions.len();
+    if root_blend > 1e-6 && edge_len > 1 {
+        let temp = 0.05f32;
+        let mut q_probs = [0.0f32; EXPERT_ACTION_COUNT];
+        let mut sum_e = 0.0f32;
+        for i in 0..edge_len {
+            let e = ((root_q_scores[i] - best_root_score) / temp)
+                .clamp(-40.0, 0.0)
+                .exp();
+            q_probs[i] = e;
+            sum_e += e;
+        }
+        let inv_sum = if sum_e > 1e-12 {
+            1.0 / sum_e
+        } else {
+            1.0 / edge_len as f32
+        };
+        for i in 0..edge_len {
+            let e_idx = edge_start as usize + i;
+            arena.actions[e_idx].prior =
+                (1.0 - root_blend) * pi_priors[i] + root_blend * (q_probs[i] * inv_sum);
+        }
+    }
+
+    arena.decisions[root_idx].edge_start = edge_start;
+    arena.decisions[root_idx].edge_len = edge_len as u16;
+    arena.decisions[root_idx].expanded = true;
+    arena.decisions[root_idx].visits = edge_len as u32;
+    arena.decisions[root_idx].val = best_root_vp;
+
+    // 2. Hybrid MCTS PUCT + Lazy-Afterstate drilling loop within wall-clock budget
+    let max_iters = cfg.deep_max_iters.unwrap_or(u32::MAX);
+    let mut iter = 0u32;
+
+    while iter < max_iters {
+        if (iter & 15) == 0 && Instant::now() >= deadline {
+            break;
+        }
+        if arena.decisions.len() >= MAX_HYBRID_NODES
+            || arena.actions.len() >= MAX_HYBRID_EDGES
+            || arena.orbs.len() >= MAX_HYBRID_ORBS
+        {
+            break;
+        }
+        hybrid_drill(
+            arena,
+            root_idx,
+            0,
+            value_model,
+            policy_model,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+            spec,
+            v_ctx,
+            c_puct,
+            fpu_red,
+            max_mix,
+            sec_cost,
+            max_steps,
+            leaf_evals,
+        );
+        iter += 1;
+    }
+
+    let mut out = Vec::with_capacity(edge_len);
+    for i in 0..edge_len {
+        let e = &arena.actions[edge_start as usize + i];
+        out.push(AfterstateActionEval {
+            action: e.action,
+            v_craft: e.val.v_craft,
+            seconds: e.val.seconds,
+            score: e.val.score(sec_cost),
+            depth_reached: if e.children_built { 2 } else { 1 },
+            visits: e.visits,
+        });
+    }
+    (out, u64::from(iter))
+}
+
+/// Expand an interior Decision Node with **strictly 1 `PiTiny` call** (0 `V_as` sweeps!).
+#[allow(clippy::too_many_arguments)]
+fn expand_hybrid_decision_node(
+    arena: &mut DeepArena,
+    node_idx: usize,
+    policy_model: &PiTiny,
+    pi_ctx: &StaticFeatureContextV2,
+    pi_acc: &PiTinyStaticAcc,
+    spec: &ExpertRecipeSpec,
+    v_ctx: &AfterstateStaticContext,
+    max_steps: u16,
+) -> bool {
+    let state = arena.decisions[node_idx].state;
+    let horizon_rem = arena.decisions[node_idx].horizon_rem;
+    let zero_step_streak = arena.decisions[node_idx].zero_step_streak;
+
+    if state.is_terminal(spec) {
+        arena.decisions[node_idx].val = terminal_value_pair(&state, spec, v_ctx);
+        arena.decisions[node_idx].expanded = true;
+        return false;
+    }
+    if horizon_rem == Some(0) || state.step >= max_steps {
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
+        arena.decisions[node_idx].expanded = true;
+        return false;
+    }
+
+    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let n = filter_legal_actions_into(&state, spec, v_ctx, horizon_rem, false, &mut actions);
+    if n == 0 {
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
+        arena.decisions[node_idx].expanded = true;
+        return false;
+    }
+
+    let mut valid = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut m = 0usize;
+    for &a in &actions[..n] {
+        if zero_step_streak >= MAX_ZERO_STEP_STREAK && is_zero_step_free_action(a) {
+            continue;
+        }
+        valid[m] = a;
+        m += 1;
+    }
+    if m == 0 {
+        arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
+        arena.decisions[node_idx].expanded = true;
+        return false;
+    }
+
+    let dyn_sp = pi_ctx.encode_state_dynamic_sparse(&state, horizon_rem);
+    let mut priors = [0.0f32; EXPERT_ACTION_COUNT];
+    policy_model.eval_sparse_action_priors(pi_acc, &dyn_sp, &valid[..m], &mut priors);
+
+    let edge_start = arena.actions.len() as u32;
+    for i in 0..m {
+        let a = valid[i];
+        arena.actions.push(DeepActionEdge {
+            action: a,
+            dt: f32::from(a.animation_seconds()),
+            prior: priors[i],
+            visits: 0,
+            val: ValuePair::default(),
+            branch_vals: [ValuePair::default(); 2],
+            terminal_prob: 0.0,
+            terminal_v_sum: 0.0,
+            terminal_s_sum: 0.0,
+            orb_start: 0,
+            orb_len: 0,
+            is_zero_step: is_zero_step_free_action(a),
+            children_built: false,
+            branch_vals_cached: false,
+        });
+    }
+    arena.decisions[node_idx].edge_start = edge_start;
+    arena.decisions[node_idx].edge_len = m as u16;
+    arena.decisions[node_idx].expanded = true;
+    true
+}
+
+/// First-visit lazy evaluation of an action edge `(node_idx, edge_idx)`:
+/// - Orb-rolling 100% action: **1 `V_as` call** (0 orb children allocated yet);
+/// - Orb-rolling gamble action: **at most 2 `V_as` calls** (exact success/failure blend);
+/// - Zero-step free action (`FinalAppraisal` / `HeartAndSoul` / `QuickInnovation`): bypasses
+///   Afterstate and evaluates its deterministic successor via 1 `PiTiny` top-action + 1 `V_as`.
+#[allow(clippy::too_many_arguments)]
+fn lazy_eval_hybrid_edge(
+    arena: &mut DeepArena,
+    node_idx: usize,
+    edge_idx: usize,
+    value_model: &AfterstateNnue,
+    policy_model: &PiTiny,
+    v_acc: &StaticHiddenAcc,
+    pi_ctx: &StaticFeatureContextV2,
+    pi_acc: &PiTinyStaticAcc,
+    spec: &ExpertRecipeSpec,
+    v_ctx: &AfterstateStaticContext,
+    sec_cost: f32,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    let state = arena.decisions[node_idx].state;
+    let horizon_rem = arena.decisions[node_idx].horizon_rem;
+    let zero_step_streak = arena.decisions[node_idx].zero_step_streak;
+    let action = arena.actions[edge_idx].action;
+    let dt = arena.actions[edge_idx].dt;
+
+    if is_zero_step_free_action(action) {
+        if zero_step_streak >= MAX_ZERO_STEP_STREAK {
+            arena.actions[edge_idx].terminal_prob = 1.0;
+            arena.actions[edge_idx].terminal_v_sum = 0.0;
+            arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
+            arena.actions[edge_idx].children_built = true;
+            arena.actions[edge_idx].visits = 1;
+            arena.actions[edge_idx].val = ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+            return arena.actions[edge_idx].val;
+        }
+        let Some(next_st) = apply_zero_step_free_action(&state, spec, action) else {
+            arena.actions[edge_idx].terminal_prob = 1.0;
+            arena.actions[edge_idx].terminal_v_sum = 0.0;
+            arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
+            arena.actions[edge_idx].children_built = true;
+            arena.actions[edge_idx].visits = 1;
+            arena.actions[edge_idx].val = ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+            return arena.actions[edge_idx].val;
+        };
+        if next_st.is_terminal(spec) {
+            let tv = terminal_value_pair(&next_st, spec, v_ctx);
+            arena.actions[edge_idx].terminal_prob = 1.0;
+            arena.actions[edge_idx].terminal_v_sum = tv.v_craft;
+            arena.actions[edge_idx].terminal_s_sum = tv.seconds;
+            arena.actions[edge_idx].children_built = true;
+            arena.actions[edge_idx].visits = 1;
+            arena.actions[edge_idx].val = ValuePair {
+                v_craft: tv.v_craft,
+                seconds: dt + tv.seconds,
+            };
+            return arena.actions[edge_idx].val;
+        }
+        if next_st.step.saturating_add(1) >= max_steps {
+            arena.actions[edge_idx].terminal_prob = 1.0;
+            arena.actions[edge_idx].terminal_v_sum = 0.0;
+            arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
+            arena.actions[edge_idx].children_built = true;
+            arena.actions[edge_idx].visits = 1;
+            arena.actions[edge_idx].val = ValuePair {
+                v_craft: 0.0,
+                seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+            };
+            return arena.actions[edge_idx].val;
+        }
+
+        // Fast 1-step PiTiny top-prior probe from the zero-step successor state
+        let mut next_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+        let nn =
+            filter_legal_actions_into(&next_st, spec, v_ctx, horizon_rem, false, &mut next_actions);
+        let mut non_zero = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+        let mut nz_len = 0usize;
+        for &a2 in &next_actions[..nn] {
+            if !is_zero_step_free_action(a2) {
+                non_zero[nz_len] = a2;
+                nz_len += 1;
+            }
+        }
+        let child_vp = if nz_len > 0 {
+            let dyn_sp = pi_ctx.encode_state_dynamic_sparse(&next_st, horizon_rem);
+            let mut probs = [0.0f32; EXPERT_ACTION_COUNT];
+            policy_model.eval_sparse_action_priors(
+                pi_acc,
+                &dyn_sp,
+                &non_zero[..nz_len],
+                &mut probs,
+            );
+            let mut best_i = 0usize;
+            for i in 1..nz_len {
+                if probs[i] > probs[best_i] {
+                    best_i = i;
+                }
+            }
+            eval_action_1ply_inner(
+                value_model,
+                v_acc,
+                &next_st,
+                spec,
+                v_ctx,
+                non_zero[best_i],
+                sec_cost,
+                horizon_rem,
+                zero_step_streak + 1,
+                max_steps,
+                leaf_evals,
+            )
+        } else {
+            TIMEOUT_TERMINAL_VALUE
+        };
+
+        let orb_start = arena.orbs.len() as u32;
+        arena.orbs.push(DeepOrbChild {
+            prob: 1.0,
+            state: next_st,
+            horizon_rem,
+            zero_step_streak: zero_step_streak + 1,
+            visits: 0,
+            val: child_vp,
+            child_node: u32::MAX,
+        });
+        arena.actions[edge_idx].orb_start = orb_start;
+        arena.actions[edge_idx].orb_len = 1;
+        arena.actions[edge_idx].children_built = true;
+        arena.actions[edge_idx].visits = 1;
+        arena.actions[edge_idx].val = ValuePair {
+            v_craft: child_vp.v_craft,
+            seconds: dt + child_vp.seconds,
+        };
+        return arena.actions[edge_idx].val;
+    }
+
+    let next_h = dec_horizon(horizon_rem, action);
+    let mut branches = [AfterstateBranch::Terminal {
+        prob: 0.0,
+        succeeded: false,
+        state,
+    }; 2];
+    let n = expand_action_afterstates_into(&state, spec, action, &mut branches);
+    let mut term_p = 0.0f32;
+    let mut term_v = 0.0f32;
+    let mut term_s = 0.0f32;
+    let mut ev = 0.0f32;
+    let mut es = 0.0f32;
+    let mut b_vals = [ValuePair::default(); 2];
+
+    if n == 0 {
+        term_p = 1.0;
+        term_s = BROKEN_TERMINAL_PENALTY_SECONDS;
+        es = BROKEN_TERMINAL_PENALTY_SECONDS;
+    }
+
+    for (bi, b) in branches[..n].iter().enumerate() {
+        match b {
+            AfterstateBranch::Terminal {
+                prob, state: ts, ..
+            } => {
+                let tv = terminal_value_pair(ts, spec, v_ctx);
+                term_p += *prob;
+                term_v += prob * tv.v_craft;
+                term_s += prob * tv.seconds;
+                ev += prob * tv.v_craft;
+                es += prob * tv.seconds;
+            }
+            AfterstateBranch::NonTerminal {
+                prob, afterstate, ..
+            } => {
+                let eff_next_step = if action.advances_step() {
+                    afterstate.state.step
+                } else {
+                    afterstate.state.step.saturating_add(1)
+                };
+                if next_h == Some(0) || eff_next_step >= max_steps {
+                    term_p += *prob;
+                    term_s += prob * BROKEN_TERMINAL_PENALTY_SECONDS;
+                    es += prob * BROKEN_TERMINAL_PENALTY_SECONDS;
+                    continue;
+                }
+                let av = eval_afterstate_nnue_inner(
+                    value_model,
+                    v_acc,
+                    afterstate,
+                    spec,
+                    v_ctx,
+                    next_h,
+                    max_steps,
+                    leaf_evals,
+                );
+                b_vals[bi] = av;
+                ev += prob * av.v_craft;
+                es += prob * av.seconds;
+            }
+        }
+    }
+
+    arena.actions[edge_idx].branch_vals = b_vals;
+    arena.actions[edge_idx].branch_vals_cached = true;
+    arena.actions[edge_idx].terminal_prob = term_p;
+    arena.actions[edge_idx].terminal_v_sum = term_v;
+    arena.actions[edge_idx].terminal_s_sum = term_s;
+    arena.actions[edge_idx].visits = 1;
+    let vp = ValuePair {
+        v_craft: ev,
+        seconds: dt + es,
+    };
+    arena.actions[edge_idx].val = vp;
+    vp
+}
+
+/// Materialize exact `(success/fail) × orb` children on the 2nd visit to an orb-rolling edge,
+/// reusing cached `branch_vals` (0 extra `V_as` calls!).
+#[allow(clippy::too_many_arguments)]
+fn materialize_hybrid_orb_children_cached(
+    arena: &mut DeepArena,
+    node_idx: usize,
+    edge_idx: usize,
+    spec: &ExpertRecipeSpec,
+    max_steps: u16,
+) {
+    if arena.actions[edge_idx].children_built {
+        return;
+    }
+    let state = arena.decisions[node_idx].state;
+    let horizon_rem = arena.decisions[node_idx].horizon_rem;
+    let action = arena.actions[edge_idx].action;
+    let b_vals = arena.actions[edge_idx].branch_vals;
+    let next_h = dec_horizon(horizon_rem, action);
+    let orb_start = arena.orbs.len() as u32;
+
+    let mut branches = [AfterstateBranch::Terminal {
+        prob: 0.0,
+        succeeded: false,
+        state,
+    }; 2];
+    let n = expand_action_afterstates_into(&state, spec, action, &mut branches);
+    for (bi, b) in branches[..n].iter().enumerate() {
+        if let AfterstateBranch::NonTerminal {
+            prob, afterstate, ..
+        } = b
+        {
+            let eff_next_step = if action.advances_step() {
+                afterstate.state.step
+            } else {
+                afterstate.state.step.saturating_add(1)
+            };
+            if next_h == Some(0) || eff_next_step >= max_steps {
+                continue;
+            }
+            let prior_vp = b_vals[bi];
+            let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
+            let orb_len = afterstate.write_orb_distribution(spec, &mut orb_buf);
+            for &(cond, c_prob) in &orb_buf[..orb_len] {
+                let p = prob * c_prob;
+                if p <= 1e-6 {
+                    continue;
+                }
+                arena.orbs.push(DeepOrbChild {
+                    prob: p,
+                    state: afterstate.reveal_condition(cond),
+                    horizon_rem: next_h,
+                    zero_step_streak: 0,
+                    visits: 0,
+                    val: prior_vp,
+                    child_node: u32::MAX,
+                });
+            }
+        }
+    }
+    arena.actions[edge_idx].orb_start = orb_start;
+    arena.actions[edge_idx].orb_len = (arena.orbs.len() as u32 - orb_start) as u16;
+    arena.actions[edge_idx].children_built = true;
+}
+
+/// Update decision node value using controlled blend of visit-weighted mean `(1 - max_mix)` and
+/// best visited edge `max_mix` (prevents single-leaf optimistic drift while staying responsive).
+#[inline]
+fn recompute_hybrid_decision_val(
+    arena: &mut DeepArena,
+    node_idx: usize,
+    max_mix: f32,
+    sec_cost: f32,
+) -> ValuePair {
+    let edge_start = arena.decisions[node_idx].edge_start as usize;
+    let edge_len = usize::from(arena.decisions[node_idx].edge_len);
+    let mut sum_w = 0.0f32;
+    let mut sum_v = 0.0f32;
+    let mut sum_s = 0.0f32;
+    let mut best_vp = arena.decisions[node_idx].val;
+    let mut best_sc = f32::NEG_INFINITY;
+
+    for e_idx in edge_start..edge_start + edge_len {
+        let e = &arena.actions[e_idx];
+        if e.visits == 0 {
+            continue;
+        }
+        let w = e.visits as f32;
+        sum_w += w;
+        sum_v += w * e.val.v_craft;
+        sum_s += w * e.val.seconds;
+        let sc = e.val.score(sec_cost);
+        if sc > best_sc {
+            best_sc = sc;
+            best_vp = e.val;
+        }
+    }
+
+    let vp = if sum_w > 0.0 {
+        let inv_w = 1.0 / sum_w;
+        let mean_v = sum_v * inv_w;
+        let mean_s = sum_s * inv_w;
+        ValuePair {
+            v_craft: (1.0 - max_mix) * mean_v + max_mix * best_vp.v_craft,
+            seconds: (1.0 - max_mix) * mean_s + max_mix * best_vp.seconds,
+        }
+    } else {
+        best_vp
+    };
+    arena.decisions[node_idx].val = vp;
+    vp
+}
+
+/// One Route 4 Hybrid MCTS simulation iteration from `node_idx`.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_drill(
+    arena: &mut DeepArena,
+    node_idx: usize,
+    depth: u8,
+    value_model: &AfterstateNnue,
+    policy_model: &PiTiny,
+    v_acc: &StaticHiddenAcc,
+    pi_ctx: &StaticFeatureContextV2,
+    pi_acc: &PiTinyStaticAcc,
+    spec: &ExpertRecipeSpec,
+    v_ctx: &AfterstateStaticContext,
+    c_puct: f32,
+    fpu_red: f32,
+    max_mix: f32,
+    sec_cost: f32,
+    max_steps: u16,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    if !arena.decisions[node_idx].expanded
+        && !expand_hybrid_decision_node(
+            arena,
+            node_idx,
+            policy_model,
+            pi_ctx,
+            pi_acc,
+            spec,
+            v_ctx,
+            max_steps,
+        )
+    {
+        return arena.decisions[node_idx].val;
+    }
+
+    let edge_start = arena.decisions[node_idx].edge_start as usize;
+    let edge_len = usize::from(arena.decisions[node_idx].edge_len);
+    if edge_len == 0 || depth >= MAX_HYBRID_DEPTH {
+        return arena.decisions[node_idx].val;
+    }
+
+    // 1. Select action edge via PUCT + FPU using PiTiny priors
+    let parent_score = arena.decisions[node_idx].val.score(sec_cost);
+    let fpu_score = parent_score - fpu_red;
+    let sqrt_n = (arena.decisions[node_idx].visits.max(1) as f32).sqrt();
+
+    let mut best_e = edge_start;
+    let mut best_puct = f32::NEG_INFINITY;
+    for e_idx in edge_start..edge_start + edge_len {
+        let e = &arena.actions[e_idx];
+        let q = if e.visits > 0 {
+            e.val.score(sec_cost)
+        } else {
+            fpu_score
+        };
+        let u = c_puct * e.prior * sqrt_n / (1.0 + e.visits as f32);
+        let score = q + u;
+        if score > best_puct {
+            best_puct = score;
+            best_e = e_idx;
+        }
+    }
+
+    // 2. First visit to this edge: lazy Afterstate V_as evaluation (1-2 leaves, 0 orb allocs)
+    if arena.actions[best_e].visits == 0 {
+        let _edge_vp = lazy_eval_hybrid_edge(
+            arena,
+            node_idx,
+            best_e,
+            value_model,
+            policy_model,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+            spec,
+            v_ctx,
+            sec_cost,
+            max_steps,
+            leaf_evals,
+        );
+        arena.decisions[node_idx].visits = arena.decisions[node_idx].visits.saturating_add(1);
+        return recompute_hybrid_decision_val(arena, node_idx, max_mix, sec_cost);
+    }
+
+    // 3. Subsequent visits (visits >= 1): materialize cached orb children if not yet built
+    if !arena.actions[best_e].children_built {
+        materialize_hybrid_orb_children_cached(arena, node_idx, best_e, spec, max_steps);
+    }
+    let orb_start = arena.actions[best_e].orb_start as usize;
+    let orb_len = usize::from(arena.actions[best_e].orb_len);
+    if orb_len == 0 {
+        // Pure terminal edge: exact value already known
+        arena.actions[best_e].visits = arena.actions[best_e].visits.saturating_add(1);
+        arena.decisions[node_idx].visits = arena.decisions[node_idx].visits.saturating_add(1);
+        return recompute_hybrid_decision_val(arena, node_idx, max_mix, sec_cost);
+    }
+
+    // 4. Deterministic VoI orb child selection: argmax p_i / (1 + N_i) (0 Monte-Carlo variance!)
+    let mut chosen_orb = orb_start;
+    let mut best_prio = f32::NEG_INFINITY;
+    for o_idx in orb_start..orb_start + orb_len {
+        let o = &arena.orbs[o_idx];
+        let prio = o.prob / (o.visits as f32 + 1.0);
+        if prio > best_prio {
+            best_prio = prio;
+            chosen_orb = o_idx;
+        }
+    }
+
+    // 5. Descend into child Decision Node (0-step free actions do NOT increment depth!)
+    let next_depth = if arena.actions[best_e].is_zero_step {
+        depth
+    } else {
+        depth + 1
+    };
+
+    let child_vp = if arena.orbs[chosen_orb].child_node == u32::MAX {
+        let o_st = arena.orbs[chosen_orb].state;
+        let o_h = arena.orbs[chosen_orb].horizon_rem;
+        let o_z = arena.orbs[chosen_orb].zero_step_streak;
+        let o_val = arena.orbs[chosen_orb].val;
+        if arena.decisions.len() < MAX_HYBRID_NODES && arena.actions.len() < MAX_HYBRID_EDGES {
+            let child_id = push_decision_node(arena, o_st, o_h, o_z, o_val);
+            arena.orbs[chosen_orb].child_node = child_id as u32;
+            // Expand the new child Decision Node (1 PiTiny call) + immediately evaluate its top PUCT edge (1 V_as call)!
+            hybrid_drill(
+                arena,
+                child_id,
+                next_depth,
+                value_model,
+                policy_model,
+                v_acc,
+                pi_ctx,
+                pi_acc,
+                spec,
+                v_ctx,
+                c_puct,
+                fpu_red,
+                max_mix,
+                sec_cost,
+                max_steps,
+                leaf_evals,
+            )
+        } else {
+            o_val
+        }
+    } else {
+        let child_id = arena.orbs[chosen_orb].child_node as usize;
+        hybrid_drill(
+            arena,
+            child_id,
+            next_depth,
+            value_model,
+            policy_model,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+            spec,
+            v_ctx,
+            c_puct,
+            fpu_red,
+            max_mix,
+            sec_cost,
+            max_steps,
+            leaf_evals,
+        )
+    };
+
+    // 6. Exact probability-weighted expectation backup at Chance Edge + controlled blend at Decision Node
+    arena.orbs[chosen_orb].visits = arena.orbs[chosen_orb].visits.saturating_add(1);
+    arena.orbs[chosen_orb].val = child_vp;
+    arena.actions[best_e].visits = arena.actions[best_e].visits.saturating_add(1);
+    recompute_action_edge_val(arena, best_e);
+
+    arena.decisions[node_idx].visits = arena.decisions[node_idx].visits.saturating_add(1);
+    recompute_hybrid_decision_val(arena, node_idx, max_mix, sec_cost)
 }

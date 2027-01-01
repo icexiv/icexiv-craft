@@ -6,6 +6,7 @@ pub mod azppo;
 pub mod azshard;
 pub mod bench_solvers;
 pub mod curriculum_v1;
+pub mod distill_pi_v2;
 pub mod env;
 pub mod eval;
 pub mod features;

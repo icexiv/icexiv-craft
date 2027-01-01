@@ -15,6 +15,7 @@ use icexiv_craft_rl::avi_v2::{AviTrainConfig, run_avi_train};
 use icexiv_craft_rl::azppo::read_ppo_file;
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
+use icexiv_craft_rl::distill_pi_v2::{DistillPiV2Config, run_distill_pi_v2};
 use icexiv_craft_rl::eval::run_dual_env_eval;
 use icexiv_craft_rl::metrics::StepCostMode;
 use icexiv_craft_rl::perf_bench::run_perf_bench;
@@ -188,24 +189,49 @@ fn print_usage() {
     --out <FILE>            Output .axv2 checkpoint path
     --metrics <FILE>        Optional JSONL metrics log path
 
+  icexiv-craft-rl distill-pi-v2 [options]
+    Route 4 pure-CPU policy distillation trainer for Pre-state PiTiny (256 -> 96 -> 48 -> 38,
+    LeakyReLU(0.01), 121.8 KiB FP32) from a frozen AfterstateNnue value teacher (.axv2).
+    --value-model <FILE>    Frozen AfterstateNnue .axv2 teacher path (required)
+    --games <N>             Teacher self-play games to sample over curriculum_v1 (default: 32000)
+    --epochs <N>            KL distillation epochs with cosine LR decay (default: 10)
+    --batch-size <N>        Minibatch size for Rayon-parallel AdamW (default: 512)
+    --temp <F>              Boltzmann softmax temperature T on exact Q values (default: 0.03)
+    --two-ply-prob <P>      Fraction of states using exact 2-ply Expectimax Q targets (default: 0.25)
+    --explore-eps <P>       Teacher rollout epsilon-greedy exploration rate (default: 0.08)
+    --lr-start <F>          Initial learning rate after 5% warmup (default: 3e-3)
+    --lr-end <F>            Final cosine-annealed learning rate (default: 1e-4)
+    --weight-decay <F>      Decoupled AdamW weight decay (default: 1e-4)
+    --threads <N>           CPU threads, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20270101)
+    --init-policy <FILE>    Optional .pxv2 checkpoint to warm-start from
+    --out <FILE>            Output .pxv2 checkpoint path
+    --metrics-out <FILE>    Optional JSONL epoch metrics log path
+
   icexiv-craft-rl val-ood-v2-afterstate [options]
-    Evaluate a v2-afterstate .axv2 checkpoint on the frozen 530-episode val_ood_v1 suite
-    using either B-Expectimax or B-Deep sharing the exact same NNUE value net.
+    Evaluate a v2-afterstate .axv2 checkpoint (plus optional .pxv2 policy for hybrid-mcts)
+    on the frozen 530-episode val_ood_v1 suite.
     --weights <FILE>        Experimental .axv2 checkpoint path (required)
-    --search <expectimax|afterstate-deep|hybrid>  Search engine mode (default: expectimax)
+    --policy <FILE>         Pre-state PiTiny .pxv2 policy checkpoint (required for hybrid-mcts)
+    --search <expectimax|afterstate-deep|hybrid|hybrid-mcts>  Search engine mode (default: expectimax)
     --budget-ms <MS>        Per-step wall-clock budget in ms (default: 20)
     --width <W>             B-Expectimax high-entropy candidate width (default: 12)
     --selective-top-k <K>   B-Expectimax selective 3-ply top-K count (default: 4)
     --deep-width <W>        B-Deep interior candidate width (default: 10)
     --deep-c-ucb <F>        B-Deep UCB exploration constant (default: 0.35)
+    --hybrid-c-puct <F>     HybridMcts PUCT exploration constant (default: 0.75)
+    --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.08)
+    --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.20)
+    --hybrid-max-mix <F>    HybridMcts decision-node max/mean backup mix in [0, 1] (default: 0.25)
     --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
     --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
     --out-json <FILE>       Optional ValOodReport JSON output path
 
   icexiv-craft-rl bench-v2-afterstate [options]
-    Microbenchmark single-leaf NNUE latency (us), B-Expectimax vs B-Deep per-step latency,
-    parameter count, FP32 size, and Peak RSS.
+    Microbenchmark single-leaf NNUE (+ optional PiTiny) latency (us), B-Expectimax vs B-Deep
+    vs HybridMcts per-step throughput & expanded nodes, FP32 size, and Peak RSS.
     --weights <FILE>        Experimental .axv2 checkpoint path (required)
+    --policy <FILE>         Optional PiTiny .pxv2 checkpoint to also benchmark HybridMcts
     --budget-ms <MS>        Per-step search budget in ms (default: 20)
     --width <W>             B-Expectimax candidate width (default: 12)
 "
@@ -1243,6 +1269,111 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_distill_pi_v2_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = DistillPiV2Config::default();
+    let mut has_value_model = false;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value-model" | "--weights" | "--teacher" => {
+                cfg.value_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_value_model = true;
+            }
+            "--games" | "--episodes" => {
+                cfg.games = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--epochs" => {
+                cfg.epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--temp" | "--temperature" => {
+                cfg.temperature = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--two-ply-prob" => {
+                cfg.two_ply_prob = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--explore-eps" => {
+                cfg.explore_eps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-start" => {
+                cfg.lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-end" => {
+                cfg.lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--weight-decay" => {
+                cfg.weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--init-policy" => {
+                cfg.init_policy = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--out" => cfg.output_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics-out" | "--metrics" => {
+                cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            other => return Err(format!("unknown distill-pi-v2 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_value_model {
+        return Err("distill-pi-v2 requires --value-model <FILE.axv2>".to_string());
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    let summary = run_distill_pi_v2(&cfg)?;
+    println!(
+        "distill-pi-v2 done -> {} | games={} | samples={} (2-ply={}) | sampling={:.2}s | train={:.2}s | wall={:.2}s",
+        cfg.output_path.display(),
+        summary.games_sampled,
+        summary.total_samples,
+        summary.two_ply_samples,
+        summary.sampling_secs,
+        summary.train_secs,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
 fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
     let mut weights_path: Option<PathBuf> = None;
     let mut cfg = ValOodV2AfterstateConfig::default();
@@ -1255,8 +1386,11 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                 print_usage();
                 return Ok(());
             }
-            "--weights" | "--model" => {
+            "--weights" | "--model" | "--value-model" => {
                 weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" => {
+                cfg.policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
             }
             "--search" => {
                 cfg.search_mode = AfterstateSearchMode::parse(next_val(args, &mut i, key)?)?;
@@ -1286,6 +1420,26 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--hybrid-c-puct" => {
+                cfg.hybrid_c_puct = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-fpu" => {
+                cfg.hybrid_fpu_reduction = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-root-blend" => {
+                cfg.hybrid_root_1ply_blend = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--hybrid-max-mix" => {
+                cfg.hybrid_max_mix = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -1308,8 +1462,12 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "val-ood-v2-afterstate requires --weights <FILE>".to_string())?;
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     println!(
-        "val-ood-v2-afterstate: weights={} | search={} | budget_ms={} | width={} | threads={}",
+        "val-ood-v2-afterstate: weights={} | policy={} | search={} | budget_ms={} | width={} | threads={}",
         wp.display(),
+        cfg.policy_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string()),
         cfg.search_mode.name(),
         cfg.budget_ms,
         cfg.width,
@@ -1335,6 +1493,7 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
 
 fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
     let mut weights_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
     let mut budget_ms = 20u64;
     let mut width = 12usize;
     let mut i = 0;
@@ -1345,8 +1504,11 @@ fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                 print_usage();
                 return Ok(());
             }
-            "--weights" | "--model" => {
+            "--weights" | "--model" | "--value-model" => {
                 weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
             }
             "--budget-ms" => {
                 budget_ms = next_val(args, &mut i, key)?
@@ -1365,7 +1527,7 @@ fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
     let wp = weights_path
         .as_deref()
         .ok_or_else(|| "bench-v2-afterstate requires --weights <FILE>".to_string())?;
-    run_bench_v2_afterstate(wp, budget_ms, width)
+    run_bench_v2_afterstate(wp, policy_path.as_deref(), budget_ms, width)
 }
 
 fn main() {
@@ -1386,6 +1548,7 @@ fn main() {
         "ppo-rollout-v1" => run_ppo_rollout_v1_cmd(&args[1..]),
         "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
         "train-v2-afterstate" => run_train_v2_afterstate_cmd(&args[1..]),
+        "distill-pi-v2" => run_distill_pi_v2_cmd(&args[1..]),
         "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
         "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
         "-h" | "--help" => {

@@ -13,10 +13,10 @@ use crate::theme::{
     Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, bold_mono_font_id,
     bold_mono_text, bold_text, card_frame, compact_u8_stepper, condition_dot_color,
     condition_label_cn, custom_checkbox_ex, danger_button, danger_frame, danger_outline_button,
-    disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
-    draw_strategy_shield_icon, keycap_badge, legend_toggle_chip, missing_hotbar_badge,
-    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_2,
-    segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider, toggle_switch,
+    disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon,
+    keycap_badge, legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge,
+    primary_button, secondary_button, segmented_toggle_2, segmented_toggle_2_ex,
+    strategy_semantic_colors, strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -646,12 +646,8 @@ fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(bold_text(
-                    "提示：当前角色为手柄模式",
-                    13.0,
-                    p.warning_text,
-                ))
-                .wrap(),
+                egui::Label::new(bold_text("提示：当前角色为手柄模式", 13.0, p.warning_text))
+                    .wrap(),
             );
             ui.add_space(3.0);
             ui.add(
@@ -924,13 +920,8 @@ fn draw_compact_kpi(
             p.text_muted,
         )
     });
-    let value_galley = ui.fonts_mut(|f| {
-        f.layout_no_wrap(
-            value.to_string(),
-            bold_mono_font_id(13.5),
-            value_color,
-        )
-    });
+    let value_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(value.to_string(), bold_mono_font_id(13.5), value_color));
     let w = label_galley.size().x.max(value_galley.size().x).ceil();
     let gap = 1.0;
     let h = (label_galley.size().y + gap + value_galley.size().y).ceil();
@@ -1070,10 +1061,32 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         ui.spacing_mut().item_spacing.x = 7.0;
 
                         let specialist = state.active_profile().is_specialist();
-                        let spec_tip = format!(
+                        let mh = state.resolve_main_hand();
+                        let mut spec_tip = format!(
                             "允许推荐当前职业（{}）的专家技能（专心致志 / 快速改革 / 设计变动），按职业单独保存",
                             state.config.selected_job.full_name_cn()
                         );
+                        if let Some(gs_spec) = mh.gearset_detected_specialist {
+                            let gs_txt = if gs_spec {
+                                "已装备专家之证"
+                            } else {
+                                "未装备专家之证"
+                            };
+                            if gs_spec == specialist {
+                                spec_tip.push_str(&format!(
+                                    "\n套装自动识别：{gs_txt}（切换或更新套装时自动同步，可随时手动开关）"
+                                ));
+                            } else {
+                                spec_tip.push_str(&format!(
+                                    "\n当前为手动临时覆盖（GEARSET.DAT 套装显示：{gs_txt}；下次切换或更新套装时恢复同步）"
+                                ));
+                            }
+                        } else if let Some(reason) = mh.gearset_unsynced {
+                            spec_tip.push_str(&format!(
+                                "\n套装状态：{}（暂保留当前开关，保存或切换生产套装后自动同步）",
+                                reason.sidebar_label_cn()
+                            ));
+                        }
                         if toggle_switch(
                             ui,
                             "decision_specialist_toggle",
@@ -2484,9 +2497,7 @@ fn history_replay_detail_view(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                 draw_item_icon(ui, &mut state.icon_cache, replay_icon_id, 26.0, p);
-                ui.add(
-                    egui::Label::new(bold_text(recipe_name, 17.0, p.text)).truncate(),
-                );
+                ui.add(egui::Label::new(bold_text(recipe_name, 17.0, p.text)).truncate());
                 pill_badge(ui, badge_txt, badge_fg, badge_bg);
                 if let Some(ref rec) = record
                     && let Some(cat_badge) = history_record_category_badge(rec)

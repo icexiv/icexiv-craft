@@ -34,12 +34,15 @@ pub use control::{
 pub use game::{CharacterProfileStore, FfxivGameFiles, GameFilesError, SqPackResources};
 #[cfg(feature = "profile")]
 pub use gearset::{
+    DOH_CLASS_JOB_ID_MAX, DOH_CLASS_JOB_ID_MIN, DOH_SOUL_CRYSTAL_ITEM_ID_BASE,
     GEARSET_CURRENT_VERSION, GEARSET_ENTRY_SIZE_LEGACY, GEARSET_ENTRY_SIZE_V6D, GEARSET_FILE_ID,
     GEARSET_FLAG_DISPLAY_FACEWEAR, GEARSET_FLAG_DISPLAY_HEADGEAR, GEARSET_FLAG_DISPLAY_WEAPON,
     GEARSET_FLAG_EXISTS, GEARSET_FLAG_HAS_EQUIP_MISMATCH, GEARSET_FLAG_VISOR_TOGGLED,
     GEARSET_INDEX_NONE, GEARSET_ITEM_COUNT, GEARSET_ITEM_SIZE, GEARSET_SLOT_COUNT,
     GEARSET_USER_SLOT_LIMIT, GEARSET_VERSION_GLAMOUR_PLATE, GEARSET_VERSION_GLASSES,
-    GEARSET_XOR_KEY, GEARSET_XOR_MARKER, GearsetData, GearsetEntry, GearsetEquipSlot, GearsetItem,
+    GEARSET_XOR_KEY, GEARSET_XOR_MARKER, GearsetData, GearsetEntry, GearsetEntryExt,
+    GearsetEquipSlot, GearsetItem, doh_soul_crystal_item_id, gearset_has_soul_crystal,
+    gearset_is_doh_specialist, gearset_soul_crystal_base_item_id,
 };
 #[cfg(feature = "profile")]
 pub use geometry::{AddonGeometryProjector, DutyActionLayoutMode, GeometryCalibration, PixelRect};

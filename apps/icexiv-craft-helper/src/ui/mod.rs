@@ -1840,7 +1840,7 @@ fn render_sidebar_profile_summary(
         }
     }
 
-    let mh_tooltip = build_main_hand_tooltip(&mh, job);
+    let mh_tooltip = build_main_hand_tooltip(&mh, job, prof.is_specialist());
     mh_resp.on_hover_text(mh_tooltip);
 
     // Optional quiet 4th line only for transient sync pulse, active manual override, or unsynced stats hint
@@ -1874,7 +1874,11 @@ fn render_sidebar_profile_summary(
     }
 }
 
-fn build_main_hand_tooltip(mh: &crate::state::MainHandResolution, job: DoHJob) -> String {
+fn build_main_hand_tooltip(
+    mh: &crate::state::MainHandResolution,
+    job: DoHJob,
+    active_specialist: bool,
+) -> String {
     let mut lines = Vec::new();
     lines.push(format!("高品质品质倍率：{}", mh.multiplier_label()));
     if let Some(ref weapon) = mh.weapon_name {
@@ -1882,6 +1886,21 @@ fn build_main_hand_tooltip(mh: &crate::state::MainHandResolution, job: DoHJob) -
             lines.push(format!("当前主手：{weapon}（套装：{gs_name}）"));
         } else {
             lines.push(format!("当前主手：{weapon}"));
+        }
+    }
+    if let Some(gs_spec) = mh.gearset_detected_specialist {
+        let gs_txt = if gs_spec { "已装备" } else { "未装备" };
+        if gs_spec == active_specialist {
+            lines.push(format!("专家之证：{gs_txt}（GEARSET.DAT 自动识别）"));
+        } else {
+            let cur_txt = if active_specialist {
+                "开启"
+            } else {
+                "关闭"
+            };
+            lines.push(format!(
+                "专家之证：套装识别为{gs_txt}（当前已手动临时{cur_txt}专家技能）"
+            ));
         }
     }
     match mh.source {
@@ -2471,7 +2490,11 @@ fn render_profile_editor_modal(
                                     summary_col,
                                 );
                             }
-                            det_resp.on_hover_text(build_main_hand_tooltip(&mh, job));
+                            det_resp.on_hover_text(build_main_hand_tooltip(
+                                &mh,
+                                job,
+                                state.active_profile().is_specialist(),
+                            ));
                         });
 
                     ui.add_space(14.0);

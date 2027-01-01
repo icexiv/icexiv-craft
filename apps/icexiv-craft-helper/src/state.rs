@@ -868,11 +868,11 @@ impl GearsetUnsyncedReason {
     pub fn detail_cn(self, active_job: DoHJob) -> String {
         match self {
             Self::UnsavedChanges => {
-                "当前装备有未保存改动，请在游戏「角色」窗口点击更新套装，以自动切换职业并识别主手倍率"
+                "当前装备有未保存改动，请在游戏「角色」窗口点击更新套装，以自动切换职业并识别主手倍率与专家之证"
                     .to_string()
             }
             Self::NoActiveGearset => {
-                "当前未启用已保存的套装，请在游戏「角色」窗口保存生产套装，以自动切换职业并识别主手倍率"
+                "当前未启用已保存的套装，请在游戏「角色」窗口保存生产套装，以自动切换职业并识别主手倍率与专家之证"
                     .to_string()
             }
             Self::EquipMismatch => {
@@ -910,7 +910,30 @@ pub struct MainHandResolution {
     pub gearset_name: Option<String>,
     pub gearset_unsynced: Option<GearsetUnsyncedReason>,
     pub gearset_detected_175: Option<bool>,
+    pub gearset_detected_specialist: Option<bool>,
     pub in_craft_detected_175: bool,
+}
+
+/// Snapshot of the last synced active `GEARSET.DAT` edge used to trigger DoH job & specialist
+/// synchronization without clobbering manual overrides on unchanged reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncedGearsetEdge {
+    pub gearset_index: u8,
+    pub class_job_id: u8,
+    pub doh_specialist: bool,
+}
+
+/// Result of edge-triggered `GEARSET.DAT` job + specialist synchronization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GearsetEdgeSyncOutcome {
+    pub job_changed: bool,
+    pub specialist_changed: bool,
+}
+
+impl GearsetEdgeSyncOutcome {
+    pub const fn any_changed(self) -> bool {
+        self.job_changed || self.specialist_changed
+    }
 }
 
 impl MainHandResolution {
@@ -1207,9 +1230,9 @@ pub struct AppState {
     pub confirm_clear_chart_at: Option<Instant>,
     // OS system dark-mode state reported by egui/winit
     pub detected_system_dark: Option<bool>,
-    // Last synced `(current_gearset_index, class_job_id)` edge seen in `GEARSET.DAT` so manual
-    // job dropdown overrides are preserved until the active gearset actually changes.
-    pub last_synced_gearset_edge: Option<(u8, u8)>,
+    // Last synced active `GEARSET.DAT` edge (`index`, `class_job_id`, `doh_specialist`) so manual
+    // job dropdown & specialist toggle overrides are preserved until the active gearset changes.
+    pub last_synced_gearset_edge: Option<SyncedGearsetEdge>,
     pub telemetry: TelemetryManager,
     pub cached_telemetry_status: TelemetryClientStatus,
     pub telemetry_status_refreshed_at: Instant,
@@ -1675,6 +1698,7 @@ impl AppState {
         let mut gearset_name: Option<String> = None;
         let mut gearset_unsynced: Option<GearsetUnsyncedReason> = None;
         let mut gearset_detected_175: Option<bool> = None;
+        let mut gearset_detected_specialist: Option<bool> = None;
 
         if let Some(gs) = self.dat_snapshot.as_ref().and_then(|s| s.gearset.as_ref()) {
             if gs.has_unsaved_changes {
@@ -1719,6 +1743,8 @@ impl AppState {
                                 gearset_name = Some(entry.name.clone());
                             }
                             gearset_detected_175 = Some(is_175);
+                            gearset_detected_specialist =
+                                Some(ffprofile::gearset_is_doh_specialist(entry));
                         }
                     }
                 }
@@ -1763,6 +1789,7 @@ impl AppState {
             gearset_name,
             gearset_unsynced,
             gearset_detected_175,
+            gearset_detected_specialist,
             in_craft_detected_175,
         }
     }
@@ -1771,39 +1798,59 @@ impl AppState {
         self.resolve_main_hand_for_job(self.config.selected_job)
     }
 
-    /// Edge-triggered DoH job auto-switch from synced `GEARSET.DAT` (`class_job_id 8..=15`).
+    /// Edge-triggered DoH job & specialist auto-sync from synced `GEARSET.DAT` (`class_job_id 8..=15`).
     ///
     /// - Frozen while `synthesis_window_open == true` (does not consume the edge, so it fires
-    ///   immediately once the craft window closes).
-    /// - Ignores combat / DoL gearsets while still advancing the edge so switching back to a DoH
-    ///   gearset later re-triggers cleanly.
-    /// - Never overwrites a manual dropdown choice until `GEARSET.DAT` transitions to a new
-    ///   `(current_gearset_index, class_job_id)` state.
-    pub fn sync_job_from_gearset_if_changed(&mut self, synthesis_window_open: bool) -> bool {
+    ///   immediately once the craft window closes without tampering with an in-progress craft).
+    /// - Ignores combat / DoL gearsets (never misjudging combat soul crystals as DoH specialist)
+    ///   while still advancing the edge so switching back to a DoH gearset later re-triggers cleanly.
+    /// - Never overwrites a manual job dropdown choice or manual specialist toggle until
+    ///   `GEARSET.DAT` transitions to a new synced `(gearset_index, class_job_id, doh_specialist)` state.
+    pub fn sync_from_gearset_if_changed(
+        &mut self,
+        synthesis_window_open: bool,
+    ) -> GearsetEdgeSyncOutcome {
         if synthesis_window_open {
-            return false;
+            return GearsetEdgeSyncOutcome::default();
         }
         let cur_edge = self
             .dat_snapshot
             .as_ref()
             .and_then(|s| s.gearset.as_ref())
             .and_then(|gs| {
-                gs.synced_active_gearset()
-                    .map(|e| (gs.current_gearset_index, e.class_job_id))
+                gs.synced_active_gearset().map(|e| SyncedGearsetEdge {
+                    gearset_index: gs.current_gearset_index,
+                    class_job_id: e.class_job_id,
+                    doh_specialist: ffprofile::gearset_is_doh_specialist(e),
+                })
             });
         if cur_edge == self.last_synced_gearset_edge {
-            return false;
+            return GearsetEdgeSyncOutcome::default();
         }
         self.last_synced_gearset_edge = cur_edge;
-        if let Some((_, cj_id)) = cur_edge
-            && let Some(doh_job) = DoHJob::from_class_job_id(cj_id)
-            && self.config.selected_job != doh_job
+        let mut outcome = GearsetEdgeSyncOutcome::default();
+        if let Some(edge) = cur_edge
+            && let Some(doh_job) = DoHJob::from_class_job_id(edge.class_job_id)
         {
-            self.config.selected_job = doh_job;
-            self.stats_validation_error = None;
-            return true;
+            if self.config.selected_job != doh_job {
+                self.config.selected_job = doh_job;
+                self.stats_validation_error = None;
+                outcome.job_changed = true;
+            }
+            let prof = self.config.crafter_profiles.get_mut(doh_job);
+            if prof.is_specialist() != edge.doh_specialist {
+                prof.set_specialist(edge.doh_specialist);
+                outcome.specialist_changed = true;
+            }
         }
-        false
+        outcome
+    }
+
+    /// Convenience wrapper returning whether the active DoH job switched on a synced `GEARSET.DAT` edge.
+    #[cfg(test)]
+    pub fn sync_job_from_gearset_if_changed(&mut self, synthesis_window_open: bool) -> bool {
+        self.sync_from_gearset_if_changed(synthesis_window_open)
+            .job_changed
     }
 
     /// Synchronize the active job's baseline `splendorous_good_bonus` from synced `GEARSET.DAT`.
@@ -2885,9 +2932,9 @@ impl AppState {
         }
         self.dat_snapshot = Some(snap);
         self.dat_load_error = None;
-        let job_changed = self.sync_job_from_gearset_if_changed(synthesis_window_open);
+        let gearset_sync = self.sync_from_gearset_if_changed(synthesis_window_open);
         let multiplier_changed = self.sync_gearset_main_hand_state();
-        if job_changed {
+        if gearset_sync.job_changed {
             if !self.is_manual_stats_override() {
                 self.sync_stats_inputs_from_profile();
             }
@@ -2896,11 +2943,13 @@ impl AppState {
             if !synthesis_window_open {
                 self.live.cp.current = u32::from(eff.cp);
             }
+        }
+        if gearset_sync.any_changed() {
             self.persist_config();
         }
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
-        if job_changed || multiplier_changed {
+        if gearset_sync.any_changed() || multiplier_changed {
             self.solver_rev = self.solver_rev.wrapping_add(1);
             self.push_worker_config();
         }
@@ -2989,20 +3038,25 @@ impl AppState {
 
         // Rule 4 recovery: if a synced `GEARSET.DAT` edge arrived while synthesis window was open,
         // apply it immediately once the craft window closes.
-        if !payload.observation.window_open && self.sync_job_from_gearset_if_changed(false) {
-            self.sync_gearset_main_hand_state();
-            if !self.is_manual_stats_override() {
-                self.sync_stats_inputs_from_profile();
+        if !payload.observation.window_open {
+            let gearset_sync = self.sync_from_gearset_if_changed(false);
+            if gearset_sync.any_changed() {
+                self.sync_gearset_main_hand_state();
+                if gearset_sync.job_changed {
+                    if !self.is_manual_stats_override() {
+                        self.sync_stats_inputs_from_profile();
+                    }
+                    let eff = self.effective_profile();
+                    self.live.cp.max = u32::from(eff.cp);
+                    self.live.cp.current = u32::from(eff.cp);
+                    self.rebuild_dat_diagnostics();
+                    self.refresh_recommendation_keybinds();
+                }
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.persist_config();
+                self.push_worker_config();
+                self.sync_local_api_health_and_bindings();
             }
-            let eff = self.effective_profile();
-            self.live.cp.max = u32::from(eff.cp);
-            self.live.cp.current = u32::from(eff.cp);
-            self.rebuild_dat_diagnostics();
-            self.refresh_recommendation_keybinds();
-            self.solver_rev = self.solver_rev.wrapping_add(1);
-            self.persist_config();
-            self.push_worker_config();
-            self.sync_local_api_health_and_bindings();
         }
 
         // Propagate tracker's first Good-orb 1.75x auto-detection signal to AppState & future solves.
@@ -3408,6 +3462,7 @@ impl AppState {
     fn clear_dat_snapshot(&mut self, summary: String, error: Option<String>) {
         self.dat_snapshot = None;
         self.active_character_id = None;
+        self.last_synced_gearset_edge = None;
         self.dat_mapped_skill_count = 0;
         self.dat_available_actions_mask = 0;
         self.dat_diagnostics.clear();
@@ -3663,9 +3718,9 @@ impl AppState {
         self.dat_load_error = None;
         self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
         self.last_synced_gearset_edge = None;
-        let job_changed = self.sync_job_from_gearset_if_changed(self.live.is_crafting);
+        let gearset_sync = self.sync_from_gearset_if_changed(self.live.is_crafting);
         self.sync_gearset_main_hand_state();
-        if job_changed {
+        if gearset_sync.job_changed {
             if !self.is_manual_stats_override() {
                 self.sync_stats_inputs_from_profile();
             }
@@ -3674,6 +3729,8 @@ impl AppState {
             if !self.live.is_crafting {
                 self.live.cp.current = u32::from(eff.cp);
             }
+        }
+        if gearset_sync.any_changed() {
             self.solver_rev = self.solver_rev.wrapping_add(1);
             self.persist_config();
         }
@@ -9654,5 +9711,245 @@ mod dat_reload_tests {
             matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "exit disconnect must not spawn telemetry-sync upload thread"
         );
+    }
+
+    #[test]
+    fn gearset_specialist_auto_sync_edge_triggered_preserves_manual_override_and_freezes_mid_craft()
+    {
+        use ffprofile::{GearsetEquipSlot, doh_soul_crystal_item_id};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_gearset_specialist_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cfg_dir = tmp_dir.join("ffxiv_cfg");
+        let char_id = "FFXIV_CHR0000000000000099";
+        let char_dir = cfg_dir.join(char_id);
+        std::fs::create_dir_all(&char_dir).expect("create temp char dir");
+
+        let mk_snap = |idx: u8,
+                       unsaved: bool,
+                       entries: &[(u8, u8, u32, u32, &str)]|
+         -> FfxivProfileSnapshot {
+            let mut gs = GearsetData {
+                current_gearset_index: idx,
+                has_unsaved_changes: unsaved,
+                ..Default::default()
+            };
+            for &(slot, cj, mh_id, soul_id, name) in entries {
+                let e = &mut gs.entries[usize::from(slot)];
+                e.id = slot;
+                e.class_job_id = cj;
+                e.name = name.to_string();
+                e.flags = GEARSET_FLAG_EXISTS;
+                e.items[GearsetEquipSlot::MainHand.index()].item_id = mh_id;
+                e.items[GearsetEquipSlot::SoulCrystal.index()].item_id = soul_id;
+            }
+            FfxivProfileSnapshot {
+                config_dir: cfg_dir.clone(),
+                character_id: char_id.to_string(),
+                character_dir: char_dir.clone(),
+                cfg: FfxivCfg {
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    ..Default::default()
+                },
+                common: CommonDat::default(),
+                hotbar: HotbarData::default(),
+                keybind: KeybindData::default(),
+                addon: AddonData::default(),
+                control_mode: ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
+                gearset: Some(gs),
+                file_timestamps: FileTimestamps::default(),
+                loaded_at: std::time::SystemTime::now(),
+            }
+        };
+
+        let wvr_soul = doh_soul_crystal_item_id(DoHJob::Wvr.class_job_id()).expect("wvr soul");
+        let alc_soul = doh_soul_crystal_item_id(DoHJob::Alc.class_job_id()).expect("alc soul");
+        assert_eq!(wvr_soul, 10_342);
+        assert_eq!(alc_soul, 10_343);
+
+        let base_entries = [
+            // Combat job with combat soul crystal (WHM = 24, Soul of the White Mage = 4547)
+            (0u8, 24u8, 10_000u32, 4_547u32, "白魔法师"),
+            // Gatherer (MIN = 16, no soul crystal)
+            (1u8, 16u8, 20_000u32, 0u32, "采矿工"),
+            // WVR with Soul of the Weaver (specialist = true)
+            (
+                2u8,
+                DoHJob::Wvr.class_job_id(),
+                49_153u32,
+                wvr_soul,
+                "裁衣专家",
+            ),
+            // CRP without Soul Crystal (specialist = false)
+            (3u8, DoHJob::Crp.class_job_id(), 38_715u32, 0u32, "刻木常规"),
+            // ALC with Soul of the Alchemist (specialist = true)
+            (
+                4u8,
+                DoHJob::Alc.class_job_id(),
+                49_154u32,
+                alc_soul,
+                "炼金专家",
+            ),
+            // Corrupted/mismatched WVR slot carrying CRP's crystal -> must NOT be specialist
+            (
+                5u8,
+                DoHJob::Wvr.class_job_id(),
+                49_153u32,
+                10_337u32,
+                "裁衣错水晶",
+            ),
+        ];
+
+        let mut state = AppState::new_isolated(None);
+        state.config_path = tmp_dir.join("config.json");
+        state.config.selected_job = DoHJob::Bsm;
+        state
+            .config
+            .crafter_profiles
+            .get_mut(DoHJob::Wvr)
+            .set_specialist(false);
+        state
+            .config
+            .crafter_profiles
+            .get_mut(DoHJob::Crp)
+            .set_specialist(true);
+        state
+            .config
+            .crafter_profiles
+            .get_mut(DoHJob::Alc)
+            .set_specialist(false);
+
+        // 1. Initial reload on synced WVR with Soul of the Weaver -> switches to WVR + specialist=true
+        let rev0 = state.solver_rev;
+        state.apply_dat_reloaded(mk_snap(2, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(state.active_profile().is_specialist());
+        assert!(state.effective_profile().is_specialist());
+        assert_eq!(
+            state.resolve_main_hand().gearset_detected_specialist,
+            Some(true)
+        );
+        assert_ne!(state.solver_rev, rev0);
+
+        // 2. Manual temporary toggle OFF must NOT be overwritten by unchanged reloads or idle polling
+        state.update(Message::ToggleSpecialist(false));
+        assert!(!state.active_profile().is_specialist());
+        state.apply_dat_reloaded(mk_snap(2, false, &base_entries));
+        assert!(
+            !state.active_profile().is_specialist(),
+            "unchanged GEARSET.DAT reload must preserve manual specialist toggle"
+        );
+        assert!(!state.sync_from_gearset_if_changed(false).any_changed());
+        assert!(!state.active_profile().is_specialist());
+
+        // 3. Switching to combat job (WHM with soul crystal 4547) or gatherer (MIN) must NOT alter
+        //    selected DoH job or any DoH specialist flag!
+        state.apply_dat_reloaded(mk_snap(0, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(
+            !state.active_profile().is_specialist(),
+            "combat soul crystal must never flip DoH specialist state"
+        );
+        state.apply_dat_reloaded(mk_snap(1, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(!state.active_profile().is_specialist());
+
+        // 4. Switching back to WVR slot 2 fires a fresh edge -> restores specialist=true
+        state.apply_dat_reloaded(mk_snap(2, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(state.active_profile().is_specialist());
+
+        // 5. Switching to CRP (slot 3, no soul crystal) -> switches to CRP + specialist=false,
+        //    while preserving WVR's profile specialist=true
+        state.apply_dat_reloaded(mk_snap(3, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        assert!(!state.active_profile().is_specialist());
+        assert_eq!(
+            state.resolve_main_hand().gearset_detected_specialist,
+            Some(false)
+        );
+        assert!(
+            state
+                .config
+                .crafter_profiles
+                .get(DoHJob::Wvr)
+                .is_specialist(),
+            "other DoH job profiles must retain their independent specialist flag"
+        );
+
+        // 6. Updating the SAME slot in-place (slot 3 CRP adds Soul of the Carpenter 10337) ->
+        //    same index & same class_job_id still triggers specialist edge and bumps solver_rev!
+        let mut crp_updated_entries = base_entries;
+        crp_updated_entries[3].3 = 10_337;
+        let rev_before_same_slot = state.solver_rev;
+        state.apply_dat_reloaded(mk_snap(3, false, &crp_updated_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        assert!(state.active_profile().is_specialist());
+        assert_eq!(
+            state.resolve_main_hand().gearset_detected_specialist,
+            Some(true)
+        );
+        assert_ne!(state.solver_rev, rev_before_same_slot);
+
+        // 7. Mismatched crystal on WVR (slot 5 has CRP crystal 10337) -> specialist=false
+        state.apply_dat_reloaded(mk_snap(5, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+        assert!(!state.active_profile().is_specialist());
+        assert_eq!(
+            state.resolve_main_hand().gearset_detected_specialist,
+            Some(false)
+        );
+
+        // 8. Unsaved changes (`has_unsaved_changes = true`) & no active gearset (`0xFF`) preserve
+        //    user's manual specialist toggle without forcing it back
+        state.update(Message::ToggleSpecialist(true));
+        state.apply_dat_reloaded(mk_snap(2, true, &base_entries));
+        assert!(state.active_profile().is_specialist());
+        assert_eq!(state.resolve_main_hand().gearset_detected_specialist, None);
+        assert_eq!(
+            state.resolve_main_hand().gearset_unsynced,
+            Some(GearsetUnsyncedReason::UnsavedChanges)
+        );
+
+        state.apply_dat_reloaded(mk_snap(GEARSET_INDEX_NONE, false, &base_entries));
+        assert!(state.active_profile().is_specialist());
+        assert_eq!(state.resolve_main_hand().gearset_detected_specialist, None);
+        assert_eq!(
+            state.resolve_main_hand().gearset_unsynced,
+            Some(GearsetUnsyncedReason::NoActiveGearset)
+        );
+
+        // 9. Mid-craft freeze: while crafting (`is_crafting == true`), GEARSET.DAT reloads MUST
+        //    NOT mutate selected_job or specialist mid-craft; once craft ends, pending edge fires!
+        state.apply_dat_reloaded(mk_snap(3, false, &base_entries)); // CRP, specialist=false
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        assert!(!state.active_profile().is_specialist());
+
+        state.live.is_crafting = true;
+        // Same-job specialist update while crafting (CRP slot 3 now has 10337)
+        state.apply_dat_reloaded(mk_snap(3, false, &crp_updated_entries));
+        assert!(
+            !state.active_profile().is_specialist(),
+            "specialist must remain frozen while synthesis window is open"
+        );
+        // Different-job specialist gearset while crafting (ALC slot 4 with 10343)
+        state.apply_dat_reloaded(mk_snap(4, false, &base_entries));
+        assert_eq!(state.config.selected_job, DoHJob::Crp);
+        assert!(!state.active_profile().is_specialist());
+
+        // Craft ends -> pending edge fires immediately and syncs ALC + specialist=true
+        state.live.is_crafting = false;
+        let recovered = state.sync_from_gearset_if_changed(false);
+        assert!(recovered.job_changed);
+        assert!(recovered.specialist_changed);
+        assert_eq!(state.config.selected_job, DoHJob::Alc);
+        assert!(state.active_profile().is_specialist());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

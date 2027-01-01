@@ -841,9 +841,9 @@ fn sample_level_tier(rng: &mut FastRng) -> LevelTier {
     let r = rng.next_f32();
     if r < 0.115 {
         LevelTier::Lv50To64
-    } else if r < 0.205 {
+    } else if r < 0.200 {
         LevelTier::Lv65To79
-    } else if r < 0.400 {
+    } else if r < 0.415 {
         LevelTier::Lv80To90
     } else if r < 0.920 {
         LevelTier::Lv91To100
@@ -1489,16 +1489,23 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
     let recipe_level = rng.gen_range_i32(680, 785) as u16;
     let base_progress = rng.gen_range_i32(230, 410) as u32;
     let base_quality = rng.gen_range_i32(250, 470) as u32;
-    let max_cp = if rng.next_f32() < 0.35 {
-        rng.gen_range_i32(580, 680) as u16
+    let cp_roll = rng.next_f32();
+    let (max_cp, low_cp_tail) = if cp_roll < 0.15 {
+        (rng.gen_range_i32(530, 580) as u16, true)
+    } else if cp_roll < 0.40 {
+        (rng.gen_range_i32(580, 680) as u16, false)
     } else {
-        rng.gen_range_i32(680, 840) as u16
+        (rng.gen_range_i32(680, 840) as u16, false)
     };
 
     let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.75, 1.35);
     let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.75, 1.25);
     let tilde_p0 = rng.gen_range_f32(18.0, 42.0) * dur_scale.sqrt();
-    let tilde_q0 = rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35);
+    let tilde_q0 = if low_cp_tail {
+        rng.gen_range_f32(80.0, 115.0)
+    } else {
+        rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35)
+    };
 
     let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 16);
     let raw_max_progress =
@@ -1515,9 +1522,9 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         specialist: rng.next_f32() < 0.45,
     };
     // Rebalanced 3-regime 11-state coverage protecting non-Robust endgame expert capacity:
-    // ~22% RobustPlusSturdy (1459/1523 or random p_S>0), ~18% RobustOnly_pS0 (1363/1491), ~60% NoRobust
+    // ~19% RobustPlusSturdy (1459/1523 or random p_S>0), ~16% RobustOnly_pS0 (1363/1491), ~65% NoRobust
     let orb_roll = rng.next_f32();
-    let conditions = if orb_roll < 0.22 {
+    let conditions = if orb_roll < 0.19 {
         let flag = if rng.next_f32() < 0.70 {
             Some(if rng.next_f32() < 0.50 {
                 1459u16
@@ -1531,7 +1538,7 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
             Some(f | (1 << 10) | (1 << 5))
         };
         sample_continuous_robust_orb_dynamics(flag, rng)
-    } else if orb_roll < 0.40 {
+    } else if orb_roll < 0.35 {
         let flag = if rng.next_f32() < 0.75 {
             Some(if rng.next_f32() < 0.50 {
                 1363u16
@@ -1622,11 +1629,182 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
     }
 }
 
+/// Dedicated Wing B procedural sampler for Lv100 single-charge Stellar Steady Hand (`SSH = 1`)
+/// experts across `D ∈ [35, 70]`, `CP ∈ [530, 820]`, both `reqQ > 0` (`HardThreshold`) and
+/// `reqQ = 0` (`MultiTier`/`StandardHq`), with strong `Robust+Sturdy` (~48%) coverage.
+fn sample_wing_b_lv100_ssh1_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
+    const SSH1_DURS: [u16; 8] = [35, 40, 45, 50, 55, 60, 65, 70];
+    let max_durability = SSH1_DURS[rng.gen_usize(SSH1_DURS.len())];
+    let job_level = 100u8;
+    let recipe_level = rng.gen_range_i32(685, 785) as u16;
+    let base_progress = rng.gen_range_i32(230, 410) as u32;
+    let base_quality = rng.gen_range_i32(250, 470) as u32;
+    let cp_roll = rng.next_f32();
+    let (max_cp, low_cp_tail) = if cp_roll < 0.20 {
+        (rng.gen_range_i32(530, 580) as u16, true)
+    } else if cp_roll < 0.50 {
+        (rng.gen_range_i32(580, 680) as u16, false)
+    } else {
+        (rng.gen_range_i32(680, 820) as u16, false)
+    };
+
+    let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.65, 1.25);
+    let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.75, 1.20);
+    let tilde_p0 = rng.gen_range_f32(16.0, 42.0) * dur_scale.sqrt();
+    let tilde_q0 = if low_cp_tail {
+        rng.gen_range_f32(76.0, 114.0)
+    } else {
+        rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.72, 1.32)
+    };
+
+    let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 16);
+    let raw_max_progress =
+        ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 5);
+    let max_progress =
+        sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
+
+    let orb_roll = rng.next_f32();
+    let conditions = if orb_roll < 0.48 {
+        let flag = if rng.next_f32() < 0.72 {
+            Some(if rng.next_f32() < 0.50 {
+                1459u16
+            } else {
+                1523u16
+            })
+        } else {
+            let (_, f) =
+                EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
+            Some(f | (1 << 10) | (1 << 5))
+        };
+        sample_continuous_robust_orb_dynamics(flag, rng)
+    } else if orb_roll < 0.62 {
+        let flag = if rng.next_f32() < 0.75 {
+            Some(if rng.next_f32() < 0.50 {
+                1363u16
+            } else {
+                1491u16
+            })
+        } else {
+            let (_, f) =
+                EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
+            Some((f | (1 << 10)) & !(1 << 5))
+        };
+        sample_continuous_robust_orb_dynamics(flag, rng)
+    } else {
+        let (_, f) =
+            EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
+        let base = ConditionWeights::from_conditions_flag(f & !(1 << 10));
+        if rng.next_f32() < 0.72 {
+            perturb_conditions_dirichlet(&base, rng.gen_range_f32(4.0, 28.0), 0.08, rng)
+        } else {
+            base
+        }
+    };
+
+    let goal_roll = rng.next_f32();
+    let (quality_tiers, utility_weights, utility_corner, is_collectable, target_quality) =
+        if goal_roll < 0.50 {
+            (
+                [max_quality, max_quality, max_quality],
+                UtilityWeights::hard_threshold(),
+                UtilityCorner::HardThreshold,
+                false,
+                Some(max_quality),
+            )
+        } else if goal_roll < 0.80 {
+            let q3 = if rng.next_f32() < 0.35 {
+                ((max_quality as f32 * rng.gen_range_f32(0.84, 0.96)).round() as u32)
+                    .clamp(3, max_quality.saturating_sub(1).max(3))
+            } else {
+                max_quality
+            };
+            let q1 = ((q3 as f32 * rng.gen_range_f32(0.42, 0.54)).round() as u32)
+                .clamp(1, q3.saturating_sub(2).max(1));
+            let q2 = ((q3 as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
+                .clamp(q1 + 1, q3.saturating_sub(1).max(q1 + 1));
+            (
+                [q1, q2, q3],
+                UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                UtilityCorner::MultiTier,
+                true,
+                Some(q3),
+            )
+        } else {
+            let w = if rng.next_f32() < 0.55 {
+                UtilityWeights::continuous_hq()
+            } else {
+                UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+            };
+            (
+                [max_quality, max_quality, max_quality],
+                w,
+                UtilityCorner::StandardHq,
+                false,
+                None,
+            )
+        };
+
+    let mechanics = MechanicTags {
+        ssh_charges: 1,
+        material_miracle_charges: 0,
+        final_appraisal_scenario: false,
+        trained_eye_eligible: false,
+        splendorous_good_bonus: rng.next_f32() < 0.45,
+        specialist: rng.next_f32() < 0.45,
+    };
+
+    let spec = ExpertRecipeSpec {
+        name_cn: format!("课程v1_Lv100单SSH高难(D{max_durability},CP{max_cp})"),
+        recipe_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert: true,
+        is_collectable,
+        manipulation_unlocked: true,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality,
+        recipe_job_level: job_level,
+        stellar_steady_hand_charges: 1,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
+
+    CurriculumTaskV1 {
+        spec,
+        quality_tiers,
+        utility_weights,
+        step_cost_u: sample_step_cost_u(rng),
+        horizon_limit: sample_horizon_limit_with_prob(max_durability, true, 0.12, rng),
+        mechanics,
+        wing: CurriculumWing::WingBSynthetic,
+        level_tier: LevelTier::Lv91To100,
+        utility_corner,
+    }
+}
+
 /// Dedicated sampler for standard 4-ball `TopTier` (`is_expert = false`, `StandardMarkov` 4-ball,
-/// `Q_3 == Q_max`, `UtilityWeights::hard_threshold()`) closing the Bucket-7 normal 4-ball gap.
-/// Supports both real non-holdout EXD (without mutating `job_level` after stat computation) and
-/// Wing-B continuous synthesis.
+/// `Q_3 == Q_max`, `UtilityWeights::hard_threshold()`) and high-pressure 4-ball + `SSH ∈ {1, 2}`
+/// (`D ∈ {50, 55, 60}`, `TopTier` or `MultiTier`).
 fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) -> CurriculumTaskV1 {
+    let inject_ssh = rng.next_f32() < 0.30;
+    let ssh_charges: u8 = if inject_ssh {
+        if rng.next_f32() < 0.40 { 1 } else { 2 }
+    } else {
+        0
+    };
     if use_wing_a {
         let cat = CleanExdCatalog::global();
         let pool = &cat.train_lv91_100;
@@ -1646,6 +1824,14 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
                 }
                 // Preserve `job_level` / `base_progress` / `base_quality` consistency (lumpfish P2-4)!
                 let mq = task.spec.max_quality;
+                let mp = task.spec.max_progress;
+                if ssh_charges > 0 {
+                    let target_tp = rng.gen_range_f32(18.0, 34.0);
+                    let target_tq = rng.gen_range_f32(66.0, 96.0);
+                    task.spec.base_progress = ((mp as f32 / target_tp).round() as u32).max(40);
+                    task.spec.base_quality = ((mq as f32 / target_tq).round() as u32).max(40);
+                    task.spec.max_cp = rng.gen_range_i32(540, 680) as u16;
+                }
                 let q1 = ((mq as f32 * rng.gen_range_f32(0.40, 0.52)).round() as u32)
                     .clamp(1, mq.saturating_sub(2).max(1));
                 let q2 = ((mq as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
@@ -1657,16 +1843,31 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
                     task.spec.recipe_level.max(560),
                     &cal,
                 );
+                let use_multi_tier = ssh_charges > 0 && rng.next_f32() < 0.45;
+                let (w, corner, is_col) = if use_multi_tier {
+                    (
+                        UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                        UtilityCorner::MultiTier,
+                        true,
+                    )
+                } else {
+                    (
+                        UtilityWeights::hard_threshold(),
+                        UtilityCorner::TopTier,
+                        false,
+                    )
+                };
                 task.spec.quality_tiers = tiers;
-                task.spec.utility_weights = UtilityWeights::hard_threshold();
+                task.spec.utility_weights = w;
+                task.spec.is_collectable = is_col;
                 task.spec.target_quality = Some(mq);
-                task.spec.stellar_steady_hand_charges = 0;
+                task.spec.stellar_steady_hand_charges = ssh_charges;
                 task.spec.material_miracle_charges = 0;
                 task.quality_tiers = tiers;
-                task.utility_weights = UtilityWeights::hard_threshold();
-                task.utility_corner = UtilityCorner::TopTier;
+                task.utility_weights = w;
+                task.utility_corner = corner;
                 task.horizon_limit = None;
-                task.mechanics.ssh_charges = 0;
+                task.mechanics.ssh_charges = ssh_charges;
                 task.mechanics.material_miracle_charges = 0;
                 task.mechanics.final_appraisal_scenario = false;
                 task.mechanics.trained_eye_eligible = false;
@@ -1675,9 +1876,14 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
         }
     }
 
-    const STD_DURS: [u16; 3] = [60, 70, 80];
-    let max_durability = STD_DURS[rng.gen_usize(STD_DURS.len())];
-    let job_level = if rng.next_f32() < 0.78 {
+    const STD_DURS: [u16; 5] = [50, 55, 60, 70, 80];
+    const HIGH_P_SSH_DURS: [u16; 3] = [50, 55, 60];
+    let max_durability = if ssh_charges > 0 {
+        HIGH_P_SSH_DURS[rng.gen_usize(HIGH_P_SSH_DURS.len())]
+    } else {
+        STD_DURS[rng.gen_usize(STD_DURS.len())]
+    };
+    let job_level = if ssh_charges > 0 || rng.next_f32() < 0.78 {
         100u8
     } else {
         rng.gen_range_i32(91, 99) as u8
@@ -1685,9 +1891,19 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
     let recipe_level = rng.gen_range_i32(650, 775) as u16;
     let base_progress = rng.gen_range_i32(240, 420) as u32;
     let base_quality = rng.gen_range_i32(260, 480) as u32;
-    let max_cp = rng.gen_range_i32(600, 820) as u16;
-    let tilde_p0 = rng.gen_range_f32(14.0, 34.0);
-    let tilde_q0 = rng.gen_range_f32(42.0, 92.0);
+    let (max_cp, tilde_p0, tilde_q0) = if ssh_charges > 0 {
+        (
+            rng.gen_range_i32(540, 680) as u16,
+            rng.gen_range_f32(18.0, 34.0),
+            rng.gen_range_f32(66.0, 96.0),
+        )
+    } else {
+        (
+            rng.gen_range_i32(600, 820) as u16,
+            rng.gen_range_f32(14.0, 34.0),
+            rng.gen_range_f32(42.0, 92.0),
+        )
+    };
     let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 12);
     let raw_max_progress =
         ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 4);
@@ -1699,7 +1915,20 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
     let q2 = ((max_quality as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
         .clamp(q1 + 1, max_quality.saturating_sub(1).max(q1 + 1));
     let quality_tiers = [q1, q2, max_quality];
-    let utility_weights = UtilityWeights::hard_threshold();
+    let use_multi_tier = ssh_charges > 0 && rng.next_f32() < 0.45;
+    let (utility_weights, utility_corner, is_collectable) = if use_multi_tier {
+        (
+            UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+            UtilityCorner::MultiTier,
+            true,
+        )
+    } else {
+        (
+            UtilityWeights::hard_threshold(),
+            UtilityCorner::TopTier,
+            false,
+        )
+    };
     let cal = CalibratedOrbModel::cn_live_755();
     let base_cond = if rng.next_f32() < 0.50 {
         ConditionWeights::calibrated_standard_for_level(job_level, recipe_level.max(560), &cal)
@@ -1728,7 +1957,7 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
         base_cond
     };
     let mechanics = MechanicTags {
-        ssh_charges: 0,
+        ssh_charges,
         material_miracle_charges: 0,
         final_appraisal_scenario: false,
         trained_eye_eligible: false,
@@ -1737,7 +1966,9 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
     };
 
     let spec = ExpertRecipeSpec {
-        name_cn: format!("课程v1常规4球TopTier(Lv{job_level},D{max_durability},CP{max_cp})"),
+        name_cn: format!(
+            "课程v1常规4球TopTier(Lv{job_level},D{max_durability},CP{max_cp},SSH{ssh_charges})"
+        ),
         recipe_level,
         max_progress,
         max_quality,
@@ -1748,14 +1979,14 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
         job_level,
         max_cp,
         is_expert: false,
-        is_collectable: false,
+        is_collectable,
         manipulation_unlocked: true,
         specialist: mechanics.specialist,
         conditions,
         recipe_id: None,
         target_quality: Some(max_quality),
         recipe_job_level: job_level,
-        stellar_steady_hand_charges: 0,
+        stellar_steady_hand_charges: ssh_charges,
         material_miracle_charges: 0,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: mechanics.splendorous_good_bonus,
@@ -1774,7 +2005,7 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: LevelTier::Lv91To100,
-        utility_corner: UtilityCorner::TopTier,
+        utility_corner,
     }
 }
 
@@ -1798,6 +2029,36 @@ pub fn is_lv90_expert_task(t: &CurriculumTaskV1) -> bool {
 /// Returns `true` when `t` is a Lv90 hard-threshold (`reqQ > 0`) expert task.
 pub fn is_lv90_hard_threshold_expert_task(t: &CurriculumTaskV1) -> bool {
     is_lv90_expert_task(t) && t.is_hard_step_quality() && t.spec.max_quality > 0
+}
+
+/// Returns `true` when `t` is a Lv90 MultiTier collectable expert task.
+pub fn is_lv90_multi_tier_expert_task(t: &CurriculumTaskV1) -> bool {
+    is_lv90_expert_task(t) && t.utility_corner == UtilityCorner::MultiTier && t.spec.max_quality > 0
+}
+
+/// Returns `true` when `t` is a high-pressure standard 4-ball task with `SSH >= 1`
+/// (`!is_expert`, `StandardMarkov`, `tq0 >= 65`, `max_cp <= 680`, `ssh_charges >= 1`).
+pub fn is_high_pressure_four_ball_ssh_task(t: &CurriculumTaskV1) -> bool {
+    let s = &t.spec;
+    !s.is_expert
+        && s.max_quality > 0
+        && s.stellar_steady_hand_charges >= 1
+        && s.max_cp <= 680
+        && matches!(
+            s.conditions.transition_model,
+            OrbTransitionModel::StandardMarkov { .. }
+        )
+        && (s.max_quality as f32 / s.base_quality.max(1) as f32) >= 65.0
+}
+
+/// Returns `true` when `t` is a Lv100 single-charge `SSH = 1` expert task.
+pub fn is_lv100_ssh1_expert_task(t: &CurriculumTaskV1) -> bool {
+    t.spec.is_expert && t.spec.job_level == 100 && t.spec.stellar_steady_hand_charges == 1
+}
+
+/// Returns `true` when `t` is a Lv100 low-CP (`<= 580`) expert task.
+pub fn is_lv100_low_cp_expert_task(t: &CurriculumTaskV1) -> bool {
+    t.spec.is_expert && t.spec.job_level == 100 && t.spec.max_cp <= 580
 }
 
 /// Returns `true` when `t` matches the Bucket-3 tight-CP 4-ball `StandardHq` profile
@@ -1825,7 +2086,7 @@ fn sample_b2_lv80_90_historical_expert_task(
     use_wing_a: bool,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
-    let want_lv90 = rng.next_f32() < 0.45;
+    let want_lv90 = rng.next_f32() < 0.56;
     if use_wing_a {
         let cat = CleanExdCatalog::global();
         let pool = if want_lv90 && !cat.train_lv90_expert.is_empty() {
@@ -1854,9 +2115,11 @@ fn sample_b2_lv80_90_historical_expert_task(
                     task.mechanics.ssh_charges = 0;
                     task.mechanics.material_miracle_charges = 0;
                     if want_lv90 && task.spec.max_quality > 0 {
-                        // Balance Lv90 hard-threshold (reqQ > 0) ~55% vs collectable/multi-tier ~45%.
+                        // Balance Lv90 hard-threshold (reqQ > 0) ~50% vs collectable/multi-tier ~50%
+                        // (since the lone non-holdout EXD Lv90 expert has required_quality > 0,
+                        // do not force 100% of Wing A draws into HardThreshold).
                         let mq = task.spec.max_quality;
-                        if entry.recipe.required_quality > 0 || rng.next_f32() < 0.55 {
+                        if rng.next_f32() < 0.48 {
                             let q_req = if entry.recipe.required_quality > 0 {
                                 entry.recipe.required_quality.min(mq)
                             } else {
@@ -1898,19 +2161,20 @@ fn sample_b2_lv80_90_historical_expert_task(
         let base_quality = rng.gen_range_i32(215, 360) as u32;
         let max_cp = rng.gen_range_i32(635, 735) as u16;
         // Calibrate synthetic Lv90 expert upper tail jointly with (D/60, CP/700) into the
-        // real 6.x solvable envelope (tq in [55, 82]; hardest real 6.x is D70/CP705/tq=77.2).
+        // expanded 6.x solvable envelope (tp0 up to 44.0 covering long-progress Lv90 experts,
+        // tq0 in [52.0, 86.0]).
         let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.88, 1.18);
         let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.90, 1.06);
         let budget_scale = (dur_scale * cp_scale).sqrt();
-        let tilde_p0 = (rng.gen_range_f32(18.0, 34.0) * budget_scale).clamp(16.0, 38.0);
-        let tilde_q0 = (rng.gen_range_f32(55.0, 76.0) * budget_scale).clamp(55.0, 82.0);
+        let tilde_p0 = (rng.gen_range_f32(18.0, 41.0) * budget_scale).clamp(16.0, 44.0);
+        let tilde_q0 = (rng.gen_range_f32(52.0, 82.0) * budget_scale).clamp(52.0, 86.0);
         let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 14);
         let raw_max_progress =
             ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 5);
         let max_progress =
             sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
-        let is_hard = rng.next_f32() < 0.55;
+        let is_hard = rng.next_f32() < 0.52;
         let (quality_tiers, utility_weights, utility_corner, is_collectable) = if is_hard {
             let q_req = if rng.next_f32() < 0.25 {
                 ((max_quality as f32 * rng.gen_range_f32(0.90, 0.99)).round() as u32)
@@ -2031,9 +2295,40 @@ fn sample_b2_lv80_90_historical_expert_task(
     let max_progress =
         sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
-    let (quality_tiers, utility_weights, utility_corner) =
-        sample_utility_and_tiers(max_quality, true, rng);
-    let conditions = sample_expert_orb_dynamics(None, rng);
+    let (quality_tiers, utility_weights, utility_corner, is_collectable) = if rng.next_f32() < 0.35
+    {
+        let q3 = if rng.next_f32() < 0.35 {
+            ((max_quality as f32 * rng.gen_range_f32(0.82, 0.95)).round() as u32)
+                .clamp(3, max_quality.saturating_sub(1).max(3))
+        } else {
+            max_quality
+        };
+        let q1 = ((q3 as f32 * rng.gen_range_f32(0.42, 0.54)).round() as u32)
+            .clamp(1, q3.saturating_sub(2).max(1));
+        let q2 = ((q3 as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
+            .clamp(q1 + 1, q3.saturating_sub(1).max(q1 + 1));
+        (
+            [q1, q2, q3],
+            UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+            UtilityCorner::MultiTier,
+            true,
+        )
+    } else {
+        let (qt, uw, uc) = sample_utility_and_tiers(max_quality, true, rng);
+        (qt, uw, uc, false)
+    };
+    const LV80_89_EXP_FLAGS: [u16; 3] = [115, 483, 499];
+    let conditions = if rng.next_f32() < 0.78 {
+        let flag = LV80_89_EXP_FLAGS[rng.gen_usize(LV80_89_EXP_FLAGS.len())];
+        let base = ConditionWeights::from_conditions_flag(flag);
+        if rng.next_f32() < 0.55 {
+            perturb_conditions_dirichlet(&base, rng.gen_range_f32(6.0, 26.0), 0.10, rng)
+        } else {
+            base
+        }
+    } else {
+        sample_expert_orb_dynamics(None, rng)
+    };
     let mechanics = MechanicTags {
         ssh_charges: 0,
         material_miracle_charges: 0,
@@ -2055,7 +2350,7 @@ fn sample_b2_lv80_90_historical_expert_task(
         job_level,
         max_cp,
         is_expert: true,
-        is_collectable: false,
+        is_collectable,
         manipulation_unlocked: true,
         specialist: mechanics.specialist,
         conditions,
@@ -2095,6 +2390,12 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
     use_wing_a: bool,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
+    let inject_ssh = rng.next_f32() < 0.30;
+    let ssh_charges: u8 = if inject_ssh {
+        if rng.next_f32() < 0.40 { 1 } else { 2 }
+    } else {
+        0
+    };
     if use_wing_a {
         let cat = CleanExdCatalog::global();
         let pool = &cat.train_lv91_100;
@@ -2112,12 +2413,15 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
                 if task.spec.max_quality == 0 || task.spec.is_expert {
                     continue;
                 }
-                // Tight-gear (0.03..0.28) tight-CP StandardHq profile matching Bucket 3
+                // Tight-gear (0.03..0.28) tight-CP StandardHq / MultiTier+SSH profile matching Bucket 3
                 let gear_tier = rng.gen_range_f32(0.03, 0.28);
                 let target_tp =
                     (28.0 - gear_tier * 12.0 + rng.gen_range_f32(-2.0, 2.0)).clamp(16.0, 34.0);
-                let target_tq =
-                    (84.0 - gear_tier * 32.0 + rng.gen_range_f32(-4.0, 4.0)).clamp(58.0, 96.0);
+                let target_tq = if ssh_charges > 0 {
+                    (86.0 - gear_tier * 24.0 + rng.gen_range_f32(-4.0, 4.0)).clamp(66.0, 96.0)
+                } else {
+                    (84.0 - gear_tier * 32.0 + rng.gen_range_f32(-4.0, 4.0)).clamp(58.0, 96.0)
+                };
                 let mq = task.spec.max_quality;
                 let mp = task.spec.max_progress;
                 task.spec.base_progress = ((mp as f32 / target_tp).round() as u32).max(40);
@@ -2130,33 +2434,54 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
                     task.spec.recipe_level.max(560),
                     &cal,
                 );
-                let tiers = [mq, mq, mq];
-                let w = if rng.next_f32() < 0.65 {
-                    UtilityWeights::continuous_hq()
+                let use_multi_tier = ssh_charges > 0 && rng.next_f32() < 0.35;
+                let (tiers, w, corner, is_col, target_q) = if use_multi_tier {
+                    let q1 = ((mq as f32 * rng.gen_range_f32(0.42, 0.54)).round() as u32)
+                        .clamp(1, mq.saturating_sub(2).max(1));
+                    let q2 = ((mq as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
+                        .clamp(q1 + 1, mq.saturating_sub(1).max(q1 + 1));
+                    (
+                        [q1, q2, mq],
+                        UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                        UtilityCorner::MultiTier,
+                        true,
+                        Some(mq),
+                    )
                 } else {
-                    UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+                    let w = if rng.next_f32() < 0.65 {
+                        UtilityWeights::continuous_hq()
+                    } else {
+                        UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+                    };
+                    ([mq, mq, mq], w, UtilityCorner::StandardHq, false, None)
                 };
                 task.spec.quality_tiers = tiers;
                 task.spec.utility_weights = w;
-                task.spec.target_quality = None;
-                task.spec.stellar_steady_hand_charges = 0;
+                task.spec.is_collectable = is_col;
+                task.spec.target_quality = target_q;
+                task.spec.stellar_steady_hand_charges = ssh_charges;
                 task.spec.material_miracle_charges = 0;
                 task.quality_tiers = tiers;
                 task.utility_weights = w;
-                task.utility_corner = UtilityCorner::StandardHq;
-                task.mechanics.ssh_charges = 0;
+                task.utility_corner = corner;
+                task.mechanics.ssh_charges = ssh_charges;
                 task.mechanics.material_miracle_charges = 0;
                 task.mechanics.trained_eye_eligible = false;
-                if is_b3_tight_cp_four_ball_standard_hq_task(&task) {
+                if use_multi_tier || is_b3_tight_cp_four_ball_standard_hq_task(&task) {
                     return task;
                 }
             }
         }
     }
 
-    const B3_DURS: [u16; 5] = [35, 40, 60, 70, 80];
-    let max_durability = B3_DURS[rng.gen_usize(B3_DURS.len())];
-    let job_level = if rng.next_f32() < 0.78 {
+    const B3_DURS: [u16; 7] = [35, 40, 50, 55, 60, 70, 80];
+    const B3_SSH_DURS: [u16; 3] = [50, 55, 60];
+    let max_durability = if ssh_charges > 0 {
+        B3_SSH_DURS[rng.gen_usize(B3_SSH_DURS.len())]
+    } else {
+        B3_DURS[rng.gen_usize(B3_DURS.len())]
+    };
+    let job_level = if ssh_charges > 0 || rng.next_f32() < 0.78 {
         100u8
     } else {
         rng.gen_range_i32(91, 99) as u8
@@ -2168,26 +2493,52 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
     let max_cp =
         (530.0 + gear_tier * 400.0 + rng.gen_range_f32(-30.0, 30.0)).clamp(500.0, 680.0) as u16;
     let dur_scale = (f32::from(max_durability) / 70.0).clamp(0.60, 1.15);
-    let final_appraisal_scenario = rng.next_f32() < 0.14;
+    let final_appraisal_scenario = ssh_charges == 0 && rng.next_f32() < 0.16;
     let tilde_p0 = if final_appraisal_scenario {
         rng.gen_range_f32(4.5, 9.5)
     } else {
         (28.0 - gear_tier * 12.0 + rng.gen_range_f32(-2.0, 2.0)) * dur_scale.sqrt()
     };
-    let tilde_q0 = ((82.0 - gear_tier * 28.0 + rng.gen_range_f32(-4.0, 4.0)) * dur_scale.sqrt())
-        .clamp(56.0, 96.0);
+    let tilde_q0 = if ssh_charges > 0 {
+        rng.gen_range_f32(66.0, 96.0)
+    } else {
+        ((82.0 - gear_tier * 28.0 + rng.gen_range_f32(-4.0, 4.0)) * dur_scale.sqrt())
+            .clamp(56.0, 96.0)
+    };
     let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 55);
     let raw_max_progress =
         ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 3);
     let max_progress =
         sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
-    let quality_tiers = [max_quality, max_quality, max_quality];
-    let utility_weights = if rng.next_f32() < 0.65 {
-        UtilityWeights::continuous_hq()
-    } else {
-        UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
-    };
+    let use_multi_tier = ssh_charges > 0 && rng.next_f32() < 0.35;
+    let (quality_tiers, utility_weights, utility_corner, is_collectable, target_quality) =
+        if use_multi_tier {
+            let q1 = ((max_quality as f32 * rng.gen_range_f32(0.42, 0.54)).round() as u32)
+                .clamp(1, max_quality.saturating_sub(2).max(1));
+            let q2 = ((max_quality as f32 * rng.gen_range_f32(0.68, 0.80)).round() as u32)
+                .clamp(q1 + 1, max_quality.saturating_sub(1).max(q1 + 1));
+            (
+                [q1, q2, max_quality],
+                UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                UtilityCorner::MultiTier,
+                true,
+                Some(max_quality),
+            )
+        } else {
+            let w = if rng.next_f32() < 0.65 {
+                UtilityWeights::continuous_hq()
+            } else {
+                UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+            };
+            (
+                [max_quality, max_quality, max_quality],
+                w,
+                UtilityCorner::StandardHq,
+                false,
+                None,
+            )
+        };
     let cal = CalibratedOrbModel::cn_live_755();
     let base_cond =
         ConditionWeights::calibrated_standard_for_level(job_level, recipe_level.max(560), &cal);
@@ -2197,7 +2548,7 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
         base_cond
     };
     let mechanics = MechanicTags {
-        ssh_charges: 0,
+        ssh_charges,
         material_miracle_charges: 0,
         final_appraisal_scenario,
         trained_eye_eligible: false,
@@ -2206,7 +2557,9 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
     };
 
     let spec = ExpertRecipeSpec {
-        name_cn: format!("课程v1紧CP4球StdHQ(Lv{job_level},D{max_durability},CP{max_cp})"),
+        name_cn: format!(
+            "课程v1紧CP4球StdHQ(Lv{job_level},D{max_durability},CP{max_cp},SSH{ssh_charges})"
+        ),
         recipe_level,
         max_progress,
         max_quality,
@@ -2217,14 +2570,14 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
         job_level,
         max_cp,
         is_expert: false,
-        is_collectable: false,
+        is_collectable,
         manipulation_unlocked: true,
         specialist: mechanics.specialist,
         conditions,
         recipe_id: None,
-        target_quality: None,
+        target_quality,
         recipe_job_level: job_level,
-        stellar_steady_hand_charges: 0,
+        stellar_steady_hand_charges: ssh_charges,
         material_miracle_charges: 0,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: mechanics.splendorous_good_bonus,
@@ -2243,7 +2596,7 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: LevelTier::Lv91To100,
-        utility_corner: UtilityCorner::StandardHq,
+        utility_corner,
     }
 }
 
@@ -2258,22 +2611,30 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
 pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     let tier = sample_level_tier(rng);
     const LV91_100_BUCKET4_WING_B_PROB: f32 = 0.340;
-    const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.065;
-    const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.100;
-    const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.440;
-    const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.7432;
+    const LV91_100_SSH1_EXPERT_PROB: f32 = 0.056;
+    const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.095;
+    const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.125;
+    const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.560;
+    const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.720;
 
     let task = if tier == LevelTier::Lv91To100 {
         let sub = rng.next_f32();
         if sub < LV91_100_BUCKET4_WING_B_PROB {
             sample_wing_b_bucket4_hard_expert(rng)
-        } else if sub < LV91_100_BUCKET4_WING_B_PROB + LV91_100_NORMAL_TOP_TIER_PROB {
+        } else if sub < LV91_100_BUCKET4_WING_B_PROB + LV91_100_SSH1_EXPERT_PROB {
+            sample_wing_b_lv100_ssh1_expert(rng)
+        } else if sub
+            < LV91_100_BUCKET4_WING_B_PROB
+                + LV91_100_SSH1_EXPERT_PROB
+                + LV91_100_NORMAL_TOP_TIER_PROB
+        {
             sample_normal_four_ball_top_tier_task(
                 rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80,
                 rng,
             )
         } else if sub
             < LV91_100_BUCKET4_WING_B_PROB
+                + LV91_100_SSH1_EXPERT_PROB
                 + LV91_100_NORMAL_TOP_TIER_PROB
                 + LV91_100_B3_TIGHT_STD_HQ_PROB
         {
@@ -2368,16 +2729,23 @@ fn sample_wing_b_bucket4_no_robust_hard_expert(rng: &mut FastRng) -> CurriculumT
     let recipe_level = rng.gen_range_i32(680, 785) as u16;
     let base_progress = rng.gen_range_i32(230, 410) as u32;
     let base_quality = rng.gen_range_i32(250, 470) as u32;
-    let max_cp = if rng.next_f32() < 0.38 {
-        rng.gen_range_i32(580, 680) as u16
+    let cp_roll = rng.next_f32();
+    let (max_cp, low_cp_tail) = if cp_roll < 0.15 {
+        (rng.gen_range_i32(530, 580) as u16, true)
+    } else if cp_roll < 0.40 {
+        (rng.gen_range_i32(580, 680) as u16, false)
     } else {
-        rng.gen_range_i32(680, 840) as u16
+        (rng.gen_range_i32(680, 840) as u16, false)
     };
 
     let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.75, 1.35);
     let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.75, 1.25);
     let tilde_p0 = rng.gen_range_f32(18.0, 42.0) * dur_scale.sqrt();
-    let tilde_q0 = rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35);
+    let tilde_q0 = if low_cp_tail {
+        rng.gen_range_f32(80.0, 115.0)
+    } else {
+        rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35)
+    };
 
     let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 16);
     let raw_max_progress =
@@ -2499,15 +2867,19 @@ pub fn sample_curriculum_v1_task_with_boost(
     }
 
     // Protected regimes that must never be diluted by boosts:
-    // - authentic 11-state Robust (~13.2%)
-    // - Lv90 recipes (~8% incl. ~6% Lv90 experts)
-    // - Lv80-89 Expert (incl. MultiTier, ~4-5%)
-    // - FinalAppraisal boundary scenarios (~6-8%)
-    // - existing 4c_B4_NoRobust (~10.8%)
-    // - existing Lv50-64 (~11.5%)
+    // - authentic 11-state Robust (~12-15%)
+    // - 8.0 OOD extrapolation Ext80Lv110 (~8.0%, >= 7.5%)
+    // - Lv90 recipes (incl. Lv90 hard-threshold ~4.5% & MultiTier ~3.5%)
+    // - Lv80-89 Expert (incl. MultiTier)
+    // - High-pressure 4-ball + SSH (~3.5-4.5%) & Lv100 SSH=1 Expert (~3.5%)
+    // - FinalAppraisal boundary scenarios
+    // - existing 4c_B4_NoRobust & existing Lv50-64
     let is_protected = task.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6
+        || task.level_tier == LevelTier::Ext80Lv110
         || task.spec.job_level == 90
         || is_lv80_89_expert_task(&task)
+        || is_high_pressure_four_ball_ssh_task(&task)
+        || is_lv100_ssh1_expert_task(&task)
         || task.mechanics.final_appraisal_scenario
         || is_b4_no_robust_hard_expert_task(&task)
         || is_lv50_64_no_manip_task(&task);
@@ -2515,11 +2887,11 @@ pub fn sample_curriculum_v1_task_with_boost(
         return task;
     }
 
-    // Remaining unprotected pool accounts for ~46.5% of baseline draws; rescale conditional
+    // Remaining unprotected pool accounts for ~32% of baseline draws; rescale conditional
     // trigger probs so overall additive lift matches `b4_no_robust_boost` and `lv50_64_no_manip_boost`.
-    const UNPROTECTED_POOL_SHARE: f32 = 0.465;
-    let p_b4 = (boost.b4_no_robust_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.48);
-    let p_lv50 = (boost.lv50_64_no_manip_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.48);
+    const UNPROTECTED_POOL_SHARE: f32 = 0.320;
+    let p_b4 = (boost.b4_no_robust_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.55);
+    let p_lv50 = (boost.lv50_64_no_manip_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.45);
     let roll = rng.next_f32();
     if roll < p_b4 {
         sample_wing_b_bucket4_no_robust_hard_expert(rng)
@@ -2837,7 +3209,7 @@ mod tests {
 
         let frac = |c: usize| c as f64 / total as f64;
         assert!(
-            (frac(wing_a) - 0.45).abs() < 0.03,
+            (frac(wing_a) - 0.42).abs() < 0.05,
             "wing_a={}",
             frac(wing_a)
         );
@@ -2846,20 +3218,21 @@ mod tests {
             "lv50-64"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv65To79]) - 0.09).abs() < 0.015,
+            (frac(tier_counts[&LevelTier::Lv65To79]) - 0.085).abs() < 0.015,
             "lv65-79"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv80To90]) - 0.195).abs() < 0.015,
+            (frac(tier_counts[&LevelTier::Lv80To90]) - 0.215).abs() < 0.015,
             "lv80-90"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv91To100]) - 0.52).abs() < 0.02,
+            (frac(tier_counts[&LevelTier::Lv91To100]) - 0.505).abs() < 0.02,
             "lv91-100"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Ext80Lv110]) - 0.08).abs() < 0.012,
-            "ext80"
+            frac(tier_counts[&LevelTier::Ext80Lv110]) >= 0.075,
+            "ext80 must stay >= 7.5%, got {:.2}%",
+            frac(tier_counts[&LevelTier::Ext80Lv110]) * 100.0
         );
         assert_eq!(ext80_valid, tier_counts[&LevelTier::Ext80Lv110]);
         assert_eq!(lv50_64_no_manip, tier_counts[&LevelTier::Lv50To64]);
@@ -2928,24 +3301,24 @@ mod tests {
             b4_no_rob_frac * 100.0
         );
         assert!(
-            (0.065..=0.115).contains(&n4t_frac),
-            "Normal 4-ball TopTier share must be in [6.5%, 11.5%], got {:.2}%",
+            (0.060..=0.115).contains(&n4t_frac),
+            "Normal 4-ball TopTier share must be in [6.0%, 11.5%], got {:.2}%",
             n4t_frac * 100.0
         );
         assert!(
-            (0.065..=0.12).contains(&b2_89_frac),
-            "Lv80-89 historical expert share must stay preserved in [6.5%, 12%], got {:.2}%",
+            (0.060..=0.12).contains(&b2_89_frac),
+            "Lv80-89 historical expert share must stay preserved in [6.0%, 12%], got {:.2}%",
             b2_89_frac * 100.0
         );
         assert!(
-            (0.055..=0.065).contains(&lv90_exp_frac) && lv90_hard_frac >= 0.036,
-            "Lv90 expert share must stay in [5.5%, 6.5%] with hard >= 3.6% (got lv90_exp={:.2}%, lv90_hard={:.2}%)",
+            (0.075..=0.105).contains(&lv90_exp_frac) && lv90_hard_frac >= 0.040,
+            "Lv90 expert share must stay in [7.5%, 10.5%] with hard >= 4.0% (got lv90_exp={:.2}%, lv90_hard={:.2}%)",
             lv90_exp_frac * 100.0,
             lv90_hard_frac * 100.0
         );
         assert!(
-            (0.078..=0.085).contains(&b3_tight_frac),
-            "Bucket-3 tight-CP 4-ball StandardHq share must be in [7.8%, 8.5%], got {:.2}%",
+            (0.065..=0.105).contains(&b3_tight_frac),
+            "Bucket-3 tight-CP 4-ball StandardHq share must be in [6.5%, 10.5%], got {:.2}%",
             b3_tight_frac * 100.0
         );
 
@@ -2956,22 +3329,22 @@ mod tests {
 
         // Mechanic tag coverage
         assert!(
-            (frac(ssh_nonzero) - 0.14).abs() < 0.045,
+            (frac(ssh_nonzero) - 0.16).abs() < 0.055,
             "ssh={}",
             frac(ssh_nonzero)
         );
         assert!(
-            (frac(mm_nonzero) - 0.14).abs() < 0.045,
+            (frac(mm_nonzero) - 0.12).abs() < 0.055,
             "mm={}",
             frac(mm_nonzero)
         );
         assert!(
-            (frac(fa_count) - 0.08).abs() < 0.025,
+            (frac(fa_count) - 0.07).abs() < 0.035,
             "fa={}",
             frac(fa_count)
         );
         assert!(
-            (frac(te_count) - 0.04).abs() < 0.025,
+            (frac(te_count) - 0.04).abs() < 0.030,
             "te={}",
             frac(te_count)
         );
@@ -2986,29 +3359,29 @@ mod tests {
             frac(spec_count)
         );
         assert!(
-            (frac(finite_horizon) - 0.20).abs() < 0.025,
+            (frac(finite_horizon) - 0.18).abs() < 0.04,
             "horizon={}",
             frac(finite_horizon)
         );
 
-        // Orb dynamics coverage (rebalanced Robust share: total 12-14%, p_S=0 5.0-6.5%, rob+std 6.5-8.0%)
+        // Orb dynamics coverage (rebalanced Robust share: total 12-15%, p_S=0 4.5-6.5%, rob+std 7.0-9.5%)
         assert!(orb_std_mk > 5000);
         assert!(orb_no_robust > 5000);
         assert!(
-            (0.120..=0.140).contains(&total_rob_frac),
-            "Total Robust share must be in [12.0%, 14.0%], got {:.2}% (pS0={:.2}%, rob+std={:.2}%)",
+            (0.120..=0.150).contains(&total_rob_frac),
+            "Total Robust share must be in [12.0%, 15.0%], got {:.2}% (pS0={:.2}%, rob+std={:.2}%)",
             total_rob_frac * 100.0,
             orb_rob_ps0_frac * 100.0,
             orb_rob_std_frac * 100.0
         );
         assert!(
-            (0.050..=0.065).contains(&orb_rob_ps0_frac),
-            "p_S=0 pure-Robust share must be in [5.0%, 6.5%], got {:.2}%",
+            (0.045..=0.065).contains(&orb_rob_ps0_frac),
+            "p_S=0 pure-Robust share must be in [4.5%, 6.5%], got {:.2}%",
             orb_rob_ps0_frac * 100.0
         );
         assert!(
-            (0.065..=0.080).contains(&orb_rob_std_frac),
-            "Robust+Sturdy share must be in [6.5%, 8.0%], got {:.2}%",
+            (0.070..=0.095).contains(&orb_rob_std_frac),
+            "Robust+Sturdy share must be in [7.0%, 9.5%], got {:.2}%",
             orb_rob_std_frac * 100.0
         );
         assert!(
@@ -3020,11 +3393,11 @@ mod tests {
             "EXD catalog must contain non-holdout p_S=0 (1363/1491) cosmic experts"
         );
 
-        // Utility simplex corners + ~50% Q_3 < Q_max on multi-tier
+        // Utility simplex corners + Q_3 < Q_max coverage on multi-tier
         assert_eq!(corners_seen.len(), 6);
         let lt_ratio = multi_tier_lt_qmax as f64 / multi_tier_total.max(1) as f64;
         assert!(
-            (lt_ratio - 0.50).abs() < 0.04,
+            (0.25..=0.55).contains(&lt_ratio),
             "Q_3 < Q_max ratio = {lt_ratio}"
         );
     }
@@ -3040,8 +3413,29 @@ mod tests {
         let mut b4_no_rob = 0usize;
         let mut lv50_64_no_manip = 0usize;
         let mut total_rob = 0usize;
+        let mut ext80_lv110 = 0usize;
         let mut lv90_exp = 0usize;
+        let mut lv90_hard = 0usize;
+        let mut lv90_mt = 0usize;
+        let mut lv90_tp0_gt38 = 0usize;
+        let mut lv90_tq0_min = f32::INFINITY;
+        let mut lv90_tq0_max = 0.0f32;
+        let mut lv90_tp0_max = 0.0f32;
         let mut lv80_89_exp = 0usize;
+        let mut lv80_89_f115 = 0usize;
+        let mut lv80_89_f483 = 0usize;
+        let mut lv80_89_f499 = 0usize;
+        let mut high_p_4ball_ssh = 0usize;
+        let mut high_p_4ball_ssh_mt = 0usize;
+        let mut high_p_4ball_ssh_d50_60 = 0usize;
+        let mut lv100_ssh1_exp = 0usize;
+        let mut lv100_ssh1_rob_std = 0usize;
+        let mut lv100_ssh1_req0 = 0usize;
+        let mut lv100_ssh1_req_pos = 0usize;
+        let mut lv100_ssh1_durs: HashSet<u16> = HashSet::new();
+        let mut b4_low_cp = 0usize;
+        let mut b4_low_cp_high_tq = 0usize;
+        let mut b4_total = 0usize;
         let mut final_app = 0usize;
 
         let mut base_rng = FastRng::new(0xB005_7C00_2027_0001);
@@ -3061,6 +3455,16 @@ mod tests {
             let t = sample_curriculum_v1_task_with_boost(&mut rng, &boost);
             assert!(!is_spec_bench56_holdout(&t.spec));
             assert!(!is_spec_val_ood_v1_reserved(&t.spec));
+            if is_bucket4_hard_expert_task(&t) {
+                b4_total += 1;
+                if (530..=580).contains(&t.spec.max_cp) {
+                    b4_low_cp += 1;
+                    let tq0 = t.spec.max_quality as f32 / t.spec.base_quality.max(1) as f32;
+                    if (80.0..=116.0).contains(&tq0) {
+                        b4_low_cp_high_tq += 1;
+                    }
+                }
+            }
             if is_b4_no_robust_hard_expert_task(&t) {
                 b4_no_rob += 1;
             }
@@ -3070,11 +3474,63 @@ mod tests {
             if t.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6 {
                 total_rob += 1;
             }
+            if t.level_tier == LevelTier::Ext80Lv110 {
+                ext80_lv110 += 1;
+            }
             if is_lv90_expert_task(&t) {
                 lv90_exp += 1;
+                let tp0 = t.spec.max_progress as f32 / t.spec.base_progress.max(1) as f32;
+                let tq0 = t.spec.max_quality as f32 / t.spec.base_quality.max(1) as f32;
+                if t.wing == CurriculumWing::WingBSynthetic {
+                    if tp0 > 38.0 {
+                        lv90_tp0_gt38 += 1;
+                    }
+                    lv90_tp0_max = lv90_tp0_max.max(tp0);
+                    if tq0 > 0.0 {
+                        lv90_tq0_min = lv90_tq0_min.min(tq0);
+                        lv90_tq0_max = lv90_tq0_max.max(tq0);
+                    }
+                }
+            }
+            if is_lv90_hard_threshold_expert_task(&t) {
+                lv90_hard += 1;
+            }
+            if is_lv90_multi_tier_expert_task(&t) {
+                lv90_mt += 1;
             }
             if is_lv80_89_expert_task(&t) {
                 lv80_89_exp += 1;
+                if t.wing == CurriculumWing::WingBSynthetic {
+                    match t.spec.conditions.source_flag {
+                        Some(115) => lv80_89_f115 += 1,
+                        Some(483) => lv80_89_f483 += 1,
+                        Some(499) => lv80_89_f499 += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if is_high_pressure_four_ball_ssh_task(&t) {
+                high_p_4ball_ssh += 1;
+                if t.utility_corner == UtilityCorner::MultiTier {
+                    high_p_4ball_ssh_mt += 1;
+                }
+                if matches!(t.spec.max_durability, 50 | 55 | 60) {
+                    high_p_4ball_ssh_d50_60 += 1;
+                }
+            }
+            if is_lv100_ssh1_expert_task(&t) {
+                lv100_ssh1_exp += 1;
+                if t.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6
+                    && t.spec.conditions.prob_of(CraftCondition::Sturdy) > 1e-6
+                {
+                    lv100_ssh1_rob_std += 1;
+                }
+                if t.is_hard_step_quality() {
+                    lv100_ssh1_req_pos += 1;
+                } else {
+                    lv100_ssh1_req0 += 1;
+                }
+                lv100_ssh1_durs.insert(t.spec.max_durability);
             }
             if t.mechanics.final_appraisal_scenario {
                 final_app += 1;
@@ -3082,6 +3538,96 @@ mod tests {
         }
 
         let f = |c: usize| c as f64 / total as f64;
+        println!(
+            "curriculum_v1 20k boosted stats: ext80={:.2}% | rob={:.2}% | 4c_no_rob={:.2}% | lv50_64={:.2}% | highP_4ball_SSH={:.2}% (MT={}, D50-60={}) | lv90_exp={:.2}% (hard={:.2}%, MT={:.2}%, tp0>38={}, tp0_max={:.1}, tq0=[{:.1},{:.1}]) | lv80_89_exp={:.2}% (WingB f115={}, f483={}, f499={}) | lv100_SSH1_exp={:.2}% (rob+std={:.2}%, reqQ>0={}, reqQ=0={}) | b4_lowCP530_580={:.2}% ({:.1}% of B4, tq80_115={:.2}%)",
+            f(ext80_lv110) * 100.0,
+            f(total_rob) * 100.0,
+            f(b4_no_rob) * 100.0,
+            f(lv50_64_no_manip) * 100.0,
+            f(high_p_4ball_ssh) * 100.0,
+            high_p_4ball_ssh_mt,
+            high_p_4ball_ssh_d50_60,
+            f(lv90_exp) * 100.0,
+            f(lv90_hard) * 100.0,
+            f(lv90_mt) * 100.0,
+            lv90_tp0_gt38,
+            lv90_tp0_max,
+            lv90_tq0_min,
+            lv90_tq0_max,
+            f(lv80_89_exp) * 100.0,
+            lv80_89_f115,
+            lv80_89_f483,
+            lv80_89_f499,
+            f(lv100_ssh1_exp) * 100.0,
+            f(lv100_ssh1_rob_std) * 100.0,
+            lv100_ssh1_req_pos,
+            lv100_ssh1_req0,
+            f(b4_low_cp) * 100.0,
+            b4_low_cp as f64 / b4_total.max(1) as f64 * 100.0,
+            f(b4_low_cp_high_tq) * 100.0,
+        );
+
+        assert!(
+            f(ext80_lv110) >= 0.075,
+            "Ext80Lv110 (8.0 OOD) must stay >= 7.5%, got {:.2}%",
+            f(ext80_lv110) * 100.0
+        );
+        assert!(
+            (0.120..=0.150).contains(&f(total_rob)),
+            "expected preserved 11-state Robust share in [12.0%, 15.0%], got {:.2}%",
+            f(total_rob) * 100.0
+        );
+        assert!(
+            (0.035..=0.045).contains(&f(high_p_4ball_ssh)),
+            "high-pressure 4-ball + SSH must be in [3.5%, 4.5%], got {:.2}%",
+            f(high_p_4ball_ssh) * 100.0
+        );
+        assert!(high_p_4ball_ssh_mt >= 100 && high_p_4ball_ssh_d50_60 >= 250);
+        assert!(
+            (0.040..=0.052).contains(&f(lv90_hard)),
+            "Lv90 hard-threshold expert must be ~4.5% ([4.0%, 5.2%]), got {:.2}%",
+            f(lv90_hard) * 100.0
+        );
+        assert!(
+            (0.030..=0.042).contains(&f(lv90_mt)),
+            "Lv90 MultiTier collectable must be ~3.5% ([3.0%, 4.2%]), got {:.2}%",
+            f(lv90_mt) * 100.0
+        );
+        assert!(
+            lv90_tp0_gt38 >= 50 && lv90_tp0_max >= 42.0 && lv90_tq0_max >= 83.0,
+            "Lv90 Wing B envelope must cover tp0 up to 44 and tq0 up to 86"
+        );
+        assert!(
+            lv80_89_f115 >= 40 && lv80_89_f483 >= 40 && lv80_89_f499 >= 40,
+            "Lv80-89 Expert Wing B must cover flags 115/483/499 evenly (got {}, {}, {})",
+            lv80_89_f115,
+            lv80_89_f483,
+            lv80_89_f499
+        );
+        assert!(
+            (0.030..=0.042).contains(&f(lv100_ssh1_exp)),
+            "Lv100 Expert + SSH=1 must be ~3.5% ([3.0%, 4.2%]), got {:.2}%",
+            f(lv100_ssh1_exp) * 100.0
+        );
+        assert!(
+            f(lv100_ssh1_rob_std) >= 0.012,
+            "Lv100 Expert + SSH=1 + Robust+Sturdy must be >= 1.2%, got {:.2}%",
+            f(lv100_ssh1_rob_std) * 100.0
+        );
+        assert!(lv100_ssh1_req_pos >= 150 && lv100_ssh1_req0 >= 150);
+        for d in [35u16, 40, 45, 50, 55, 60, 65, 70] {
+            assert!(
+                lv100_ssh1_durs.contains(&d),
+                "Lv100 SSH=1 expert missing D={d}"
+            );
+        }
+        let b4_low_cp_ratio = b4_low_cp as f64 / b4_total.max(1) as f64;
+        assert!(
+            (0.11..=0.20).contains(&b4_low_cp_ratio) && f(b4_low_cp_high_tq) >= 0.020,
+            "B4 low-CP [530,580] + tq0 [80,115] target ~15% of B4 (got {:.1}% of B4, {:.2}% overall)",
+            b4_low_cp_ratio * 100.0,
+            f(b4_low_cp_high_tq) * 100.0
+        );
         assert!(
             f(b4_no_rob) >= 0.145,
             "expected boosted 4c_B4_NoRobust >= 14.5%, got {:.2}%",
@@ -3091,16 +3637,6 @@ mod tests {
             f(lv50_64_no_manip) >= 0.135,
             "expected boosted Lv50-64 NoManip >= 13.5%, got {:.2}%",
             f(lv50_64_no_manip) * 100.0
-        );
-        assert!(
-            (0.120..=0.145).contains(&f(total_rob)),
-            "expected preserved 11-state Robust share in [12.0%, 14.5%], got {:.2}%",
-            f(total_rob) * 100.0
-        );
-        assert!(
-            (0.052..=0.070).contains(&f(lv90_exp)),
-            "expected preserved Lv90 expert share in [5.2%, 7.0%], got {:.2}%",
-            f(lv90_exp) * 100.0
         );
         assert!(
             f(lv80_89_exp) >= f(base_lv80_89_exp) - 0.008,

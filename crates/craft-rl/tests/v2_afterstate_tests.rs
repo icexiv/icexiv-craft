@@ -1059,15 +1059,30 @@ fn test_p1_v21_sparse_vs_dense_parity_and_analytic_features() {
                 state: st,
                 next_orb_mode: NextOrbMode::ForcedGood,
             };
-            let dyn_f = encode_afterstate_dynamic_v21(&asv, spec, &ctx, None, 85);
-            let dense = encode_afterstate_dense_v21(&asv, spec, &ctx, None, 85);
+            let dyn_f = encode_afterstate_dynamic_v21(&asv, spec, &ctx, None, 160);
+            let dense = encode_afterstate_dense_v21(&asv, spec, &ctx, None, 160);
 
-            // Verify P1 high-leverage features are populated and finite
+            // Verify P1 high-leverage features are populated and finite (160-step default scale)
             for &v in &dense {
                 assert!(v.is_finite());
             }
-            assert!((dense[OFF_V21_STEP_CLOCK] - 25.0 / 85.0).abs() < 1e-5);
-            assert!(dense[OFF_V21_STEP_CLOCK + 1] > 0.0);
+            assert_eq!(craft_rl::DEFAULT_SEARCH_MAX_STEPS, 160);
+            assert!((dense[OFF_V21_STEP_CLOCK] - 25.0 / 160.0).abs() < 1e-5);
+            assert!((dense[OFF_V21_STEP_CLOCK + 1] - 1.0).abs() < 1e-5);
+            let mut st85 = st;
+            st85.step = 85;
+            let dense85 = encode_afterstate_dense_v21(
+                &AfterstateV2 {
+                    state: st85,
+                    next_orb_mode: NextOrbMode::ForcedGood,
+                },
+                spec,
+                &ctx,
+                None,
+                160,
+            );
+            assert!((dense85[OFF_V21_STEP_CLOCK] - 85.0 / 160.0).abs() < 1e-5);
+            assert!((dense85[OFF_V21_STEP_CLOCK + 1] - 1.0).abs() < 1e-5);
             assert!(dense[OFF_V21_HQ_ECONOMY] > 0.0); // ff14_hq_prob
             assert!(dense[OFF_V21_HQ_ECONOMY + 2] > 0.0); // cp_per_rem_work
             assert!(dense[OFF_V21_HQ_ECONOMY + 3] > 0.0); // missing_dur

@@ -17,7 +17,7 @@ use craft_sim::{ExpertAction, ExpertRecipeSpec, ExpertSim, ExpertState, UtilityW
 
 use crate::afterstate_search::{
     AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput, AfterstateSolver,
-    eval_state_1ply_best_with_max_steps,
+    DEFAULT_SEARCH_MAX_STEPS, eval_state_1ply_best_with_max_steps,
 };
 use crate::features_v2::StaticFeatureContextV2;
 use crate::features_v2_afterstate::AfterstateStaticContext;
@@ -321,7 +321,7 @@ pub fn estimate_recipe_hybrid_zero_shot(
         0.0,
         None,
         0,
-        85,
+        DEFAULT_SEARCH_MAX_STEPS,
         &mut leaves,
     );
     (

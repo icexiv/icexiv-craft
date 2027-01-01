@@ -188,7 +188,7 @@ fn print_usage() {
     --lambda-end <F>        Final TD(lambda) (default: 0.70)
     --eps-start <F>         Initial epsilon-greedy exploration (default: 0.20)
     --eps-end <F>           Final epsilon-greedy exploration (default: 0.04)
-    --max-steps <N>         Episode max-steps truncation cap (default: 85)
+    --max-steps <N>         Episode max-steps truncation cap (default: 160)
     --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
     --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
     --threads <N>           CPU threads for self-play and parallel SGD, 1..=64 (default: 8)
@@ -1572,6 +1572,10 @@ fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--selfplay-cond-duel" => cfg.selfplay_cond_duel = true,
+            "--no-selfplay-cond-duel" => cfg.selfplay_cond_duel = false,
+            "--selfplay-neyman-voi" => cfg.selfplay_neyman_voi = true,
+            "--no-selfplay-neyman-voi" => cfg.selfplay_neyman_voi = false,
             "--value-epochs" => {
                 cfg.value_epochs = next_val(args, &mut i, key)?
                     .parse()

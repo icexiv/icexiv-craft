@@ -74,8 +74,10 @@ pub const BROKEN_TERMINAL_PENALTY_SECONDS: f32 = 160.0;
 /// line, yet strictly prefers completing over breaking even when `sec_cost == 0`.
 pub const HARD_THRESHOLD_COMPLETION_EPS: f32 = 1e-4;
 
-/// Default hard advancing-step cap inside search trees (aligned with `val_ood_v1` `MAX_EVAL_STEPS`).
-pub const DEFAULT_SEARCH_MAX_STEPS: u16 = 85;
+/// Default hard advancing-step cap inside search trees (`160` steps, eliminating the legacy
+/// 85-step truncation cliff on long-horizon unlimited expert recipes while still preventing
+/// infinite `Observe ↔ TricksOfTheTrade` loops).
+pub const DEFAULT_SEARCH_MAX_STEPS: u16 = 160;
 
 const TIMEOUT_TERMINAL_VALUE: ValuePair = ValuePair {
     v_craft: 0.0,

@@ -92,6 +92,15 @@ pub struct ExitHybridConfig {
     /// (ExIt 2.1 default `0.0` for clean Stage-3-consistent priors).
     #[serde(default = "default_root_noise_eps")]
     pub root_noise_eps: f32,
+    /// Enable 11-condition Dueling `ΔV(c)` child orb prior init during 256-sim ExIt self-play
+    /// (default `true`: empirically lifts 256-sim teacher quality while online default inference
+    /// keeps `enable_cond_duel = false`).
+    #[serde(default = "default_selfplay_cond_duel")]
+    pub selfplay_cond_duel: bool,
+    /// Enable Neyman VoI orb selection during 256-sim ExIt self-play (default `true`, matching
+    /// the empirically verified asymmetric train-ON / eval-OFF optimum).
+    #[serde(default = "default_selfplay_neyman_voi")]
+    pub selfplay_neyman_voi: bool,
     pub budget_ms: u64,
     pub lambda: f32,
     pub c_scale: f32,
@@ -149,6 +158,14 @@ fn default_root_noise_eps() -> f32 {
     0.0
 }
 
+fn default_selfplay_cond_duel() -> bool {
+    true
+}
+
+fn default_selfplay_neyman_voi() -> bool {
+    true
+}
+
 impl Default for ExitHybridConfig {
     fn default() -> Self {
         Self {
@@ -166,12 +183,14 @@ impl Default for ExitHybridConfig {
             value_l2_anchor: default_value_l2_anchor(),
             policy_anchor_kl: default_policy_anchor_kl(),
             root_noise_eps: default_root_noise_eps(),
+            selfplay_cond_duel: default_selfplay_cond_duel(),
+            selfplay_neyman_voi: default_selfplay_neyman_voi(),
             budget_ms: 5_000,
             lambda: 0.75,
             c_scale: 0.30,
             visit_blend: 0.20,
             explore_eps: 0.05,
-            max_steps: 85,
+            max_steps: 160,
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
@@ -807,6 +826,8 @@ fn run_exit_game(
             budget_ms: cfg.budget_ms.max(10),
             deep_max_iters: Some(step_sims),
             enable_adaptive_time: false,
+            enable_cond_duel: cfg.selfplay_cond_duel,
+            enable_neyman_voi: cfg.selfplay_neyman_voi,
             hybrid_root_noise_eps: step_noise_eps,
             hybrid_root_noise_seed: game_seed ^ (steps as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
             step_cost_u: task.step_cost_u,

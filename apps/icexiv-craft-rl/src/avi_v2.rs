@@ -95,7 +95,7 @@ impl Default for AviTrainConfig {
             lambda_end: 0.70,
             eps_start: 0.20,
             eps_end: 0.04,
-            max_steps: 85,
+            max_steps: 160,
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,

@@ -79,7 +79,7 @@ impl Default for DistillPiV2Config {
             lr_end: 1.0e-4,
             weight_decay: 1.0e-4,
             grad_clip_norm: 5.0,
-            max_steps: 85,
+            max_steps: 160,
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,

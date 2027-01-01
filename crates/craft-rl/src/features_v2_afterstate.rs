@@ -187,7 +187,10 @@ pub const OFF_V21_COMBO: usize = 249; // 2
 pub const OFF_V21_FLAGS: usize = 251; // 9
 pub const OFF_V21_FINISH_FLAGS: usize = 260; // 5
 pub const OFF_V21_SENTINELS: usize = 265; // 4
-pub const OFF_V21_STEP_CLOCK: usize = 269; // 2 (step/max_steps, rem_steps/25)
+pub const OFF_V21_STEP_CLOCK: usize = 269; // 2 (step/max_steps [default 160], rem_steps/25)
+/// Default step-clock normalization cap for `OFF_V21_STEP_CLOCK` (aligned with
+/// `DEFAULT_SEARCH_MAX_STEPS = 160`).
+pub const DEFAULT_V21_STEP_CLOCK_MAX_STEPS: u16 = 160;
 pub const OFF_V21_HQ_ECONOMY: usize = 271; // 4 (hq_prob, q_util, cp_per_rem_work, missing_dur)
 pub const OFF_V21_G9_FINISH: usize = 275; // 5 (ub, lb, slack_log, est_steps_log, vcp_slack_log)
 pub const OFF_V21_G10_QUALITY_UB: usize = 280; // 6 (q_ub_ratio, q_gain_log, can_goal, hq_ub, util_ub, byregot_now)
@@ -954,7 +957,7 @@ pub fn encode_afterstate_dense(
 /// Encode dynamic sparse features for the P1 `v2.1` (`296`-dim) layout.
 ///
 /// Cuts ~41% cold tail / `gs_x_inno(42)` bins while adding:
-/// - Step clock (`step / max_steps`, `rem_steps / 25`);
+/// - Step clock (`step / max_steps` [default `160`], `rem_steps / 25`);
 /// - Non-linear FF14 HQ S-curve & utility + `cp_per_rem_work` & `missing_dur`;
 /// - O(1) `G9` lightweight finish oracle (`ub`, `lb`, `slack_log`, `est_steps_log`, `vcp_slack_log`);
 /// - O(1) `G10` white-orb quality UB & `byregot_now`;

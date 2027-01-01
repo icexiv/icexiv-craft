@@ -23,7 +23,7 @@ use craft_rl::{
     AfterstateActivation, AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue,
     AfterstateNnueGrads, AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
     NNUE_H1_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_OUT_DIM, SparseFeature,
-    apply_zero_step_free_action, encode_afterstate_dynamic_versioned,
+    afterstate_feature_blocks, apply_zero_step_free_action, encode_afterstate_dynamic_versioned,
     eval_action_1ply_with_max_steps, eval_state_1ply_best_with_max_steps,
     expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
     speed_pref_to_lambda,
@@ -35,8 +35,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::curriculum_v1::{
-    CurriculumTaskV1, is_spec_bench56_holdout, is_spec_val_ood_v1_reserved,
-    sample_curriculum_v1_task,
+    CurriculumBoostConfig, CurriculumTaskV1, is_spec_bench56_holdout, is_spec_val_ood_v1_reserved,
+    sample_curriculum_v1_task_with_boost,
 };
 use crate::rng::FastRng;
 use crate::universal::perturb_conditions_dirichlet;
@@ -64,6 +64,8 @@ pub struct AviTrainConfig {
     pub contested_prob: f32,
     pub random_start_prob: f32,
     pub perturb_prob: f32,
+    #[serde(default)]
+    pub curriculum_boost: CurriculumBoostConfig,
     pub grad_clip_norm: f32,
     pub num_threads: usize,
     pub seed: u64,
@@ -95,6 +97,7 @@ impl Default for AviTrainConfig {
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
+            curriculum_boost: CurriculumBoostConfig::default(),
             grad_clip_norm: 5.0,
             num_threads: 8,
             seed: 2026_1231,
@@ -134,14 +137,131 @@ pub struct AviTrainSummary {
     pub rounds_log: Vec<AviRoundMetrics>,
     pub total_episodes: u64,
     pub total_sgd_steps: u64,
+    pub selfplay_secs: f64,
+    pub sgd_secs: f64,
     pub wall_secs: f64,
 }
 
 #[derive(Debug, Clone)]
-struct AviSample {
-    features: Vec<SparseFeature>,
-    target_v: f32,
-    target_s: f32,
+pub(crate) struct AviSample {
+    pub features: Vec<SparseFeature>,
+    pub target_v: f32,
+    pub target_s: f32,
+}
+
+/// Pre-allocated per-chunk gradient scratch for zero-allocation deterministic Rayon minibatch SGD.
+pub(crate) struct ParallelSgdScratch {
+    chunk_grads: Vec<AfterstateNnueGrads>,
+}
+
+impl ParallelSgdScratch {
+    pub(crate) fn new(num_chunks: usize, model: &AfterstateNnue) -> Self {
+        let cap = num_chunks.max(1);
+        let chunk_grads = (0..cap)
+            .map(|_| AfterstateNnueGrads::zeros_for_model(model))
+            .collect();
+        Self { chunk_grads }
+    }
+
+    fn ensure_capacity(&mut self, needed: usize, model: &AfterstateNnue) {
+        while self.chunk_grads.len() < needed {
+            self.chunk_grads
+                .push(AfterstateNnueGrads::zeros_for_model(model));
+        }
+    }
+}
+
+/// Reference single-threaded scalar minibatch gradient accumulation.
+pub(crate) fn accumulate_minibatch_grads_scalar(
+    model: &AfterstateNnue,
+    samples: &[AviSample],
+    indices: &[usize],
+    grads: &mut AfterstateNnueGrads,
+) -> (f64, f64, f64) {
+    grads.zero_out();
+    let mut b_tot = 0.0f64;
+    let mut b_v = 0.0f64;
+    let mut b_s = 0.0f64;
+
+    for &idx in indices {
+        let sample = &samples[idx];
+        let cache = model.forward_train_sparse(&sample.features);
+        let (lt, lv, ls, d_o0, d_o1) =
+            AfterstateNnue::compute_avi_loss_and_grad(cache.out, sample.target_v, sample.target_s);
+        b_tot += f64::from(lt);
+        b_v += f64::from(lv);
+        b_s += f64::from(ls);
+        model.backward_accumulate_sparse(&sample.features, &cache, d_o0, d_o1, grads);
+    }
+    (b_tot, b_v, b_s)
+}
+
+/// Deterministic Rayon parallel minibatch forward/backward accumulation (`fold` per fixed chunk
+/// into pre-allocated scratch buffers + deterministic ordered `reduce` into `grads`).
+///
+/// Reuses the caller's Rayon thread pool (`--threads`), allocates zero gradient buffers in the
+/// steady-state loop, is bit-for-bit reproducible across runs, and matches scalar accumulation
+/// element-by-element within FP32 rounding tolerance.
+pub(crate) fn accumulate_minibatch_grads_parallel(
+    pool: &rayon::ThreadPool,
+    num_threads: usize,
+    model: &AfterstateNnue,
+    samples: &[AviSample],
+    indices: &[usize],
+    scratch: &mut ParallelSgdScratch,
+    grads: &mut AfterstateNnueGrads,
+) -> (f64, f64, f64) {
+    if num_threads <= 1 || indices.len() < 32 {
+        return accumulate_minibatch_grads_scalar(model, samples, indices, grads);
+    }
+
+    let chunk_size = indices.len().div_ceil(num_threads).max(16);
+    let active_chunks = indices.len().div_ceil(chunk_size);
+    if active_chunks <= 1 {
+        return accumulate_minibatch_grads_scalar(model, samples, indices, grads);
+    }
+    scratch.ensure_capacity(active_chunks, model);
+
+    // Parallel per-chunk fold in fixed index order
+    let losses: Vec<(f64, f64, f64)> = pool.install(|| {
+        scratch.chunk_grads[..active_chunks]
+            .par_iter_mut()
+            .zip(indices.par_chunks(chunk_size))
+            .map(|(local_g, sub)| {
+                local_g.zero_out();
+                let mut c_tot = 0.0f64;
+                let mut c_v = 0.0f64;
+                let mut c_s = 0.0f64;
+                for &idx in sub {
+                    let sample = &samples[idx];
+                    let cache = model.forward_train_sparse(&sample.features);
+                    let (lt, lv, ls, d_o0, d_o1) = AfterstateNnue::compute_avi_loss_and_grad(
+                        cache.out,
+                        sample.target_v,
+                        sample.target_s,
+                    );
+                    c_tot += f64::from(lt);
+                    c_v += f64::from(lv);
+                    c_s += f64::from(ls);
+                    model.backward_accumulate_sparse(&sample.features, &cache, d_o0, d_o1, local_g);
+                }
+                (c_tot, c_v, c_s)
+            })
+            .collect()
+    });
+
+    // Deterministic index-ordered reduction into `grads`
+    grads.zero_out();
+    let mut b_tot = 0.0f64;
+    let mut b_v = 0.0f64;
+    let mut b_s = 0.0f64;
+    for (k, &(ct, cv, cs)) in losses.iter().enumerate() {
+        grads.add_assign(&scratch.chunk_grads[k]);
+        b_tot += ct;
+        b_v += cv;
+        b_s += cs;
+    }
+    (b_tot, b_v, b_s)
 }
 
 struct RingReplayBuffer {
@@ -174,7 +294,7 @@ impl RingReplayBuffer {
     }
 }
 
-struct AdamState {
+pub(crate) struct AdamState {
     t: u64,
     m_w1: Vec<f32>,
     v_w1: Vec<f32>,
@@ -195,7 +315,7 @@ struct AdamState {
 }
 
 impl AdamState {
-    fn new_for_model(model: &AfterstateNnue) -> Self {
+    pub(crate) fn new_for_model(model: &AfterstateNnue) -> Self {
         let in_dim = model.in_dim;
         let h2_dim = model.h2_dim;
         Self {
@@ -219,7 +339,7 @@ impl AdamState {
         }
     }
 
-    fn step(
+    pub(crate) fn step(
         &mut self,
         model: &mut AfterstateNnue,
         grads: &AfterstateNnueGrads,
@@ -358,12 +478,12 @@ fn sample_avi_task(
     cfg: &AviTrainConfig,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
-    let mut t1 = sample_curriculum_v1_task(rng);
+    let mut t1 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
     maybe_perturb_task(&mut t1, cfg.perturb_prob, rng);
     if rng.next_f32() >= cfg.contested_prob {
         return t1;
     }
-    let mut t2 = sample_curriculum_v1_task(rng);
+    let mut t2 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
     maybe_perturb_task(&mut t2, cfg.perturb_prob, rng);
 
     let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
@@ -730,15 +850,40 @@ fn run_avi_episode(
 pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
     let t0 = Instant::now();
     let mut model = if let Some(init_path) = cfg.init_weights.as_deref() {
-        let m = AfterstateNnue::load_from_file(init_path)?;
-        if m.activation != cfg.activation {
-            return Err(format!(
-                "init-weights activation ({}) mismatches requested --activation ({})",
-                m.activation.name(),
-                cfg.activation.name()
-            ));
+        let src = AfterstateNnue::load_from_file(init_path)?;
+        let target_blocks = afterstate_feature_blocks(cfg.feature_version);
+        let exact_match = src.feature_version == cfg.feature_version
+            && src.in_dim == cfg.feature_version.feature_dim()
+            && src.h2_dim == cfg.h2_dim
+            && src.activation == cfg.activation
+            && src.effective_feature_blocks() == target_blocks;
+        if exact_match {
+            src
+        } else {
+            let mut dst = AfterstateNnue::new_random_with_config(
+                cfg.feature_version,
+                cfg.h2_dim,
+                cfg.activation,
+                cfg.seed,
+            );
+            let rep = dst.warm_start_from_named_blocks(&src);
+            println!(
+                "[AVI warm-start] migrated {} ({}d h2={} act={}) -> ({}d h2={} act={}): copied_dims={} zero_init_dims={} copied_blocks={} zero_init_blocks={} downstream_copied={}",
+                init_path.display(),
+                src.in_dim,
+                src.h2_dim,
+                src.activation.name(),
+                dst.in_dim,
+                dst.h2_dim,
+                dst.activation.name(),
+                rep.copied_dims,
+                rep.zero_init_dims,
+                rep.copied_blocks.len(),
+                rep.zero_init_blocks.len(),
+                rep.downstream_copied,
+            );
+            dst
         }
-        m
     } else {
         AfterstateNnue::new_random_with_config(
             cfg.feature_version,
@@ -757,10 +902,14 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
     let mut buffer = RingReplayBuffer::new(cfg.buffer_capacity);
     let mut adam = AdamState::new_for_model(&model);
     let mut grads = AfterstateNnueGrads::zeros_for_model(&model);
+    let mut sgd_scratch = ParallelSgdScratch::new(threads, &model);
+    let mut batch_indices: Vec<usize> = Vec::with_capacity(cfg.batch_size.max(16));
     let mut sgd_rng = FastRng::new(cfg.seed ^ 0xA5A5_5A5A_1234_9876);
     let mut rounds_log = Vec::with_capacity(cfg.rounds);
     let mut total_episodes = 0u64;
     let mut total_sgd_steps = 0u64;
+    let mut selfplay_secs = 0.0f64;
+    let mut sgd_secs = 0.0f64;
 
     let mut metrics_file = if let Some(mp) = cfg.metrics_path.as_deref() {
         if let Some(parent) = mp.parent()
@@ -804,6 +953,7 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
         let epsilon = cfg.eps_start + (cfg.eps_end - cfg.eps_start) * frac;
 
         // 1. Multi-threaded CPU self-play sampling
+        let t_sp = Instant::now();
         let base_seed = cfg
             .seed
             .wrapping_add((r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -816,6 +966,7 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
                 })
                 .collect()
         });
+        selfplay_secs += t_sp.elapsed().as_secs_f64();
 
         let mut new_samples = 0usize;
         let mut comp_cnt = 0usize;
@@ -838,7 +989,8 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
         }
         total_episodes += cfg.episodes_per_round as u64;
 
-        // 2. Adam SGD updates from ring replay buffer
+        // 2. Deterministic Rayon-parallel AdamW SGD updates from ring replay buffer
+        let t_sgd = Instant::now();
         let mut loss_total_sum = 0.0f64;
         let mut loss_v_sum = 0.0f64;
         let mut loss_s_sum = 0.0f64;
@@ -850,31 +1002,19 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
             let inv_bs = 1.0 / bs as f32;
 
             for _ in 0..cfg.sgd_steps_per_round {
-                grads.zero_out();
-                let mut b_tot = 0.0f64;
-                let mut b_v = 0.0f64;
-                let mut b_s = 0.0f64;
-
+                batch_indices.clear();
                 for _ in 0..bs {
-                    let idx = sgd_rng.gen_usize(buffer.len());
-                    let sample = &buffer.data[idx];
-                    let cache = model.forward_train_sparse(&sample.features);
-                    let (lt, lv, ls, d_o0, d_o1) = AfterstateNnue::compute_avi_loss_and_grad(
-                        cache.out,
-                        sample.target_v,
-                        sample.target_s,
-                    );
-                    b_tot += f64::from(lt);
-                    b_v += f64::from(lv);
-                    b_s += f64::from(ls);
-                    model.backward_accumulate_sparse(
-                        &sample.features,
-                        &cache,
-                        d_o0,
-                        d_o1,
-                        &mut grads,
-                    );
+                    batch_indices.push(sgd_rng.gen_usize(buffer.len()));
                 }
+                let (b_tot, b_v, b_s) = accumulate_minibatch_grads_parallel(
+                    &pool,
+                    threads,
+                    &model,
+                    &buffer.data,
+                    &batch_indices,
+                    &mut sgd_scratch,
+                    &mut grads,
+                );
 
                 grads.scale(inv_bs);
                 let gnorm = grads.l2_norm();
@@ -897,6 +1037,7 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
                 total_sgd_steps += 1;
             }
         }
+        sgd_secs += t_sgd.elapsed().as_secs_f64();
 
         let ep_f = cfg.episodes_per_round.max(1) as f64;
         let sgd_f = sgd_done.max(1) as f64;
@@ -970,6 +1111,8 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
         rounds_log,
         total_episodes,
         total_sgd_steps,
+        selfplay_secs,
+        sgd_secs,
         wall_secs: t0.elapsed().as_secs_f64(),
     })
 }
@@ -979,6 +1122,92 @@ mod tests {
     use super::*;
     use crate::val_ood_v2_afterstate::{ValOodV2AfterstateConfig, run_val_ood_v2_afterstate};
     use craft_rl::AfterstateSearchMode;
+
+    #[test]
+    fn avi_v2_parallel_sgd_matches_scalar_elementwise_and_is_deterministic() {
+        let model = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            7777,
+        );
+        let cfg = AviTrainConfig {
+            activation: AfterstateActivation::LeakyRelu,
+            max_steps: 40,
+            ..AviTrainConfig::default()
+        };
+        let mut samples = Vec::new();
+        for ep in 0..16u64 {
+            let ro = run_avi_episode(&model, &cfg, 0.15, 0.85, 9000 + ep);
+            samples.extend(ro.samples);
+        }
+        assert!(samples.len() >= 128);
+        let bs = 256usize;
+        let mut rng = FastRng::new(2027);
+        let indices: Vec<usize> = (0..bs).map(|_| rng.gen_usize(samples.len())).collect();
+
+        let mut g_scalar = AfterstateNnueGrads::zeros_for_model(&model);
+        let (st, sv, ss) =
+            accumulate_minibatch_grads_scalar(&model, &samples, &indices, &mut g_scalar);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let mut scratch = ParallelSgdScratch::new(4, &model);
+        let mut g_par1 = AfterstateNnueGrads::zeros_for_model(&model);
+        let (pt1, pv1, ps1) = accumulate_minibatch_grads_parallel(
+            &pool,
+            4,
+            &model,
+            &samples,
+            &indices,
+            &mut scratch,
+            &mut g_par1,
+        );
+        let mut g_par2 = AfterstateNnueGrads::zeros_for_model(&model);
+        let (pt2, pv2, ps2) = accumulate_minibatch_grads_parallel(
+            &pool,
+            4,
+            &model,
+            &samples,
+            &indices,
+            &mut scratch,
+            &mut g_par2,
+        );
+
+        assert!((st - pt1).abs() < 1e-6);
+        assert!((sv - pv1).abs() < 1e-6);
+        assert!((ss - ps1).abs() < 1e-6);
+        assert_eq!(pt1.to_bits(), pt2.to_bits());
+        assert_eq!(pv1.to_bits(), pv2.to_bits());
+        assert_eq!(ps1.to_bits(), ps2.to_bits());
+
+        let check_slice = |name: &str, a: &[f32], b: &[f32], c: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            for i in 0..a.len() {
+                assert!(
+                    (a[i] - b[i]).abs() < 1e-4,
+                    "scalar vs parallel mismatch in {name}[{i}]: {} vs {}",
+                    a[i],
+                    b[i]
+                );
+                assert_eq!(
+                    b[i].to_bits(),
+                    c[i].to_bits(),
+                    "non-deterministic parallel grad in {name}[{i}]"
+                );
+            }
+        };
+        check_slice("w1", &g_scalar.w1, &g_par1.w1, &g_par2.w1);
+        check_slice("b1", &g_scalar.b1, &g_par1.b1, &g_par2.b1);
+        check_slice("w2", &g_scalar.w2, &g_par1.w2, &g_par2.w2);
+        check_slice("b2", &g_scalar.b2, &g_par1.b2, &g_par2.b2);
+        check_slice("w3", &g_scalar.w3, &g_par1.w3, &g_par2.w3);
+        check_slice("b3", &g_scalar.b3, &g_par1.b3, &g_par2.b3);
+        check_slice("w4", &g_scalar.w4, &g_par1.w4, &g_par2.w4);
+        check_slice("b4", &g_scalar.b4, &g_par1.b4, &g_par2.b4);
+    }
 
     #[test]
     fn avi_v2_short_training_and_dual_search_val_ood_smoke() {

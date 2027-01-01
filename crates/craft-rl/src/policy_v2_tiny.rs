@@ -24,8 +24,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wide::f32x4;
 
-use crate::features_v2::{ICXV_FEATURE_DIM_V2, SparseFeatureVecV2, StaticFeatureContextV2};
+use crate::features_v2::{
+    ICXV_FEATURE_DIM_V2, SparseFeatureVecV2, StaticFeatureContextV2, V2_DIM_BUFFS_COMBO,
+    V2_DIM_CHARGES_FLAGS, V2_DIM_CONDITIONING, V2_DIM_DENSE_CONTEXT, V2_DIM_ENDGAME_G9,
+    V2_DIM_ENDGAME_G10, V2_DIM_GS_AND_INNO, V2_DIM_ORB_CURRENT, V2_DIM_ORB_NEXT, V2_DIM_ORB_STATIC,
+    V2_DIM_SKILL_PREVIEW_G11, V2_DIM_TENT_CP, V2_DIM_TENT_DURABILITY, V2_DIM_TENT_MM,
+    V2_DIM_TENT_REM_PROGRESS, V2_DIM_TENT_REM_QUALITY, V2_DIM_UNLOCK_LEVELS, V2_OFF_BUFFS_COMBO,
+    V2_OFF_CHARGES_FLAGS, V2_OFF_CONDITIONING, V2_OFF_DENSE_CONTEXT, V2_OFF_ENDGAME_G9,
+    V2_OFF_ENDGAME_G10, V2_OFF_GS_AND_INNO, V2_OFF_ORB_CURRENT, V2_OFF_ORB_NEXT, V2_OFF_ORB_STATIC,
+    V2_OFF_SKILL_PREVIEW_G11, V2_OFF_TENT_CP, V2_OFF_TENT_DURABILITY, V2_OFF_TENT_MM,
+    V2_OFF_TENT_REM_PROGRESS, V2_OFF_TENT_REM_QUALITY, V2_OFF_UNLOCK_LEVELS,
+};
 use crate::neural::action_index;
+use crate::nnue_v2::{FeatureBlockDesc, WarmStartReport, warm_start_w1_by_named_blocks};
 use crate::simd_ops::{SimdDispatchOp, SimdIsa, dispatch_simd, dispatch_simd_with_isa};
 
 pub const PI_TINY_IN_DIM: usize = ICXV_FEATURE_DIM_V2; // 256
@@ -67,12 +78,65 @@ pub struct PiTinyStaticAcc {
 
 const _: () = assert!(std::mem::size_of::<PiTinyStaticAcc>() == 384);
 
+/// Canonical 17-block named descriptor for the 256-dim Pre-state `features_v2` encoder.
+pub fn features_v2_blocks() -> Vec<FeatureBlockDesc> {
+    vec![
+        FeatureBlockDesc::new(
+            "tent_rem_quality",
+            V2_OFF_TENT_REM_QUALITY,
+            V2_DIM_TENT_REM_QUALITY,
+        ),
+        FeatureBlockDesc::new(
+            "tent_rem_progress",
+            V2_OFF_TENT_REM_PROGRESS,
+            V2_DIM_TENT_REM_PROGRESS,
+        ),
+        FeatureBlockDesc::new(
+            "tent_durability",
+            V2_OFF_TENT_DURABILITY,
+            V2_DIM_TENT_DURABILITY,
+        ),
+        FeatureBlockDesc::new("tent_cp", V2_OFF_TENT_CP, V2_DIM_TENT_CP),
+        FeatureBlockDesc::new("tent_material_miracle", V2_OFF_TENT_MM, V2_DIM_TENT_MM),
+        FeatureBlockDesc::new(
+            "unlock_levels_17",
+            V2_OFF_UNLOCK_LEVELS,
+            V2_DIM_UNLOCK_LEVELS,
+        ),
+        FeatureBlockDesc::new("orb_current_11", V2_OFF_ORB_CURRENT, V2_DIM_ORB_CURRENT),
+        FeatureBlockDesc::new("orb_next_11", V2_OFF_ORB_NEXT, V2_DIM_ORB_NEXT),
+        FeatureBlockDesc::new("orb_static_10", V2_OFF_ORB_STATIC, V2_DIM_ORB_STATIC),
+        FeatureBlockDesc::new("gs_and_inno_14", V2_OFF_GS_AND_INNO, V2_DIM_GS_AND_INNO),
+        FeatureBlockDesc::new("buffs_and_combo_17", V2_OFF_BUFFS_COMBO, V2_DIM_BUFFS_COMBO),
+        FeatureBlockDesc::new(
+            "charges_and_flags_19",
+            V2_OFF_CHARGES_FLAGS,
+            V2_DIM_CHARGES_FLAGS,
+        ),
+        FeatureBlockDesc::new("endgame_g9_finish", V2_OFF_ENDGAME_G9, V2_DIM_ENDGAME_G9),
+        FeatureBlockDesc::new("endgame_g10_qub", V2_OFF_ENDGAME_G10, V2_DIM_ENDGAME_G10),
+        FeatureBlockDesc::new(
+            "skill_preview_g11",
+            V2_OFF_SKILL_PREVIEW_G11,
+            V2_DIM_SKILL_PREVIEW_G11,
+        ),
+        FeatureBlockDesc::new(
+            "dense_context_25",
+            V2_OFF_DENSE_CONTEXT,
+            V2_DIM_DENSE_CONTEXT,
+        ),
+        FeatureBlockDesc::new("conditioning", V2_OFF_CONDITIONING, V2_DIM_CONDITIONING),
+    ]
+}
+
 /// Optional JSON metadata embedded in `.pxv2` checkpoints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Pxv2Metadata {
     pub activation: String,
     pub feature_dim: usize,
     pub feature_version: String,
+    #[serde(default)]
+    pub feature_blocks: Vec<FeatureBlockDesc>,
     pub games_sampled: usize,
     pub samples_collected: usize,
     pub epochs: usize,
@@ -283,10 +347,42 @@ impl PiTiny {
                 activation: "leaky-relu".to_string(),
                 feature_dim: PI_TINY_IN_DIM,
                 feature_version: "features_v2".to_string(),
+                feature_blocks: features_v2_blocks(),
                 seed,
                 ..Pxv2Metadata::default()
             },
         }
+    }
+
+    /// Return the checkpoint's explicit named feature blocks, falling back to canonical
+    /// `features_v2` blocks for legacy `.pxv2` checkpoints without `feature_blocks`.
+    pub fn effective_feature_blocks(&self) -> Vec<FeatureBlockDesc> {
+        if self.metadata.feature_blocks.is_empty() {
+            features_v2_blocks()
+        } else {
+            self.metadata.feature_blocks.clone()
+        }
+    }
+
+    /// Warm-start this `PiTiny` model from `src` by aligning `w1` columns via named
+    /// `feature_blocks`, zero-initializing newly added blocks, and copying `b1/w2/b2/w3/b3`.
+    pub fn warm_start_from_named_blocks(&mut self, src: &Self) -> WarmStartReport {
+        let dst_blocks = self.effective_feature_blocks();
+        let src_blocks = src.effective_feature_blocks();
+        let mut report = warm_start_w1_by_named_blocks(
+            &mut self.w1,
+            &dst_blocks,
+            &src.w1,
+            &src_blocks,
+            PI_TINY_H1_DIM,
+        );
+        self.b1 = src.b1;
+        self.w2.copy_from_slice(&src.w2);
+        self.b2 = src.b2;
+        self.w3.copy_from_slice(&src.w3);
+        self.b3 = src.b3;
+        report.downstream_copied = true;
+        report
     }
 
     #[inline]
@@ -583,6 +679,9 @@ impl PiTiny {
         meta.activation = "leaky-relu".to_string();
         meta.feature_dim = PI_TINY_IN_DIM;
         meta.feature_version = "features_v2".to_string();
+        if meta.feature_blocks.is_empty() {
+            meta.feature_blocks = features_v2_blocks();
+        }
         let meta_bytes =
             serde_json::to_vec(&meta).map_err(|e| format!("serialize pxv2 metadata: {e}"))?;
 
@@ -674,12 +773,15 @@ impl PiTiny {
             ));
         }
 
-        let metadata: Pxv2Metadata = if meta_len > 0 {
+        let mut metadata: Pxv2Metadata = if meta_len > 0 {
             serde_json::from_slice(&bytes[PXV2_HEADER_BYTES..weights_start])
                 .map_err(|e| format!("parse PXV2 metadata: {e}"))?
         } else {
             Pxv2Metadata::default()
         };
+        if metadata.feature_blocks.is_empty() {
+            metadata.feature_blocks = features_v2_blocks();
+        }
 
         let mut cursor = weights_start;
         let mut read_f32s = |count: usize| -> Result<Vec<f32>, String> {
@@ -1039,6 +1141,62 @@ mod tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 0xFF;
         assert!(PiTiny::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn pi_tiny_feature_blocks_legacy_compat_and_warm_start() {
+        let blocks = features_v2_blocks();
+        let mut cursor = 0usize;
+        for b in &blocks {
+            assert_eq!(b.offset, cursor);
+            assert!(b.dim > 0);
+            cursor += b.dim;
+        }
+        assert_eq!(cursor, PI_TINY_IN_DIM);
+
+        // Legacy .pxv2 without `feature_blocks` in JSON header loads cleanly and backfills canonical blocks
+        let src = PiTiny::new_random(555);
+        let bytes = src.to_bytes().expect("serialize");
+        let meta_len = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as usize;
+        let mut meta_val: serde_json::Value =
+            serde_json::from_slice(&bytes[PXV2_HEADER_BYTES..PXV2_HEADER_BYTES + meta_len])
+                .expect("parse");
+        meta_val.as_object_mut().unwrap().remove("feature_blocks");
+        let stripped = serde_json::to_vec(&meta_val).expect("re-serialize");
+        let payload_end = bytes.len() - 32;
+        let weights = &bytes[PXV2_HEADER_BYTES + meta_len..payload_end];
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&bytes[..36]);
+        legacy.extend_from_slice(&(stripped.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&stripped);
+        legacy.extend_from_slice(weights);
+        let digest = Sha256::digest(&legacy);
+        legacy.extend_from_slice(&digest);
+
+        let loaded = PiTiny::from_bytes(&legacy).expect("load legacy pxv2");
+        assert_eq!(loaded.metadata.feature_blocks, blocks);
+        assert_eq!(loaded.w1, src.w1);
+
+        // Named-block warm-start with one renamed/new block zero-initializes the new block & copies the rest
+        let mut dst = PiTiny::new_random(888);
+        dst.metadata.feature_blocks[16].name = "conditioning_v2_new".to_string();
+        let rep = dst.warm_start_from_named_blocks(&src);
+        assert!(rep.downstream_copied);
+        assert_eq!(rep.copied_dims, PI_TINY_IN_DIM - V2_DIM_CONDITIONING);
+        assert_eq!(rep.zero_init_dims, V2_DIM_CONDITIONING);
+        assert_eq!(
+            rep.zero_init_blocks,
+            vec!["conditioning_v2_new".to_string()]
+        );
+        assert_eq!(
+            &dst.w1[0..V2_OFF_CONDITIONING * PI_TINY_H1_DIM],
+            &src.w1[0..V2_OFF_CONDITIONING * PI_TINY_H1_DIM]
+        );
+        assert!(
+            dst.w1[V2_OFF_CONDITIONING * PI_TINY_H1_DIM..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
     }
 
     #[test]

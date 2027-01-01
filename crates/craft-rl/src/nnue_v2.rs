@@ -27,7 +27,21 @@ use wide::f32x4;
 
 use crate::features_v2_afterstate::{
     AFTERSTATE_FEATURE_DIM, AFTERSTATE_FEATURE_DIM_V21, AfterstateFeatureVersion,
-    AfterstateStaticContext, DynamicSparseFeatures, SparseFeature,
+    AfterstateStaticContext, DynamicSparseFeatures, OFF_DYN_COBS_CHARGES, OFF_DYN_COMBO,
+    OFF_DYN_CP, OFF_DYN_DURABILITY, OFF_DYN_FINAL_APPRAISAL, OFF_DYN_FINISH_FLAGS, OFF_DYN_FLAGS,
+    OFF_DYN_GS_X_INNO, OFF_DYN_HORIZON_REM, OFF_DYN_INNER_QUIET, OFF_DYN_MANIPULATION,
+    OFF_DYN_MIRACLE_LEFT, OFF_DYN_MM_CHARGES, OFF_DYN_MUSCLE_MEM, OFF_DYN_QUAL_RATIO,
+    OFF_DYN_REM_PROG, OFF_DYN_REM_Q_T1, OFF_DYN_REM_Q_T2, OFF_DYN_REM_QUAL, OFF_DYN_SENTINELS,
+    OFF_DYN_SSH_CHARGES, OFF_DYN_SSH_LEFT, OFF_DYN_VENERATION, OFF_DYN_WASTE_NOT,
+    OFF_STATIC_CONTEXT, OFF_STATIC_MAX_DUR, OFF_STATIC_ORB_TABLE, OFF_STATIC_STD_MARKOV,
+    OFF_STATIC_UNLOCK_LEVELS, OFF_V21_CHARGES_SCALAR, OFF_V21_COMBO, OFF_V21_CP,
+    OFF_V21_DURABILITY, OFF_V21_FINAL_APPRAISAL, OFF_V21_FINISH_FLAGS, OFF_V21_FLAGS,
+    OFF_V21_G9_FINISH, OFF_V21_G10_QUALITY_UB, OFF_V21_G11_PREVIEWS, OFF_V21_GS_INNO_BOTH,
+    OFF_V21_GS_SPLIT, OFF_V21_HORIZON_REM, OFF_V21_HQ_ECONOMY, OFF_V21_INNER_QUIET,
+    OFF_V21_INNO_SPLIT, OFF_V21_MANIPULATION, OFF_V21_MIRACLE_LEFT, OFF_V21_MUSCLE_MEM,
+    OFF_V21_QUAL_RATIO, OFF_V21_REM_PROG, OFF_V21_REM_Q_T1, OFF_V21_REM_Q_T2, OFF_V21_REM_QUAL,
+    OFF_V21_SENTINELS, OFF_V21_SSH_LEFT, OFF_V21_STEP_CLOCK, OFF_V21_VENERATION, OFF_V21_WASTE_NOT,
+    SparseFeature,
 };
 use crate::simd_ops::{SimdDispatchOp, dispatch_simd, sigmoid_scalar};
 
@@ -206,6 +220,183 @@ pub struct StaticHiddenAcc {
 
 const _: () = assert!(std::mem::size_of::<StaticHiddenAcc>() == 1024);
 
+/// Named feature block descriptor stored in `.axv2` / `.pxv2` JSON metadata headers.
+///
+/// Carries zero runtime inference overhead while enabling automatic name-aligned weight
+/// transfer and zero-initialization of newly added feature blocks across schema revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureBlockDesc {
+    pub name: String,
+    pub offset: usize,
+    pub dim: usize,
+}
+
+impl FeatureBlockDesc {
+    #[inline]
+    pub fn new(name: impl Into<String>, offset: usize, dim: usize) -> Self {
+        Self {
+            name: name.into(),
+            offset,
+            dim,
+        }
+    }
+}
+
+/// Audit report returned by named-block warm-start weight migration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmStartReport {
+    pub copied_blocks: Vec<String>,
+    pub partial_blocks: Vec<(String, usize, usize)>,
+    pub zero_init_blocks: Vec<String>,
+    pub skipped_source_blocks: Vec<String>,
+    pub copied_dims: usize,
+    pub zero_init_dims: usize,
+    pub downstream_copied: bool,
+}
+
+/// Canonical named feature block layout for `v2-afterstate` (`v2.0` 367d or `v2.1` 296d).
+///
+/// Semantically identical blocks (static blocks, quality ratio, Inner Quiet, combo, flags,
+/// finish flags, next-orb sentinels) share exact names across `v2.0` and `v2.1` so warm-start
+/// transfers them cleanly, while reshaped tent/bucket blocks carry explicit knot-count suffixes
+/// so mismatched knot grids are never misaligned silently.
+pub fn afterstate_feature_blocks(version: AfterstateFeatureVersion) -> Vec<FeatureBlockDesc> {
+    let mut blocks = vec![
+        FeatureBlockDesc::new("static_max_dur", OFF_STATIC_MAX_DUR, 14),
+        FeatureBlockDesc::new("static_orb_table", OFF_STATIC_ORB_TABLE, 11),
+        FeatureBlockDesc::new("static_std_markov", OFF_STATIC_STD_MARKOV, 1),
+        FeatureBlockDesc::new("static_context", OFF_STATIC_CONTEXT, 14),
+        FeatureBlockDesc::new("static_unlock_levels", OFF_STATIC_UNLOCK_LEVELS, 35),
+    ];
+    match version {
+        AfterstateFeatureVersion::V2_0 => {
+            blocks.extend([
+                FeatureBlockDesc::new("dyn_rem_prog_k32", OFF_DYN_REM_PROG, 32),
+                FeatureBlockDesc::new("dyn_rem_qual_k36", OFF_DYN_REM_QUAL, 36),
+                FeatureBlockDesc::new("dyn_rem_q_t1_k10", OFF_DYN_REM_Q_T1, 10),
+                FeatureBlockDesc::new("dyn_rem_q_t2_k10", OFF_DYN_REM_Q_T2, 10),
+                FeatureBlockDesc::new("dyn_qual_ratio", OFF_DYN_QUAL_RATIO, 11),
+                FeatureBlockDesc::new("dyn_durability_k20", OFF_DYN_DURABILITY, 20),
+                FeatureBlockDesc::new("dyn_cp_k28", OFF_DYN_CP, 28),
+                FeatureBlockDesc::new("dyn_miracle_left_k10", OFF_DYN_MIRACLE_LEFT, 10),
+                FeatureBlockDesc::new("dyn_horizon_rem_k6", OFF_DYN_HORIZON_REM, 6),
+                FeatureBlockDesc::new("dyn_gs_x_inno_42", OFF_DYN_GS_X_INNO, 42),
+                FeatureBlockDesc::new("dyn_inner_quiet", OFF_DYN_INNER_QUIET, 11),
+                FeatureBlockDesc::new("dyn_veneration_6", OFF_DYN_VENERATION, 6),
+                FeatureBlockDesc::new("dyn_waste_not_10", OFF_DYN_WASTE_NOT, 10),
+                FeatureBlockDesc::new("dyn_manipulation_10", OFF_DYN_MANIPULATION, 10),
+                FeatureBlockDesc::new("dyn_muscle_mem_7", OFF_DYN_MUSCLE_MEM, 7),
+                FeatureBlockDesc::new("dyn_final_appraisal_7", OFF_DYN_FINAL_APPRAISAL, 7),
+                FeatureBlockDesc::new("dyn_ssh_left_5", OFF_DYN_SSH_LEFT, 5),
+                FeatureBlockDesc::new("dyn_ssh_charges_4", OFF_DYN_SSH_CHARGES, 4),
+                FeatureBlockDesc::new("dyn_mm_charges_4", OFF_DYN_MM_CHARGES, 4),
+                FeatureBlockDesc::new("dyn_cobs_charges_3", OFF_DYN_COBS_CHARGES, 3),
+                FeatureBlockDesc::new("dyn_combo", OFF_DYN_COMBO, 2),
+                FeatureBlockDesc::new("dyn_flags", OFF_DYN_FLAGS, 9),
+                FeatureBlockDesc::new("dyn_finish_flags", OFF_DYN_FINISH_FLAGS, 5),
+                FeatureBlockDesc::new("dyn_sentinels", OFF_DYN_SENTINELS, 4),
+            ]);
+        }
+        AfterstateFeatureVersion::V2_1 => {
+            blocks.extend([
+                FeatureBlockDesc::new("dyn_rem_prog_k24", OFF_V21_REM_PROG, 24),
+                FeatureBlockDesc::new("dyn_rem_qual_k24", OFF_V21_REM_QUAL, 24),
+                FeatureBlockDesc::new("dyn_rem_q_t1_k8", OFF_V21_REM_Q_T1, 8),
+                FeatureBlockDesc::new("dyn_rem_q_t2_k8", OFF_V21_REM_Q_T2, 8),
+                FeatureBlockDesc::new("dyn_qual_ratio", OFF_V21_QUAL_RATIO, 11),
+                FeatureBlockDesc::new("dyn_durability_k18", OFF_V21_DURABILITY, 18),
+                FeatureBlockDesc::new("dyn_cp_k20", OFF_V21_CP, 20),
+                FeatureBlockDesc::new("dyn_miracle_left_k5", OFF_V21_MIRACLE_LEFT, 5),
+                FeatureBlockDesc::new("dyn_horizon_rem_k5", OFF_V21_HORIZON_REM, 5),
+                FeatureBlockDesc::new("dyn_gs_split_5", OFF_V21_GS_SPLIT, 5),
+                FeatureBlockDesc::new("dyn_inno_split_6", OFF_V21_INNO_SPLIT, 6),
+                FeatureBlockDesc::new("dyn_gs_inno_both", OFF_V21_GS_INNO_BOTH, 1),
+                FeatureBlockDesc::new("dyn_inner_quiet", OFF_V21_INNER_QUIET, 11),
+                FeatureBlockDesc::new("dyn_veneration_4", OFF_V21_VENERATION, 4),
+                FeatureBlockDesc::new("dyn_waste_not_6", OFF_V21_WASTE_NOT, 6),
+                FeatureBlockDesc::new("dyn_manipulation_6", OFF_V21_MANIPULATION, 6),
+                FeatureBlockDesc::new("dyn_muscle_mem_3", OFF_V21_MUSCLE_MEM, 3),
+                FeatureBlockDesc::new("dyn_final_appraisal_2", OFF_V21_FINAL_APPRAISAL, 2),
+                FeatureBlockDesc::new("dyn_ssh_left_3", OFF_V21_SSH_LEFT, 3),
+                FeatureBlockDesc::new("dyn_charges_scalar", OFF_V21_CHARGES_SCALAR, 4),
+                FeatureBlockDesc::new("dyn_combo", OFF_V21_COMBO, 2),
+                FeatureBlockDesc::new("dyn_flags", OFF_V21_FLAGS, 9),
+                FeatureBlockDesc::new("dyn_finish_flags", OFF_V21_FINISH_FLAGS, 5),
+                FeatureBlockDesc::new("dyn_sentinels", OFF_V21_SENTINELS, 4),
+                FeatureBlockDesc::new("dyn_step_clock", OFF_V21_STEP_CLOCK, 2),
+                FeatureBlockDesc::new("dyn_hq_economy", OFF_V21_HQ_ECONOMY, 4),
+                FeatureBlockDesc::new("dyn_g9_finish", OFF_V21_G9_FINISH, 5),
+                FeatureBlockDesc::new("dyn_g10_quality_ub", OFF_V21_G10_QUALITY_UB, 6),
+                FeatureBlockDesc::new("dyn_g11_previews", OFF_V21_G11_PREVIEWS, 10),
+            ]);
+        }
+    }
+    blocks
+}
+
+/// Align column-major input weights `w1` (`[in_dim][h1_dim]`) from `src_blocks` to `dst_blocks`
+/// by block name: matching rows are copied verbatim, and newly added / unmatched rows are
+/// zero-initialized so the warm-started model preserves the source function on step 0.
+pub fn warm_start_w1_by_named_blocks(
+    dst_w1: &mut [f32],
+    dst_blocks: &[FeatureBlockDesc],
+    src_w1: &[f32],
+    src_blocks: &[FeatureBlockDesc],
+    h1_dim: usize,
+) -> WarmStartReport {
+    let mut report = WarmStartReport::default();
+    dst_w1.fill(0.0);
+
+    let dst_rows = dst_w1.len() / h1_dim.max(1);
+    let src_rows = src_w1.len() / h1_dim.max(1);
+    let mut used_src = vec![false; src_blocks.len()];
+
+    for db in dst_blocks {
+        let mut matched_idx = None;
+        for (si, sb) in src_blocks.iter().enumerate() {
+            if sb.name == db.name {
+                matched_idx = Some(si);
+                break;
+            }
+        }
+        if let Some(si) = matched_idx {
+            used_src[si] = true;
+            let sb = &src_blocks[si];
+            let copy_d = db
+                .dim
+                .min(sb.dim)
+                .min(dst_rows.saturating_sub(db.offset))
+                .min(src_rows.saturating_sub(sb.offset));
+            for k in 0..copy_d {
+                let src_off = (sb.offset + k) * h1_dim;
+                let dst_off = (db.offset + k) * h1_dim;
+                dst_w1[dst_off..dst_off + h1_dim]
+                    .copy_from_slice(&src_w1[src_off..src_off + h1_dim]);
+            }
+            report.copied_dims += copy_d;
+            let zero_d = db.dim.saturating_sub(copy_d);
+            report.zero_init_dims += zero_d;
+            if copy_d == db.dim && sb.dim == db.dim {
+                report.copied_blocks.push(db.name.clone());
+            } else {
+                report
+                    .partial_blocks
+                    .push((db.name.clone(), copy_d, db.dim));
+            }
+        } else {
+            report.zero_init_dims += db.dim;
+            report.zero_init_blocks.push(db.name.clone());
+        }
+    }
+
+    for (si, sb) in src_blocks.iter().enumerate() {
+        if !used_src[si] {
+            report.skipped_source_blocks.push(sb.name.clone());
+        }
+    }
+    report
+}
+
 /// Optional JSON metadata embedded in `.axv2` experimental checkpoints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Axv2Metadata {
@@ -215,6 +406,8 @@ pub struct Axv2Metadata {
     pub feature_version: String,
     #[serde(default)]
     pub h2_dim: usize,
+    #[serde(default)]
+    pub feature_blocks: Vec<FeatureBlockDesc>,
     pub train_rounds: usize,
     pub train_steps: u64,
     pub episodes_seen: u64,
@@ -499,6 +692,7 @@ impl AfterstateNnue {
                 feature_dim: in_dim,
                 feature_version: feature_version.name().to_string(),
                 h2_dim,
+                feature_blocks: afterstate_feature_blocks(feature_version),
                 train_rounds: 0,
                 train_steps: 0,
                 episodes_seen: 0,
@@ -506,6 +700,44 @@ impl AfterstateNnue {
                 note: String::new(),
             },
         }
+    }
+
+    /// Return the checkpoint's explicit named feature blocks, falling back to canonical blocks
+    /// for legacy `.axv2` files serialized before `feature_blocks` metadata was introduced.
+    pub fn effective_feature_blocks(&self) -> Vec<FeatureBlockDesc> {
+        if self.metadata.feature_blocks.is_empty() {
+            afterstate_feature_blocks(self.feature_version)
+        } else {
+            self.metadata.feature_blocks.clone()
+        }
+    }
+
+    /// Warm-start this model from `src` by aligning input columns (`w1`) via named
+    /// `feature_blocks`, zero-initializing newly added blocks, and copying matching downstream
+    /// layers (`b1`, plus `w2/b2/w3/b3/w4/b4` when `h2_dim` matches).
+    pub fn warm_start_from_named_blocks(&mut self, src: &Self) -> WarmStartReport {
+        let dst_blocks = self.effective_feature_blocks();
+        let src_blocks = src.effective_feature_blocks();
+        let mut report = warm_start_w1_by_named_blocks(
+            &mut self.w1,
+            &dst_blocks,
+            &src.w1,
+            &src_blocks,
+            NNUE_H1_DIM,
+        );
+        self.b1 = src.b1;
+        if self.h2_dim == src.h2_dim {
+            self.w2.copy_from_slice(&src.w2);
+            self.b2.copy_from_slice(&src.b2);
+            self.w3.copy_from_slice(&src.w3);
+            self.b3 = src.b3;
+            self.w4 = src.w4;
+            self.b4 = src.b4;
+            report.downstream_copied = true;
+        } else {
+            report.downstream_copied = false;
+        }
+        report
     }
 
     /// Total FP32 parameter count of legacy v2.0 shape (`103,554`).
@@ -793,6 +1025,9 @@ impl AfterstateNnue {
         meta.feature_dim = self.in_dim;
         meta.feature_version = self.feature_version.name().to_string();
         meta.h2_dim = self.h2_dim;
+        if meta.feature_blocks.is_empty() {
+            meta.feature_blocks = afterstate_feature_blocks(self.feature_version);
+        }
         let meta_bytes =
             serde_json::to_vec(&meta).map_err(|e| format!("serialize axv2 metadata: {e}"))?;
 
@@ -938,6 +1173,9 @@ impl AfterstateNnue {
         }
         if metadata.h2_dim == 0 {
             metadata.h2_dim = h2_dim;
+        }
+        if metadata.feature_blocks.is_empty() {
+            metadata.feature_blocks = afterstate_feature_blocks(feature_version);
         }
 
         let mut cursor = weights_start;
@@ -1261,5 +1499,124 @@ impl SimdDispatchOp for EvalSparseOp<'_> {
         }
 
         decode_outputs(o0, o1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_afterstate_feature_blocks_cover_exact_dimensions() {
+        for ver in [
+            AfterstateFeatureVersion::V2_0,
+            AfterstateFeatureVersion::V2_1,
+        ] {
+            let blocks = afterstate_feature_blocks(ver);
+            let mut cursor = 0usize;
+            for b in &blocks {
+                assert_eq!(
+                    b.offset, cursor,
+                    "block {} offset mismatch in {:?}",
+                    b.name, ver
+                );
+                assert!(b.dim > 0, "block {} has zero dim", b.name);
+                cursor += b.dim;
+            }
+            assert_eq!(cursor, ver.feature_dim());
+        }
+    }
+
+    #[test]
+    fn axv2_backwards_compat_loads_legacy_metadata_without_feature_blocks() {
+        let model =
+            AfterstateNnue::new_random_v21(NNUE_H2_DIM_V21, AfterstateActivation::LeakyRelu, 101);
+        // Simulate an older .axv2 checkpoint whose JSON header omits `feature_blocks`.
+        let mut bytes = model.to_bytes().expect("serialize");
+        let meta_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+        let mut meta_val: serde_json::Value =
+            serde_json::from_slice(&bytes[44..44 + meta_len]).expect("parse json");
+        meta_val.as_object_mut().unwrap().remove("feature_blocks");
+        let stripped_meta = serde_json::to_vec(&meta_val).expect("re-serialize");
+        let payload_end = bytes.len() - 32;
+        let weights = bytes[44 + meta_len..payload_end].to_vec();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&bytes[..40]);
+        legacy.extend_from_slice(&(stripped_meta.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&stripped_meta);
+        legacy.extend_from_slice(&weights);
+        let digest = Sha256::digest(&legacy);
+        legacy.extend_from_slice(&digest);
+        bytes = legacy;
+
+        let loaded = AfterstateNnue::from_bytes(&bytes).expect("load legacy axv2");
+        assert_eq!(
+            loaded.metadata.feature_blocks,
+            afterstate_feature_blocks(AfterstateFeatureVersion::V2_1)
+        );
+        assert_eq!(loaded.w1, model.w1);
+    }
+
+    #[test]
+    fn axv2_named_block_warm_start_migrates_cross_dim_and_zero_inits_new_blocks() {
+        let src = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_0,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            2027,
+        );
+        let mut dst = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            9999,
+        );
+        let rep = dst.warm_start_from_named_blocks(&src);
+        assert!(rep.downstream_copied);
+        // Shared static [0..75) + qual_ratio(11) + inner_quiet(11) + combo(2) + flags(9) + finish_flags(5) + sentinels(4) = 117 dims
+        assert_eq!(rep.copied_dims, 117);
+        assert_eq!(rep.zero_init_dims, 296 - 117);
+        assert!(rep.copied_blocks.contains(&"static_orb_table".to_string()));
+        assert!(rep.copied_blocks.contains(&"dyn_sentinels".to_string()));
+        assert!(
+            rep.zero_init_blocks
+                .contains(&"dyn_g11_previews".to_string())
+        );
+
+        // Verify exact row copy on a shifted shared block (dyn_sentinels: 363 -> 265)
+        for k in 0..4 {
+            let s_row = &src.w1
+                [(OFF_DYN_SENTINELS + k) * NNUE_H1_DIM..(OFF_DYN_SENTINELS + k + 1) * NNUE_H1_DIM];
+            let d_row = &dst.w1
+                [(OFF_V21_SENTINELS + k) * NNUE_H1_DIM..(OFF_V21_SENTINELS + k + 1) * NNUE_H1_DIM];
+            assert_eq!(d_row, s_row);
+        }
+        // Verify newly introduced block (dyn_g11_previews) is strictly zero-initialized
+        for k in 0..10 {
+            let d_row = &dst.w1[(OFF_V21_G11_PREVIEWS + k) * NNUE_H1_DIM
+                ..(OFF_V21_G11_PREVIEWS + k + 1) * NNUE_H1_DIM];
+            assert!(d_row.iter().all(|&v| v == 0.0));
+        }
+
+        // Also test custom wider schema migration (e.g. appending a brand-new block onto existing schema)
+        let src_blocks = vec![
+            FeatureBlockDesc::new("blk_a", 0, 2),
+            FeatureBlockDesc::new("blk_b", 2, 3),
+        ];
+        let dst_blocks = vec![
+            FeatureBlockDesc::new("blk_b", 0, 3),
+            FeatureBlockDesc::new("blk_new", 3, 2),
+            FeatureBlockDesc::new("blk_a", 5, 2),
+        ];
+        let h1 = 4usize;
+        let src_w1: Vec<f32> = (1..=5 * h1).map(|i| i as f32).collect();
+        let mut dst_w1 = vec![99.0f32; 7 * h1];
+        let rep2 =
+            warm_start_w1_by_named_blocks(&mut dst_w1, &dst_blocks, &src_w1, &src_blocks, h1);
+        assert_eq!(rep2.copied_dims, 5);
+        assert_eq!(rep2.zero_init_dims, 2);
+        assert_eq!(&dst_w1[0..3 * h1], &src_w1[2 * h1..5 * h1]);
+        assert!(dst_w1[3 * h1..5 * h1].iter().all(|&v| v == 0.0));
+        assert_eq!(&dst_w1[5 * h1..7 * h1], &src_w1[0..2 * h1]);
     }
 }

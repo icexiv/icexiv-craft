@@ -210,6 +210,19 @@ impl ValuePair {
     }
 }
 
+/// Full per-action root statistics returned by [`AfterstateSolver::solve_hybrid_with_root_stats`]
+/// for Stage 3 ExIt policy improvement (Completed-Q / visit distribution).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HybridRootActionStats {
+    pub action: ExpertAction,
+    pub prior: f32,
+    pub visits: u32,
+    pub v_craft: f32,
+    pub seconds: f32,
+    pub score: f32,
+    pub saturated: bool,
+}
+
 /// Single candidate action evaluation returned by [`AfterstateSolver::solve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AfterstateActionEval {
@@ -1231,6 +1244,34 @@ impl AfterstateSolver {
         pi_ctx: &StaticFeatureContextV2,
         pi_acc: &PiTinyStaticAcc,
     ) -> AfterstateSolveOutput {
+        self.solve_hybrid_with_root_stats(
+            value_model,
+            policy_model,
+            state,
+            spec,
+            v_ctx,
+            v_acc,
+            pi_ctx,
+            pi_acc,
+        )
+        .0
+    }
+
+    /// Solve a single decision state with Route 4 **Hybrid MCTS**, additionally returning full
+    /// untruncated root action statistics `(action, prior, visits, v_craft, seconds, score, saturated)`
+    /// for Stage 3 ExIt Completed-Q / visit policy improvement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_hybrid_with_root_stats(
+        &mut self,
+        value_model: &AfterstateNnue,
+        policy_model: &PiTiny,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        v_ctx: &AfterstateStaticContext,
+        v_acc: &StaticHiddenAcc,
+        pi_ctx: &StaticFeatureContextV2,
+        pi_acc: &PiTinyStaticAcc,
+    ) -> (AfterstateSolveOutput, Vec<HybridRootActionStats>) {
         let t0 = Instant::now();
         let mut leaf_evals = 0u64;
         let sec_cost = speed_pref_to_lambda(self.config.step_cost_u) / 2.5;
@@ -1241,7 +1282,8 @@ impl AfterstateSolver {
             check_deterministic_kill_fast_path(state, spec, v_ctx, horizon_rem)
         {
             let est_sec = (adv_steps as f32) * 2.5;
-            return AfterstateSolveOutput {
+            let sc = kill_u - sec_cost * est_sec;
+            let out = AfterstateSolveOutput {
                 action: kill_act,
                 v_craft: kill_u,
                 seconds: est_sec,
@@ -1256,11 +1298,21 @@ impl AfterstateSolver {
                     action: kill_act,
                     v_craft: kill_u,
                     seconds: est_sec,
-                    score: kill_u - sec_cost * est_sec,
+                    score: sc,
                     depth_reached: 1,
                     visits: 1,
                 }],
             };
+            let stats = vec![HybridRootActionStats {
+                action: kill_act,
+                prior: 1.0,
+                visits: 1,
+                v_craft: kill_u,
+                seconds: est_sec,
+                score: sc,
+                saturated: true,
+            }];
+            return (out, stats);
         }
 
         // ── Filter root actions (P0/P1 hazard + reqQ + ProgressFinishOracle safe mask) ──
@@ -1268,7 +1320,7 @@ impl AfterstateSolver {
         let root_n =
             filter_legal_actions_into(state, spec, v_ctx, horizon_rem, true, &mut root_actions);
         if root_n == 0 {
-            return AfterstateSolveOutput {
+            let out = AfterstateSolveOutput {
                 action: ExpertAction::BasicSynthesis,
                 v_craft: 0.0,
                 seconds: 0.0,
@@ -1281,6 +1333,7 @@ impl AfterstateSolver {
                 mode_used: AfterstateSearchMode::HybridMcts,
                 top_actions: Vec::new(),
             };
+            return (out, Vec::new());
         }
         if root_n == 1 {
             let a = root_actions[0];
@@ -1298,7 +1351,8 @@ impl AfterstateSolver {
                 max_steps,
                 &mut leaf_evals,
             );
-            return AfterstateSolveOutput {
+            let sc = vp.score(sec_cost);
+            let out = AfterstateSolveOutput {
                 action: a,
                 v_craft: vp.v_craft,
                 seconds: vp.seconds,
@@ -1313,15 +1367,25 @@ impl AfterstateSolver {
                     action: a,
                     v_craft: vp.v_craft,
                     seconds: vp.seconds,
-                    score: vp.score(sec_cost),
+                    score: sc,
                     depth_reached: 1,
                     visits: 1,
                 }],
             };
+            let stats = vec![HybridRootActionStats {
+                action: a,
+                prior: 1.0,
+                visits: 1,
+                v_craft: vp.v_craft,
+                seconds: vp.seconds,
+                score: sc,
+                saturated: true,
+            }];
+            return (out, stats);
         }
 
         let deadline = t0 + Duration::from_millis(self.config.budget_ms.max(1));
-        let (mut ranked_sat, sims) = solve_hybrid_mcts(
+        let (mut ranked_full, sims) = solve_hybrid_mcts(
             &mut self.deep_arena,
             value_model,
             policy_model,
@@ -1346,9 +1410,13 @@ impl AfterstateSolver {
 
         // Visit-guarded LCB ranking prevents a 1-visit 1-ply optimistic outlier from beating a
         // deeply drilled principal variation, while exempting saturated/exact terminal edges.
-        let max_v = ranked_sat.iter().map(|(e, _)| e.visits).max().unwrap_or(1);
+        let max_v = ranked_full
+            .iter()
+            .map(|(e, _, _)| e.visits)
+            .max()
+            .unwrap_or(1);
         let lcb_c = if max_v >= 16 { 0.04f32 } else { 0.0 };
-        ranked_sat.sort_by(|(a, a_sat), (b, b_sat)| {
+        ranked_full.sort_by(|(a, a_sat, _), (b, b_sat, _)| {
             let pen_a = if *a_sat {
                 0.0
             } else {
@@ -1363,11 +1431,23 @@ impl AfterstateSolver {
             let kb = b.score - pen_b;
             kb.total_cmp(&ka)
         });
-        let best = ranked_sat[0].0;
+        let best = ranked_full[0].0;
+        let root_stats: Vec<HybridRootActionStats> = ranked_full
+            .iter()
+            .map(|&(e, sat, prior)| HybridRootActionStats {
+                action: e.action,
+                prior,
+                visits: e.visits,
+                v_craft: e.v_craft,
+                seconds: e.seconds,
+                score: e.score,
+                saturated: sat,
+            })
+            .collect();
         let ranked: Vec<AfterstateActionEval> =
-            ranked_sat.into_iter().take(5).map(|(e, _)| e).collect();
+            ranked_full.into_iter().take(5).map(|(e, _, _)| e).collect();
 
-        AfterstateSolveOutput {
+        let out = AfterstateSolveOutput {
             action: best.action,
             v_craft: best.v_craft,
             seconds: best.seconds,
@@ -1379,7 +1459,8 @@ impl AfterstateSolver {
             in_deterministic_kill_zone: false,
             mode_used: AfterstateSearchMode::HybridMcts,
             top_actions: ranked,
-        }
+        };
+        (out, root_stats)
     }
 }
 
@@ -2487,7 +2568,7 @@ fn solve_hybrid_mcts(
     sec_cost: f32,
     deadline: Instant,
     leaf_evals: &mut u64,
-) -> (Vec<(AfterstateActionEval, bool)>, u64) {
+) -> (Vec<(AfterstateActionEval, bool, f32)>, u64) {
     arena.clear();
     let max_steps = cfg.max_steps.max(1);
     let c_puct = cfg.hybrid_c_puct.clamp(0.05, 4.0);
@@ -2647,6 +2728,7 @@ fn solve_hybrid_mcts(
                 visits: e.visits,
             },
             e.saturated,
+            e.prior,
         ));
     }
     (out, u64::from(iter))

@@ -17,6 +17,7 @@ use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
 use icexiv_craft_rl::distill_pi_v2::{DistillPiV2Config, run_distill_pi_v2};
 use icexiv_craft_rl::eval::run_dual_env_eval;
+use icexiv_craft_rl::exit_v2_hybrid::{ExitHybridConfig, run_exit_v2_hybrid};
 use icexiv_craft_rl::metrics::StepCostMode;
 use icexiv_craft_rl::perf_bench::run_perf_bench;
 use icexiv_craft_rl::train::{TrainConfig, run_train};
@@ -183,9 +184,11 @@ fn print_usage() {
     --eps-start <F>         Initial epsilon-greedy exploration (default: 0.20)
     --eps-end <F>           Final epsilon-greedy exploration (default: 0.04)
     --max-steps <N>         Episode max-steps truncation cap (default: 85)
-    --threads <N>           CPU threads, 1..=64 (default: 8)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
+    --threads <N>           CPU threads for self-play and parallel SGD, 1..=64 (default: 8)
     --seed <S>              RNG seed (default: 20261231)
-    --init-weights <FILE>   Optional .axv2 checkpoint to resume from
+    --init-weights <FILE>   Optional .axv2 checkpoint (supports named-block warm-start migration)
     --out <FILE>            Output .axv2 checkpoint path
     --metrics <FILE>        Optional JSONL metrics log path
 
@@ -202,11 +205,41 @@ fn print_usage() {
     --lr-start <F>          Initial learning rate after 5% warmup (default: 3e-3)
     --lr-end <F>            Final cosine-annealed learning rate (default: 1e-4)
     --weight-decay <F>      Decoupled AdamW weight decay (default: 1e-4)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
     --threads <N>           CPU threads, 1..=64 (default: 8)
     --seed <S>              RNG seed (default: 20270101)
     --init-policy <FILE>    Optional .pxv2 checkpoint to warm-start from
     --out <FILE>            Output .pxv2 checkpoint path
     --metrics-out <FILE>    Optional JSONL epoch metrics log path
+
+  icexiv-craft-rl exit-v2-hybrid [options]
+    Stage 3 Hybrid-MCTS ExIt alternating fine-tuning for physically decoupled (V_as, PiTiny).
+    --value-model <FILE>    Starting AfterstateNnue .axv2 checkpoint (required)
+    --policy-model <FILE>   Starting PiTiny .pxv2 checkpoint (required)
+    --rounds <N>            ExIt alternating rounds (default: 1)
+    --games <N>             HybridMcts self-play games per round (default: 4000)
+    --sims-per-step <N>     Deterministic HybridMcts simulations per decision step (default: 128)
+    --budget-ms <MS>        Per-step wall safety cap in ms (default: 5000)
+    --lambda <F>            Reverse TD(lambda) mixing parameter (default: 0.75)
+    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.30)
+    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.25)
+    --explore-eps <P>       Root exploration probability (default: 0.05)
+    --value-epochs <N>      Value fine-tuning epochs per round (default: 3)
+    --value-batch-size <N>  Value minibatch size (default: 256)
+    --value-lr-start <F>    Initial value fine-tuning LR (default: 1.5e-4)
+    --value-lr-end <F>      Final cosine value LR (default: 3e-5)
+    --policy-epochs <N>     Policy re-distillation epochs per round (default: 6)
+    --policy-batch-size <N> Policy minibatch size (default: 512)
+    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 1e-3)
+    --policy-lr-end <F>     Final cosine policy LR (default: 5e-5)
+    --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
+    --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
+    --threads <N>           CPU threads for self-play and parallel SGD, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20270301)
+    --out-value <FILE>      Output fine-tuned .axv2 checkpoint path
+    --out-policy <FILE>     Output fine-tuned .pxv2 checkpoint path
+    --metrics-out <FILE>    Optional JSONL metrics log path
 
   icexiv-craft-rl val-ood-v2-afterstate [options]
     Evaluate a v2-afterstate .axv2 checkpoint (plus optional .pxv2 policy for hybrid-mcts)
@@ -1218,6 +1251,16 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -1240,7 +1283,7 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     println!(
-        "train-v2-afterstate: feat={} ({}d) h2={} act={} rounds={} warmup={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} wd={:.1e} lam={:.2}->{:.2} out={}",
+        "train-v2-afterstate: feat={} ({}d) h2={} act={} rounds={} warmup={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} wd={:.1e} lam={:.2}->{:.2} boost=(4c:{:.0}%,lv50:{:.0}%) out={}",
         cfg.feature_version.name(),
         cfg.feature_version.feature_dim(),
         cfg.h2_dim,
@@ -1257,14 +1300,18 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
         cfg.weight_decay,
         cfg.lambda_start,
         cfg.lambda_end,
+        cfg.curriculum_boost.b4_no_robust_boost * 100.0,
+        cfg.curriculum_boost.lv50_64_no_manip_boost * 100.0,
         cfg.output_path.display(),
     );
     let summary = run_avi_train(&cfg)?;
     println!(
-        "train-v2-afterstate done -> {} | episodes={} | sgd_steps={} | wall={:.2}s",
+        "train-v2-afterstate done -> {} | episodes={} | sgd_steps={} | selfplay={:.2}s | sgd={:.2}s | wall={:.2}s",
         cfg.output_path.display(),
         summary.total_episodes,
         summary.total_sgd_steps,
+        summary.selfplay_secs,
+        summary.sgd_secs,
         summary.wall_secs,
     );
     Ok(())
@@ -1335,6 +1382,16 @@ fn run_distill_pi_v2_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -1370,6 +1427,171 @@ fn run_distill_pi_v2_cmd(args: &[String]) -> Result<(), String> {
         summary.two_ply_samples,
         summary.sampling_secs,
         summary.train_secs,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
+fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = ExitHybridConfig::default();
+    let mut has_value_model = false;
+    let mut has_policy_model = false;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value-model" | "--weights" => {
+                cfg.value_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_value_model = true;
+            }
+            "--policy-model" | "--policy" => {
+                cfg.policy_model_path = PathBuf::from(next_val(args, &mut i, key)?);
+                has_policy_model = true;
+            }
+            "--rounds" => {
+                cfg.rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--games" | "--episodes" => {
+                cfg.games_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims-per-step" | "--sims" => {
+                cfg.sims_per_step = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--budget-ms" => {
+                cfg.budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda" => {
+                cfg.lambda = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--c-scale" => {
+                cfg.c_scale = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--visit-blend" => {
+                cfg.visit_blend = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--explore-eps" => {
+                cfg.explore_eps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-epochs" => {
+                cfg.value_epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-batch-size" => {
+                cfg.value_batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-lr-start" => {
+                cfg.value_lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-lr-end" => {
+                cfg.value_lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--value-weight-decay" => {
+                cfg.value_weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-epochs" => {
+                cfg.policy_epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-batch-size" => {
+                cfg.policy_batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-lr-start" => {
+                cfg.policy_lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-lr-end" => {
+                cfg.policy_lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-weight-decay" => {
+                cfg.policy_weight_decay = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-b4-no-robust" => {
+                cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--boost-lv50-64-no-manip" => {
+                cfg.curriculum_boost.lv50_64_no_manip_boost = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-value" => cfg.out_value_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--out-policy" => cfg.out_policy_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics-out" | "--metrics" => {
+                cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            other => return Err(format!("unknown exit-v2-hybrid argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_value_model {
+        return Err("exit-v2-hybrid requires --value-model <FILE.axv2>".to_string());
+    }
+    if !has_policy_model {
+        return Err("exit-v2-hybrid requires --policy-model <FILE.pxv2>".to_string());
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    let summary = run_exit_v2_hybrid(&cfg)?;
+    println!(
+        "exit-v2-hybrid done -> V={} Pi={} | games={} | val_samples={} | pi_samples={} | wall={:.2}s",
+        cfg.out_value_path.display(),
+        cfg.out_policy_path.display(),
+        summary.total_games,
+        summary.total_value_samples,
+        summary.total_policy_samples,
         summary.wall_secs,
     );
     Ok(())
@@ -1553,6 +1775,7 @@ fn main() {
         "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
         "train-v2-afterstate" => run_train_v2_afterstate_cmd(&args[1..]),
         "distill-pi-v2" => run_distill_pi_v2_cmd(&args[1..]),
+        "exit-v2-hybrid" => run_exit_v2_hybrid_cmd(&args[1..]),
         "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
         "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
         "-h" | "--help" => {

@@ -9,6 +9,7 @@ pub mod curriculum_v1;
 pub mod distill_pi_v2;
 pub mod env;
 pub mod eval;
+pub mod exit_v2_hybrid;
 pub mod features;
 pub mod manifest;
 pub mod metrics;

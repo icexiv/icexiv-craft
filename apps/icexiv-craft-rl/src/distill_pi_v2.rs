@@ -24,16 +24,16 @@ use craft_rl::{
     AfterstateNnue, AfterstateStaticContext, PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM,
     PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, action_index, apply_zero_step_free_action,
     eval_action_1ply_with_max_steps, eval_action_2ply_with_max_steps,
-    eval_state_1ply_best_with_max_steps, filter_legal_actions_into, is_zero_step_free_action,
-    speed_pref_to_lambda,
+    eval_state_1ply_best_with_max_steps, features_v2_blocks, filter_legal_actions_into,
+    is_zero_step_free_action, speed_pref_to_lambda,
 };
 use craft_sim::{EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::curriculum_v1::{
-    CurriculumTaskV1, is_spec_bench56_holdout, is_spec_val_ood_v1_reserved,
-    sample_curriculum_v1_task,
+    CurriculumBoostConfig, CurriculumTaskV1, is_spec_bench56_holdout, is_spec_val_ood_v1_reserved,
+    sample_curriculum_v1_task_with_boost,
 };
 use crate::rng::FastRng;
 use crate::universal::perturb_conditions_dirichlet;
@@ -56,6 +56,8 @@ pub struct DistillPiV2Config {
     pub contested_prob: f32,
     pub random_start_prob: f32,
     pub perturb_prob: f32,
+    #[serde(default)]
+    pub curriculum_boost: CurriculumBoostConfig,
     pub num_threads: usize,
     pub seed: u64,
     pub init_policy: Option<PathBuf>,
@@ -81,6 +83,7 @@ impl Default for DistillPiV2Config {
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
+            curriculum_boost: CurriculumBoostConfig::default(),
             num_threads: 8,
             seed: 2027_0101,
             init_policy: None,
@@ -298,12 +301,12 @@ fn sample_distill_task(
     cfg: &DistillPiV2Config,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
-    let mut t1 = sample_curriculum_v1_task(rng);
+    let mut t1 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
     maybe_perturb_task(&mut t1, cfg.perturb_prob, rng);
     if rng.next_f32() >= cfg.contested_prob {
         return t1;
     }
-    let mut t2 = sample_curriculum_v1_task(rng);
+    let mut t2 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
     maybe_perturb_task(&mut t2, cfg.perturb_prob, rng);
 
     let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
@@ -596,7 +599,22 @@ pub fn run_distill_pi_v2(cfg: &DistillPiV2Config) -> Result<DistillPiV2Summary, 
     let t0 = Instant::now();
     let teacher = AfterstateNnue::load_from_file(&cfg.value_model_path)?;
     let mut model = if let Some(init_path) = cfg.init_policy.as_deref() {
-        PiTiny::load_from_file(init_path)?
+        let src = PiTiny::load_from_file(init_path)?;
+        if src.effective_feature_blocks() == features_v2_blocks() {
+            src
+        } else {
+            let mut dst = PiTiny::new_random(cfg.seed);
+            let rep = dst.warm_start_from_named_blocks(&src);
+            println!(
+                "[distill-pi-v2 warm-start] migrated {} -> copied_dims={} zero_init_dims={} copied_blocks={} zero_init_blocks={}",
+                init_path.display(),
+                rep.copied_dims,
+                rep.zero_init_dims,
+                rep.copied_blocks.len(),
+                rep.zero_init_blocks.len(),
+            );
+            dst
+        }
     } else {
         PiTiny::new_random(cfg.seed)
     };

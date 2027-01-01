@@ -2297,6 +2297,228 @@ pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     task
 }
 
+/// Configurable targeted reinforcement for Phase-0 weak regimes, preserving the ~13.2%
+/// authentic 11-state `Robust` share, `Lv90` expert coverage, and strict 0-leakage guarantees
+/// against `BENCH56` (71 recipe IDs / 63 4-tuples) and `val_ood_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurriculumBoostConfig {
+    /// Additional target share routed to Lv100 Bucket-4 non-Robust hard-threshold experts
+    /// (`4c_B4_NoRobust`), drawn exclusively from the non-protected general pool.
+    /// Default `0.05` (`+5.0 pp`, lifting `4c_B4_NoRobust` from ~10.8% to ~15.8%).
+    pub b4_no_robust_boost: f32,
+    /// Additional target share routed to `Lv50–64` no-Manipulation boundary crafts,
+    /// drawn exclusively from the non-protected general pool.
+    /// Default `0.03` (`+3.0 pp`, lifting `Lv50–64 NoManip` from ~11.5% to ~14.5%).
+    pub lv50_64_no_manip_boost: f32,
+}
+
+impl Default for CurriculumBoostConfig {
+    fn default() -> Self {
+        Self {
+            b4_no_robust_boost: 0.05,
+            lv50_64_no_manip_boost: 0.03,
+        }
+    }
+}
+
+impl CurriculumBoostConfig {
+    /// Disable all targeted boosts (bit-identical to baseline `sample_curriculum_v1_task`).
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            b4_no_robust_boost: 0.0,
+            lv50_64_no_manip_boost: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.b4_no_robust_boost <= 1e-6 && self.lv50_64_no_manip_boost <= 1e-6
+    }
+}
+
+/// Returns `true` when `t` matches the Bucket-4 non-Robust hard-threshold expert profile
+/// (`4c_B4_NoRobust`: `is_bucket4_hard_expert_task(t)` and `p_Robust == 0`).
+#[inline]
+pub fn is_b4_no_robust_hard_expert_task(t: &CurriculumTaskV1) -> bool {
+    is_bucket4_hard_expert_task(t) && t.spec.conditions.prob_of(CraftCondition::Robust) <= 1e-6
+}
+
+/// Returns `true` when `t` is a `Lv50–64` no-Manipulation boundary craft.
+#[inline]
+pub fn is_lv50_64_no_manip_task(t: &CurriculumTaskV1) -> bool {
+    t.level_tier == LevelTier::Lv50To64
+        && (50..=64).contains(&t.spec.job_level)
+        && !t.spec.manipulation_unlocked
+}
+
+/// Dedicated Wing-B procedural sampler strictly generating `4c_B4_NoRobust` Lv100 hard-threshold
+/// experts (zero `Robust`, diverse non-Robust flags + Dirichlet perturbations, zero leakage).
+fn sample_wing_b_bucket4_no_robust_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
+    const B4_DURS: [u16; 6] = [50, 55, 60, 65, 70, 80];
+    let max_durability = B4_DURS[rng.gen_usize(B4_DURS.len())];
+    let job_level = 100u8;
+    let recipe_level = rng.gen_range_i32(680, 785) as u16;
+    let base_progress = rng.gen_range_i32(230, 410) as u32;
+    let base_quality = rng.gen_range_i32(250, 470) as u32;
+    let max_cp = if rng.next_f32() < 0.38 {
+        rng.gen_range_i32(580, 680) as u16
+    } else {
+        rng.gen_range_i32(680, 840) as u16
+    };
+
+    let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.75, 1.35);
+    let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.75, 1.25);
+    let tilde_p0 = rng.gen_range_f32(18.0, 42.0) * dur_scale.sqrt();
+    let tilde_q0 = rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35);
+
+    let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 16);
+    let raw_max_progress =
+        ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 6);
+    let max_progress =
+        sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
+
+    let mechanics = MechanicTags {
+        ssh_charges: 0,
+        material_miracle_charges: 0,
+        final_appraisal_scenario: false,
+        trained_eye_eligible: false,
+        splendorous_good_bonus: rng.next_f32() < 0.45,
+        specialist: rng.next_f32() < 0.45,
+    };
+
+    let base = if rng.next_f32() < 0.72 {
+        let (_, f) =
+            EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
+        ConditionWeights::from_conditions_flag(f & !(1 << 10))
+    } else {
+        const POOL: [CraftCondition; 7] = [
+            CraftCondition::Good,
+            CraftCondition::Centered,
+            CraftCondition::Sturdy,
+            CraftCondition::Pliant,
+            CraftCondition::Malleable,
+            CraftCondition::Primed,
+            CraftCondition::GoodOmen,
+        ];
+        let mut idxs = [0usize, 1, 2, 3, 4, 5, 6];
+        rng.shuffle(&mut idxs);
+        let k = 2 + rng.gen_usize(6);
+        let mut entries = Vec::with_capacity(k + 1);
+        entries.push((CraftCondition::Normal, rng.gen_range_f32(0.14, 0.38)));
+        for &idx in &idxs[..k] {
+            entries.push((POOL[idx], rng.gen_range_f32(0.06, 0.26)));
+        }
+        ConditionWeights::from_entries(entries)
+    };
+    let conditions = if rng.next_f32() < 0.72 {
+        perturb_conditions_dirichlet(&base, rng.gen_range_f32(4.0, 28.0), 0.08, rng)
+    } else {
+        base
+    };
+    let quality_tiers = [max_quality, max_quality, max_quality];
+    let utility_weights = UtilityWeights::hard_threshold();
+
+    let spec = ExpertRecipeSpec {
+        name_cn: format!("课程v1无强韧高难4c(Lv100,D{max_durability},CP{max_cp})"),
+        recipe_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert: true,
+        is_collectable: false,
+        manipulation_unlocked: true,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality: Some(max_quality),
+        recipe_job_level: job_level,
+        stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
+
+    CurriculumTaskV1 {
+        spec,
+        quality_tiers,
+        utility_weights,
+        step_cost_u: sample_step_cost_u(rng),
+        horizon_limit: None,
+        mechanics,
+        wing: CurriculumWing::WingBSynthetic,
+        level_tier: LevelTier::Lv91To100,
+        utility_corner: UtilityCorner::HardThreshold,
+    }
+}
+
+/// Dedicated sampler for `Lv50–64` no-Manipulation boundary crafts (45% Wing A real EXD,
+/// 55% Wing B procedural covering Lv50–53 no-MM/Precise, Lv54–61 no-Careful, Lv62–64 no-Manip).
+fn sample_lv50_64_no_manip_task(rng: &mut FastRng) -> CurriculumTaskV1 {
+    let task = if rng.next_f32() < 0.45 {
+        sample_wing_a_task(LevelTier::Lv50To64, rng)
+            .unwrap_or_else(|| sample_wing_b_task(LevelTier::Lv50To64, rng))
+    } else {
+        sample_wing_b_task(LevelTier::Lv50To64, rng)
+    };
+    debug_assert!(is_lv50_64_no_manip_task(&task));
+    debug_assert!(!is_spec_bench56_holdout(&task.spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&task.spec));
+    task
+}
+
+/// Sample one zero-leakage `curriculum_v1` task with optional targeted boosts for
+/// `4c_B4_NoRobust` and `Lv50–64` no-Manipulation boundary crafts.
+///
+/// Reallocates boost probability exclusively from the non-protected general pool so the
+/// authentic ~13.2% 11-state `Robust` share and `Lv90` expert coverage remain strictly intact.
+pub fn sample_curriculum_v1_task_with_boost(
+    rng: &mut FastRng,
+    boost: &CurriculumBoostConfig,
+) -> CurriculumTaskV1 {
+    let task = sample_curriculum_v1_task(rng);
+    if boost.is_zero() {
+        return task;
+    }
+
+    // Protected regimes that must never be diluted by boosts:
+    // - authentic 11-state Robust (~13.2%)
+    // - Lv90 recipes (~8% incl. ~6% Lv90 experts)
+    // - existing 4c_B4_NoRobust (~10.8%)
+    // - existing Lv50-64 (~11.5%)
+    let is_protected = task.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6
+        || task.spec.job_level == 90
+        || is_b4_no_robust_hard_expert_task(&task)
+        || is_lv50_64_no_manip_task(&task);
+    if is_protected {
+        return task;
+    }
+
+    // Unprotected pool accounts for ~56.5% of baseline draws; rescale conditional trigger probs
+    // so overall additive lift matches `b4_no_robust_boost` and `lv50_64_no_manip_boost`.
+    const UNPROTECTED_POOL_SHARE: f32 = 0.565;
+    let p_b4 = (boost.b4_no_robust_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.45);
+    let p_lv50 = (boost.lv50_64_no_manip_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.45);
+    let roll = rng.next_f32();
+    if roll < p_b4 {
+        sample_wing_b_bucket4_no_robust_hard_expert(rng)
+    } else if roll < p_b4 + p_lv50 {
+        sample_lv50_64_no_manip_task(rng)
+    } else {
+        task
+    }
+}
+
 /// Helper for deterministic batch sampling of `n` curriculum tasks.
 pub fn sample_curriculum_v1_batch(n: usize, seed: u64) -> Vec<CurriculumTaskV1> {
     let mut rng = FastRng::new(seed);
@@ -2794,5 +3016,71 @@ mod tests {
             (lt_ratio - 0.50).abs() < 0.04,
             "Q_3 < Q_max ratio = {lt_ratio}"
         );
+    }
+
+    #[test]
+    fn curriculum_v1_boosted_sampling_lifts_weak_regimes_with_zero_leakage() {
+        let boost = CurriculumBoostConfig::default();
+        assert!((boost.b4_no_robust_boost - 0.05).abs() < 1e-6);
+        assert!((boost.lv50_64_no_manip_boost - 0.03).abs() < 1e-6);
+
+        let mut rng = FastRng::new(0xB005_7C00_2027_0001);
+        let total = 20_000usize;
+        let mut b4_no_rob = 0usize;
+        let mut lv50_64_no_manip = 0usize;
+        let mut total_rob = 0usize;
+        let mut lv90_exp = 0usize;
+
+        for _ in 0..total {
+            let t = sample_curriculum_v1_task_with_boost(&mut rng, &boost);
+            assert!(!is_spec_bench56_holdout(&t.spec));
+            assert!(!is_spec_val_ood_v1_reserved(&t.spec));
+            if is_b4_no_robust_hard_expert_task(&t) {
+                b4_no_rob += 1;
+            }
+            if is_lv50_64_no_manip_task(&t) {
+                lv50_64_no_manip += 1;
+            }
+            if t.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6 {
+                total_rob += 1;
+            }
+            if is_lv90_expert_task(&t) {
+                lv90_exp += 1;
+            }
+        }
+
+        let f = |c: usize| c as f64 / total as f64;
+        assert!(
+            f(b4_no_rob) >= 0.145,
+            "expected boosted 4c_B4_NoRobust >= 14.5%, got {:.2}%",
+            f(b4_no_rob) * 100.0
+        );
+        assert!(
+            f(lv50_64_no_manip) >= 0.135,
+            "expected boosted Lv50-64 NoManip >= 13.5%, got {:.2}%",
+            f(lv50_64_no_manip) * 100.0
+        );
+        assert!(
+            (0.120..=0.145).contains(&f(total_rob)),
+            "expected preserved 11-state Robust share in [12.0%, 14.5%], got {:.2}%",
+            f(total_rob) * 100.0
+        );
+        assert!(
+            (0.052..=0.070).contains(&f(lv90_exp)),
+            "expected preserved Lv90 expert share in [5.2%, 7.0%], got {:.2}%",
+            f(lv90_exp) * 100.0
+        );
+
+        // Zero-boost mode must remain bit-identical to baseline `sample_curriculum_v1_task`
+        let mut r1 = FastRng::new(42);
+        let mut r2 = FastRng::new(42);
+        for _ in 0..32 {
+            let a = sample_curriculum_v1_task(&mut r1);
+            let b = sample_curriculum_v1_task_with_boost(&mut r2, &CurriculumBoostConfig::none());
+            assert_eq!(a.spec.name_cn, b.spec.name_cn);
+            assert_eq!(a.spec.max_progress, b.spec.max_progress);
+            assert_eq!(a.spec.max_quality, b.spec.max_quality);
+            assert_eq!(a.spec.max_cp, b.spec.max_cp);
+        }
     }
 }

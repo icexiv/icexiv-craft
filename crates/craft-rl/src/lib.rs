@@ -23,9 +23,9 @@ pub mod solver;
 pub use afterstate_search::{
     AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
     AfterstateSolver, BROKEN_TERMINAL_PENALTY_SECONDS, DEFAULT_SEARCH_MAX_STEPS,
-    HARD_THRESHOLD_COMPLETION_EPS, ValuePair, eval_action_1ply, eval_action_1ply_with_max_steps,
-    eval_action_2ply_with_max_steps, eval_afterstate_nnue, eval_state_1ply_best,
-    eval_state_1ply_best_with_max_steps, filter_legal_actions_into,
+    HARD_THRESHOLD_COMPLETION_EPS, HybridRootActionStats, ValuePair, eval_action_1ply,
+    eval_action_1ply_with_max_steps, eval_action_2ply_with_max_steps, eval_afterstate_nnue,
+    eval_state_1ply_best, eval_state_1ply_best_with_max_steps, filter_legal_actions_into,
     hard_threshold_required_quality, has_safe_durability_recovery, is_dominated_rl_action,
     is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
 };
@@ -46,16 +46,17 @@ pub use features_v2_afterstate::{
 };
 pub use nnue_v2::{
     AXV2_FORMAT_VERSION, AXV2_FORMAT_VERSION_V21, AXV2_MAGIC, AfterstateActivation, AfterstateNnue,
-    AfterstateNnueGrads, AfterstateValue, Axv2Metadata, ForwardCache, INITIAL_SECONDS_BIAS,
-    LEAKY_RELU_ALPHA, NNUE_FP32_BYTES, NNUE_FP32_BYTES_V21, NNUE_H1_DIM, NNUE_H2_DIM,
-    NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_IN_DIM, NNUE_IN_DIM_V21, NNUE_MAX_H2_DIM, NNUE_MIN_SECONDS,
-    NNUE_OUT_DIM, NNUE_PARAM_COUNT, NNUE_PARAM_COUNT_V21, NNUE_SECONDS_SCALE,
-    PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc, nnue_param_count,
+    AfterstateNnueGrads, AfterstateValue, Axv2Metadata, FeatureBlockDesc, ForwardCache,
+    INITIAL_SECONDS_BIAS, LEAKY_RELU_ALPHA, NNUE_FP32_BYTES, NNUE_FP32_BYTES_V21, NNUE_H1_DIM,
+    NNUE_H2_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_IN_DIM, NNUE_IN_DIM_V21, NNUE_MAX_H2_DIM,
+    NNUE_MIN_SECONDS, NNUE_OUT_DIM, NNUE_PARAM_COUNT, NNUE_PARAM_COUNT_V21, NNUE_SECONDS_SCALE,
+    PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc, WarmStartReport, afterstate_feature_blocks,
+    nnue_param_count, warm_start_w1_by_named_blocks,
 };
 pub use policy_v2_tiny::{
     PI_TINY_FP32_BYTES, PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_LEAKY_ALPHA,
     PI_TINY_OUT_DIM, PI_TINY_PARAM_COUNT, PXV2_FORMAT_VERSION, PXV2_MAGIC, PiTiny,
-    PiTinyForwardCache, PiTinyGrads, PiTinyStaticAcc, Pxv2Metadata,
+    PiTinyForwardCache, PiTinyGrads, PiTinyStaticAcc, Pxv2Metadata, features_v2_blocks,
 };
 
 pub use finish_oracle::{

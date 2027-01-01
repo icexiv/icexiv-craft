@@ -17,8 +17,8 @@ use craft_rl::features_v2::StaticFeatureContextV2;
 use craft_rl::simd_ops::detected_simd_isa;
 use craft_rl::{
     AfterstateNnue, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
-    AfterstateStaticContext, AfterstateV2, NextOrbMode, PiTiny, apply_zero_step_free_action,
-    encode_afterstate_dynamic_versioned, is_zero_step_free_action,
+    AfterstateStaticContext, AfterstateV2, AnyIcxvCheckpoint, ICXV_MAGIC, NextOrbMode, PiTiny,
+    apply_zero_step_free_action, encode_afterstate_dynamic_versioned, is_zero_step_free_action,
 };
 use craft_sim::{ExpertAction, ExpertSim, ExpertState};
 use rayon::prelude::*;
@@ -47,6 +47,8 @@ pub struct ValOodV2AfterstateConfig {
     pub hybrid_fpu_reduction: f32,
     pub hybrid_root_1ply_blend: f32,
     pub hybrid_max_mix: f32,
+    pub enable_tree_reuse: bool,
+    pub enable_adaptive_time: bool,
     pub num_threads: usize,
     /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
     pub max_episodes: Option<usize>,
@@ -69,6 +71,8 @@ impl Default for ValOodV2AfterstateConfig {
             hybrid_fpu_reduction: def.hybrid_fpu_reduction,
             hybrid_root_1ply_blend: def.hybrid_root_1ply_blend,
             hybrid_max_mix: def.hybrid_max_mix,
+            enable_tree_reuse: def.enable_tree_reuse,
+            enable_adaptive_time: def.enable_adaptive_time,
             num_threads: 1,
             max_episodes: None,
             bucket_filter: None,
@@ -83,6 +87,8 @@ struct CaseEvalResult {
     expanded_nodes_total: u64,
     leaves_total: u64,
     search_elapsed_us: u64,
+    tree_reuse_hits: u64,
+    reused_visits_total: u64,
 }
 
 fn sample_env_step(
@@ -137,6 +143,7 @@ fn eval_single_case(
 
     let mut state = ExpertState::initial(&spec);
     let mut rng = FastRng::new(case.episode_seed);
+    solver.reset_search_cache();
 
     let mut preds_u = Vec::with_capacity(40);
     let mut preds_s = Vec::with_capacity(40);
@@ -157,6 +164,8 @@ fn eval_single_case(
     let mut search_steps = 0u64;
     let mut search_elapsed_us = 0u64;
     let mut solve_elapsed_us = 0u64;
+    let mut tree_reuse_hits = 0u64;
+    let mut reused_visits_total = 0u64;
     let mut step50_steps = 0usize;
     let mut step50_observe_steps = 0usize;
     let mut step50_careful_obs_steps = 0usize;
@@ -192,6 +201,8 @@ fn eval_single_case(
             hybrid_fpu_reduction: cfg.hybrid_fpu_reduction,
             hybrid_root_1ply_blend: cfg.hybrid_root_1ply_blend,
             hybrid_max_mix: cfg.hybrid_max_mix,
+            enable_tree_reuse: cfg.enable_tree_reuse,
+            enable_adaptive_time: cfg.enable_adaptive_time,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
             horizon_rem: rem_h,
             max_steps: state
@@ -215,6 +226,10 @@ fn eval_single_case(
         if !out.in_deterministic_kill_zone && out.sims > 1 {
             search_steps += 1;
             search_elapsed_us += out.elapsed_us;
+            if out.tree_reused {
+                tree_reuse_hits += 1;
+                reused_visits_total += u64::from(out.reused_visits);
+            }
         }
         let pred_u = if out.v_craft.is_finite() {
             out.v_craft.clamp(0.0, 1.0)
@@ -318,22 +333,62 @@ fn eval_single_case(
         expanded_nodes_total,
         leaves_total: leaf_evals_total,
         search_elapsed_us,
+        tree_reuse_hits,
+        reused_visits_total,
     }
 }
 
-/// Evaluate an `.axv2` checkpoint (plus optional `.pxv2` policy for `HybridMcts`) on the frozen
+/// Load `(AfterstateNnue, Option<PiTiny>)` transparently from either a unified `ICXV abi=2`
+/// `.icxv` single file or an `.axv2` + optional `.pxv2` pair.
+fn load_v2_weights_and_policy(
+    weights_path: &Path,
+    policy_override: Option<&Path>,
+) -> Result<(AfterstateNnue, Option<PiTiny>, &'static str), String> {
+    let raw =
+        std::fs::read(weights_path).map_err(|e| format!("read {}: {e}", weights_path.display()))?;
+    if raw.len() >= 4 && raw[0..4] == ICXV_MAGIC {
+        let AnyIcxvCheckpoint::V2(ckpt) =
+            AnyIcxvCheckpoint::from_bytes(&raw).map_err(|e| e.to_string())?
+        else {
+            return Err(format!(
+                "{} is ICXV abi=1; val-ood-v2-afterstate requires ICXV abi=2 or .axv2",
+                weights_path.display()
+            ));
+        };
+        let policy = match policy_override {
+            Some(pp) => Some(PiTiny::load_from_file(pp)?),
+            None => ckpt.policy_model,
+        };
+        let tag = match ckpt.header.weight_dtype {
+            craft_rl::WeightDtype::Fp16 => "ICXV-abi2-FP16->FP32",
+            _ => "ICXV-abi2-FP32",
+        };
+        Ok((ckpt.value_model, policy, tag))
+    } else {
+        let model = AfterstateNnue::from_bytes(&raw)?;
+        let policy = match policy_override {
+            Some(pp) => Some(PiTiny::load_from_file(pp)?),
+            None => None,
+        };
+        Ok((model, policy, "AXV2+PXV2-FP32"))
+    }
+}
+
+/// Evaluate an `.axv2` (+ `.pxv2`) or unified `ICXV abi=2` `.icxv` checkpoint on the frozen
 /// 530-episode `val_ood_v1` suite.
 pub fn run_val_ood_v2_afterstate(
     weights_path: &Path,
     cfg: &ValOodV2AfterstateConfig,
 ) -> Result<ValOodReport, String> {
-    let model = Arc::new(AfterstateNnue::load_from_file(weights_path)?);
-    let policy = match cfg.policy_path.as_deref() {
-        Some(pp) => Some(Arc::new(PiTiny::load_from_file(pp)?)),
+    let (raw_model, raw_policy, fmt_tag) =
+        load_v2_weights_and_policy(weights_path, cfg.policy_path.as_deref())?;
+    let model = Arc::new(raw_model);
+    let policy = match raw_policy {
+        Some(pi) => Some(Arc::new(pi)),
         None => {
             if cfg.search_mode == AfterstateSearchMode::HybridMcts {
                 return Err(
-                    "val-ood-v2-afterstate with --search hybrid-mcts requires --policy <FILE.pxv2>"
+                    "val-ood-v2-afterstate with --search hybrid-mcts requires ICXV abi=2 with policy or --policy <FILE.pxv2>"
                         .to_string(),
                 );
             }
@@ -341,11 +396,11 @@ pub fn run_val_ood_v2_afterstate(
         }
     };
 
-    if let Some(pi) = policy.as_deref() {
+    if let Some(_pi) = policy.as_deref() {
         let total_kib =
             (model.instance_fp32_weight_bytes() + PiTiny::fp32_weight_bytes()) as f64 / 1024.0;
         println!(
-            "[val-ood-v2-afterstate] loaded V_as: feat={} ({}d) {}->256->{}->32->2 ({:.1} KiB) act={} | PiTiny: 256->96->48->38 ({:.1} KiB) | total={:.1} KiB FP32 | SIMD={:?}",
+            "[val-ood-v2-afterstate] loaded ({fmt_tag}) V_as: feat={} ({}d) {}->256->{}->32->2 ({:.1} KiB) act={} | PiTiny: 256->96->48->38 ({:.1} KiB) | total={:.1} KiB FP32 | reuse={} atm={} | SIMD={:?}",
             model.feature_version.name(),
             model.in_dim,
             model.in_dim,
@@ -354,12 +409,13 @@ pub fn run_val_ood_v2_afterstate(
             model.activation.name(),
             PiTiny::fp32_weight_bytes() as f64 / 1024.0,
             total_kib,
+            cfg.enable_tree_reuse,
+            cfg.enable_adaptive_time,
             detected_simd_isa(),
         );
-        let _ = pi;
     } else {
         println!(
-            "[val-ood-v2-afterstate] loaded model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={} | SIMD={:?}",
+            "[val-ood-v2-afterstate] loaded ({fmt_tag}) model: feat={} ({}d) shape={}->256->{}->32->2 ({} params, {:.1} KiB) act={} | SIMD={:?}",
             model.feature_version.name(),
             model.in_dim,
             model.in_dim,
@@ -419,6 +475,8 @@ pub fn run_val_ood_v2_afterstate(
     let total_expanded: u64 = results.iter().map(|r| r.expanded_nodes_total).sum();
     let total_leaves: u64 = results.iter().map(|r| r.leaves_total).sum();
     let total_search_us: u64 = results.iter().map(|r| r.search_elapsed_us).sum();
+    let total_reuse_hits: u64 = results.iter().map(|r| r.tree_reuse_hits).sum();
+    let total_reused_visits: u64 = results.iter().map(|r| r.reused_visits_total).sum();
 
     if total_search_steps > 0 {
         let search_s = (total_search_us as f64 / 1_000_000.0).max(1e-9);
@@ -426,8 +484,14 @@ pub fn run_val_ood_v2_afterstate(
         let sims_per_step = total_sims as f64 / total_search_steps as f64;
         let nodes_per_step = total_expanded as f64 / total_search_steps as f64;
         let leaves_per_step = total_leaves as f64 / total_search_steps as f64;
+        let reuse_pct = (total_reuse_hits as f64 / total_search_steps as f64) * 100.0;
+        let avg_reused_v = if total_reuse_hits > 0 {
+            total_reused_visits as f64 / total_reuse_hits as f64
+        } else {
+            0.0
+        };
         println!(
-            "[val-ood-v2-afterstate] search throughput ({}, {}ms budget, {} search steps): {:.0} sims/s | {:.1} sims/step | {:.1} expanded_nodes/step | {:.1} leaves/step | Peak RSS={:.2} MiB",
+            "[val-ood-v2-afterstate] search throughput ({}, {}ms budget, {} search steps): {:.0} sims/s | {:.1} sims/step | {:.1} expanded_nodes/step | {:.1} leaves/step | reuse={:.1}% (avg {:.0} warm visits) | Peak RSS={:.2} MiB",
             cfg.search_mode.name(),
             cfg.budget_ms,
             total_search_steps,
@@ -435,6 +499,8 @@ pub fn run_val_ood_v2_afterstate(
             sims_per_step,
             nodes_per_step,
             leaves_per_step,
+            reuse_pct,
+            avg_reused_v,
             read_peak_rss_mib(),
         );
     }

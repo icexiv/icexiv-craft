@@ -11,6 +11,7 @@ pub mod features_v1;
 pub mod features_v2;
 pub mod features_v2_afterstate;
 pub mod finish_oracle;
+pub mod hybrid_v2;
 pub mod icxv;
 pub mod manifest;
 pub mod model_v1;
@@ -63,6 +64,14 @@ pub use finish_oracle::{
     FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
     is_low_margin_for_finish, with_tls_finish_oracle,
 };
+pub use hybrid_v2::{
+    DEFAULT_HYBRID_DUALBOX_SAVE_RATIO, DEFAULT_HYBRID_DUALBOX_TAU, HYBRID_CHAIN_BELLMAN_MARGIN,
+    HybridDualBoxCalibKey, HybridDualBoxPool, HybridDualBoxSolveOutput, HybridDutyAction,
+    HybridV2Model, RlModelHandle, afterstate_output_to_expert_output,
+    clone_spec_with_hybrid_duty_charges, clone_state_with_hybrid_duty_charges,
+    decide_hybrid_dual_slot_choice, estimate_recipe_hybrid_zero_shot,
+    estimate_recipe_zero_shot_handle,
+};
 
 pub use craft_sim::{
     UtilityWeights, effective_target_quality, ff14_hq_prob, terminal_winrate,
@@ -75,16 +84,18 @@ pub use features_v1::{
     encode_features_v1_state as encode_icxv_features_v1_state,
 };
 pub use icxv::{
-    BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry, FeatureSchema,
-    FilmParams, FilmSpec, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1,
+    AnyIcxvCheckpoint, BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry,
+    FeatureSchema, FilmParams, FilmSpec, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform,
+    HybridSearchDefaults, HybridSpecV2, ICXV_ABI_VERSION_V1, ICXV_ABI_VERSION_V2,
     ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM,
     ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, ICXV_MAGIC, ICXV_MAX_BLOCKS, ICXV_MAX_FILM_HIDDEN,
-    ICXV_MAX_KNOWN_FEATURE_GROUP_ID, ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader,
-    IcxvWeights, LayerNormParams, LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
-    TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_METADATA_JSON,
-    WeightDtype, canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
+    ICXV_MAX_KNOWN_FEATURE_GROUP_ID, ICXV_TRAILER_SIZE, ICXV_V2_FLAG_HAS_POLICY, IcxvCheckpoint,
+    IcxvCheckpointV2, IcxvError, IcxvHeader, IcxvHeaderV2, IcxvWeights, LayerNormParams,
+    LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE, TLV_TAG_FEATURE_SCHEMA,
+    TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_HYBRID_SPEC, TLV_TAG_METADATA_JSON, WeightDtype,
+    canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
     canonical_head_spec_v1, decode_f16_le_slice, decode_f32_le_slice, expected_tensor_bytes,
-    f16_to_f32, f32_to_f16,
+    expected_tensor_bytes_v2, f16_to_f32, f32_to_f16,
 };
 pub use manifest::{
     APP_MAX_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus, DEFAULT_CN_CDN_BASE,

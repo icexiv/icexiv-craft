@@ -3,7 +3,12 @@
 use std::env;
 use std::path::PathBuf;
 
-use craft_rl::{AfterstateActivation, AfterstateSearchMode, ExpertSolverEngine};
+use craft_rl::features_v2::StaticFeatureContextV2;
+use craft_rl::{
+    AfterstateActivation, AfterstateNnue, AfterstateSearchMode, AfterstateStaticContext,
+    AfterstateV2, AnyIcxvCheckpoint, ExpertSolverEngine, HybridSearchDefaults, IcxvCheckpointV2,
+    NextOrbMode, PiTiny, WeightDtype, encode_afterstate_dynamic_versioned,
+};
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
     ActorV1Config, ActorV1Oracle, BcTeacherConfig, ChancePuctConfig, PpoRolloutConfig,
@@ -256,10 +261,21 @@ fn print_usage() {
     --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.04)
     --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.25)
     --hybrid-max-mix <F>    HybridMcts decision-node max/mean backup mix in [0, 1] (default: 0.80)
+    --no-tree-reuse         Disable HybridMcts 2-hop Root Advancement tree reuse
+    --no-atm                Disable HybridMcts Zero-Debt Proportional ATM early stopping
     --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
     --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
     --buckets <LIST>        Optional comma-separated bucket filter substrings (e.g. 4a,4c)
     --out-json <FILE>       Optional ValOodReport JSON output path
+
+  icexiv-craft-rl export-icxv2 [options]
+    Pack Route 4 (V_as .axv2 + PiTiny .pxv2) into a single ICXV abi=2 .icxv checkpoint
+    (FP16 ~250 KiB on disk -> 491.5 KiB FP32 in RAM, SHA-256 + feature_blocks preserved).
+    --value <FILE>          AfterstateNnue .axv2 input path (required)
+    --policy <FILE>         Optional PiTiny .pxv2 input path (recommended for HybridMcts)
+    --dtype <fp16|fp32>     2D matrix storage dtype; 1D biases always FP32 (default: fp16)
+    --note <TEXT>           Optional JSON/text metadata note
+    --out <FILE>            Output .icxv file path (required)
 
   icexiv-craft-rl bench-v2-afterstate [options]
     Microbenchmark single-leaf NNUE (+ optional PiTiny) latency (us), B-Expectimax vs B-Deep
@@ -1663,6 +1679,8 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--no-tree-reuse" => cfg.enable_tree_reuse = false,
+            "--no-atm" => cfg.enable_adaptive_time = false,
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -1756,6 +1774,138 @@ fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
     run_bench_v2_afterstate(wp, policy_path.as_deref(), budget_ms, width)
 }
 
+fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
+    let mut value_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut dtype = WeightDtype::Fp16;
+    let mut note: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--value" | "--value-model" | "--weights" => {
+                value_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--policy" | "--policy-model" => {
+                policy_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--dtype" => {
+                dtype = match next_val(args, &mut i, key)?.to_ascii_lowercase().as_str() {
+                    "fp16" | "f16" => WeightDtype::Fp16,
+                    "fp32" | "f32" => WeightDtype::Fp32,
+                    other => return Err(format!("invalid --dtype `{other}` (expected fp16|fp32)")),
+                };
+            }
+            "--note" => note = Some(next_val(args, &mut i, key)?.to_string()),
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown export-icxv2 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let vp = value_path.ok_or_else(|| "export-icxv2 requires --value <FILE.axv2>".to_string())?;
+    let op = out_path.ok_or_else(|| "export-icxv2 requires --out <FILE.icxv>".to_string())?;
+
+    let v_model = AfterstateNnue::load_from_file(&vp)?;
+    let pi_model = match policy_path.as_deref() {
+        Some(pp) => Some(PiTiny::load_from_file(pp)?),
+        None => None,
+    };
+
+    let meta_json = serde_json::json!({
+        "format": "icxv",
+        "abi_version": 2,
+        "dtype": match dtype { WeightDtype::Fp16 => "fp16", _ => "fp32" },
+        "value_source": vp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        "policy_source": policy_path.as_deref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()),
+        "note": note.unwrap_or_default(),
+    })
+    .to_string();
+
+    let ckpt = IcxvCheckpointV2::from_models(
+        &v_model,
+        pi_model.as_ref(),
+        dtype,
+        HybridSearchDefaults::default(),
+        Some(meta_json),
+    )
+    .map_err(|e| e.to_string())?;
+    ckpt.save_to_file(&op)?;
+
+    // Strict read-back verification + FP16 numerical drift check
+    let raw = std::fs::read(&op).map_err(|e| format!("re-read {}: {e}", op.display()))?;
+    let AnyIcxvCheckpoint::V2(reloaded) =
+        AnyIcxvCheckpoint::from_bytes(&raw).map_err(|e| e.to_string())?
+    else {
+        return Err("exported file did not parse back as ICXV abi=2".to_string());
+    };
+    let sha_hex: String = reloaded.sha256.iter().map(|b| format!("{b:02x}")).collect();
+
+    let spec = craft_sim::damaged_waterway_component_preset(&craft_sim::CrafterProfile::default());
+    let st = craft_sim::ExpertState::initial(&spec);
+    let v_ctx = AfterstateStaticContext::new(
+        &spec,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        false,
+    );
+    let af = AfterstateV2 {
+        state: st,
+        next_orb_mode: NextOrbMode::FreshStatic,
+    };
+    let dyn_f =
+        encode_afterstate_dynamic_versioned(v_model.feature_version, &af, &spec, &v_ctx, None, 85);
+    let v0 = v_model.eval_sparse(&v_model.prepare_static(&v_ctx), &dyn_f);
+    let v1 = reloaded
+        .value_model
+        .eval_sparse(&reloaded.value_model.prepare_static(&v_ctx), &dyn_f);
+    let dv = (v0.v_craft - v1.v_craft).abs();
+    let ds = (v0.seconds - v1.seconds).abs();
+
+    let mut max_logit_diff = 0.0f32;
+    if let (Some(p0), Some(p1)) = (pi_model.as_ref(), reloaded.policy_model.as_ref()) {
+        let pi_ctx = StaticFeatureContextV2::from_spec(&spec, 0.5, false);
+        let dyn_p = pi_ctx.encode_state_dynamic_sparse(&st, None);
+        let l0 = p0.eval_sparse_logits(&p0.prepare_static(&pi_ctx), &dyn_p);
+        let l1 = p1.eval_sparse_logits(&p1.prepare_static(&pi_ctx), &dyn_p);
+        max_logit_diff = l0
+            .iter()
+            .zip(l1.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+    }
+
+    let ram_bytes = reloaded.value_model.instance_fp32_weight_bytes()
+        + reloaded
+            .policy_model
+            .as_ref()
+            .map_or(0, |_| PiTiny::fp32_weight_bytes());
+    println!(
+        "export-icxv2 OK -> {} | disk={} B ({:.2} KiB) | ram_fp32={} B ({:.2} KiB) | sha256={} | drift: dv={:.2e} ds={:.2e}s max_dlogit={:.2e} | v_blocks={} pi_blocks={}",
+        op.display(),
+        raw.len(),
+        raw.len() as f64 / 1024.0,
+        ram_bytes,
+        ram_bytes as f64 / 1024.0,
+        sha_hex,
+        dv,
+        ds,
+        max_logit_diff,
+        reloaded.value_model.metadata.feature_blocks.len(),
+        reloaded
+            .policy_model
+            .as_ref()
+            .map_or(0, |p| p.metadata.feature_blocks.len()),
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1778,6 +1928,7 @@ fn main() {
         "exit-v2-hybrid" => run_exit_v2_hybrid_cmd(&args[1..]),
         "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
         "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
+        "export-icxv2" => run_export_icxv2_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())

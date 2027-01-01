@@ -4,9 +4,15 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### 新增
-- 支持新一代 `model-v2`（`ICXV abi=2`）双小网模型与 `HybridMcts` 混合搜索求解：统一兼容单炉实时求解、宇宙探索双路反事实调度（DualBox）与单炉次数限制（`cap1-litas1`）以及 `--sim` 交互沙盒，支持与现有 `v1` / `v1-1231` 模型随时热切换并在界面与遥测中准确展示模型版本与引擎标识
-- 支持通过 `GEARSET.DAT` 灵魂水晶槽位自动检测当前生产职业是否装备专家之证（8 大能工巧匠专家水晶，不误判战斗职业灵魂水晶）：空闲态切换或更新已保存的生产套装时自动同步对应职业的「专家技能」开关，制作进行中不中途篡改当前炉状态，未保存套装或手动临时切换时不被反复覆写
+- 支持新一代 `model-v2`（`ICXV abi=2`）双 ABI 模型加载与 `HybridMcts` / `HybridDualBoxPool` 混合搜索引擎，统一覆盖单炉实时求解、宇宙探索双路反事实调度（DualBox）与单炉次数限制（`cap1-litas1`）及 `--sim` 交互沙盒，支持与现有 `v1` / `v1-1231` 模型随时热切换；升级后可在「设置 → 模型与更新」一键下载启用 `model-v2` ([0547137](https://github.com/icexiv/icexiv-craft/commit/0547137), [e7fe587](https://github.com/icexiv/icexiv-craft/commit/e7fe587))
+- 内置裁剪版 `Sarasa UI SC`（Regular + SemiBold，SIL OFL 1.1）作为默认跨平台界面与悬浮浮层字体；「设置 → 常规 → 界面字体」支持在内置默认、跟随系统默认与任意本机已安装字体间随时切换 ([af5f870](https://github.com/icexiv/icexiv-craft/commit/af5f870))
+- 支持通过 `GEARSET.DAT` 灵魂水晶槽位自动检测当前生产职业是否装备专家之证（8 大能工巧匠专家水晶，不误判战斗职业灵魂水晶）：空闲态切换或更新已保存的生产套装时自动同步对应职业的「专家技能」开关，制作进行中不中途篡改当前炉状态，未保存套装或手动临时切换时不被反复覆写 ([0804549](https://github.com/icexiv/icexiv-craft/commit/0804549))
+
+### 优化
+- 全平台浅色主题恢复 `Linear` 字形渲染，并完善系统 CJK 字体回退链与 SemiBold / Medium 粗体字重挑选，提升各平台与缩放倍率下的文字清晰度并避免生僻字缺字 ([af5f870](https://github.com/icexiv/icexiv-craft/commit/af5f870))
 
 ## [0.1.7] - 2027-01-01
 

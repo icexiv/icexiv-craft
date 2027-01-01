@@ -1069,7 +1069,10 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("unreleased", sections)
         ws_ver = release.workspace_package_version()
         current_notes = release.load_stable_release_notes(ws_ver)
-        self.assertIn("### 修复", current_notes)
+        self.assertTrue(
+            any(h in current_notes for h in ("### 新增", "### 优化", "### 修复")),
+            f"current release notes for {ws_ver} must include at least one changelog category heading",
+        )
         v010 = release.load_stable_release_notes("0.1.0")
         self.assertIn("### 新增", v010)
         self.assertIn("### 修复", v010)

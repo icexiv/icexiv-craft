@@ -50,6 +50,8 @@ pub struct ValOodV2AfterstateConfig {
     pub num_threads: usize,
     /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
     pub max_episodes: Option<usize>,
+    /// Optional comma-separated bucket label substrings to evaluate (e.g. `"4a,4c"`; `None` = all 11 buckets).
+    pub bucket_filter: Option<String>,
 }
 
 impl Default for ValOodV2AfterstateConfig {
@@ -69,6 +71,7 @@ impl Default for ValOodV2AfterstateConfig {
             hybrid_max_mix: def.hybrid_max_mix,
             num_threads: 1,
             max_episodes: None,
+            bucket_filter: None,
         }
     }
 }
@@ -369,6 +372,19 @@ pub fn run_val_ood_v2_afterstate(
     }
 
     let mut suite = build_frozen_val_ood_v1();
+    if let Some(filter) = cfg.bucket_filter.as_deref() {
+        let needles: Vec<String> = filter
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !needles.is_empty() {
+            suite.retain(|c| {
+                let lbl = c.bucket.label().to_ascii_lowercase();
+                needles.iter().any(|n| lbl.contains(n))
+            });
+        }
+    }
     if let Some(limit) = cfg.max_episodes {
         suite.truncate(limit.min(suite.len()));
     }

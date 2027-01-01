@@ -219,12 +219,13 @@ fn print_usage() {
     --selective-top-k <K>   B-Expectimax selective 3-ply top-K count (default: 4)
     --deep-width <W>        B-Deep interior candidate width (default: 10)
     --deep-c-ucb <F>        B-Deep UCB exploration constant (default: 0.35)
-    --hybrid-c-puct <F>     HybridMcts PUCT exploration constant (default: 0.75)
-    --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.08)
-    --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.20)
-    --hybrid-max-mix <F>    HybridMcts decision-node max/mean backup mix in [0, 1] (default: 0.25)
+    --hybrid-c-puct <F>     HybridMcts PUCT exploration constant (default: 1.05)
+    --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.04)
+    --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.25)
+    --hybrid-max-mix <F>    HybridMcts decision-node max/mean backup mix in [0, 1] (default: 0.80)
     --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
     --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
+    --buckets <LIST>        Optional comma-separated bucket filter substrings (e.g. 4a,4c)
     --out-json <FILE>       Optional ValOodReport JSON output path
 
   icexiv-craft-rl bench-v2-afterstate [options]
@@ -1450,6 +1451,9 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?;
                 cfg.max_episodes = Some(n.max(1));
+            }
+            "--buckets" | "--bucket" => {
+                cfg.bucket_filter = Some(next_val(args, &mut i, key)?.to_string());
             }
             "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
             other => return Err(format!("unknown val-ood-v2-afterstate argument: {other}")),

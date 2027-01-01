@@ -310,3 +310,45 @@ fn hybrid_mcts_runs_cleanly_expands_more_nodes_and_preserves_guardrails() {
         out_req.action
     );
 }
+
+#[test]
+fn hybrid_mcts_exits_early_when_tree_saturates_without_empty_spinning() {
+    let v_model = AfterstateNnue::new_random_with_config(
+        AfterstateFeatureVersion::V2_1,
+        NNUE_H2_DIM_V21,
+        AfterstateActivation::LeakyRelu,
+        303,
+    );
+    let pi_model = PiTiny::new_random(404);
+    let spec = damaged_waterway_component_preset(&CrafterProfile::default());
+    let tiers = spec.effective_quality_tiers();
+    let weights = spec.effective_utility_weights();
+    let v_ctx = AfterstateStaticContext::new(&spec, tiers, weights, 0.5, true);
+    let v_acc = v_model.prepare_static(&v_ctx);
+    let pi_ctx = StaticFeatureContextV2::new(&spec, tiers, weights, 0.5, true);
+    let pi_acc = pi_model.prepare_static(&pi_ctx);
+
+    // 1 advancing step left before horizon: every orb-rolling action immediately saturates!
+    let mut st = ExpertState::initial(&spec);
+    st.step = 20;
+    st.durability = 20;
+    st.cp = 50;
+
+    let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+        mode: AfterstateSearchMode::HybridMcts,
+        budget_ms: 200,
+        deep_max_iters: Some(10_000),
+        horizon_rem: Some(1),
+        step_cost_u: 0.5,
+        ..AfterstateSearchConfig::default()
+    });
+    let out = solver.solve_hybrid(
+        &v_model, &pi_model, &st, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+    );
+    assert!(
+        out.sims < 200,
+        "saturated 1-step-horizon tree must exit early instead of empty-spinning (got {} sims)",
+        out.sims
+    );
+    assert!(out.v_craft.is_finite() && out.seconds.is_finite());
+}

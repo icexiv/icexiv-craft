@@ -622,8 +622,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 &[0.0]
             };
             for (pi, &phase) in phases.iter().enumerate() {
-                let bg =
-                    StressBackground::ALL[(cond_idx as usize + theme.id() as usize + pi) % 4];
+                let bg = StressBackground::ALL[(cond_idx as usize + theme.id() as usize + pi) % 4];
                 let (dur, dur_max) = dur_presets[(cond_idx as usize) % dur_presets.len()];
                 let mode = modes_cycle[(cond_idx as usize + pi) % modes_cycle.len()];
                 let prog_max = 2700 + u32::from(cond_idx % 3) * 1100;

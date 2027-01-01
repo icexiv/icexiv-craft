@@ -7,11 +7,10 @@
 //! to user `config.json` / `history.db` and strictly zero telemetry network uploads.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use craft_rl::{
     CollectibleGoalMode, DualBoxDutyAction, DualBoxSolverPool, ExpertSolveOutput,
-    ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
+    ExpertSolverEngine, HybridDualBoxPool, HybridDutyAction, RlModelHandle, SpeedPreferenceMode,
 };
 use craft_session::{
     COSMIC_DUTY_LIMIT_DEFAULT, CosmicCraftDirective, CosmicCraftOutcome, CosmicDutyActionKind,
@@ -179,6 +178,7 @@ pub struct SimSandbox {
     pub cosmic_duty_state: CosmicDutyCraftState,
     pub cosmic_mission: CosmicMissionMachine,
     solver_pool: DualBoxSolverPool,
+    hybrid_pool: HybridDualBoxPool,
     active_profile: CrafterProfile,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
@@ -204,6 +204,7 @@ impl SimSandbox {
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_mission: CosmicMissionMachine::new(),
             solver_pool: DualBoxSolverPool::new(0x7550_C4AF_71CE_2026),
+            hybrid_pool: HybridDualBoxPool::new(),
             active_profile: CrafterProfile::default(),
             chart_points: Vec::new(),
             steps_history: Vec::new(),
@@ -245,6 +246,7 @@ impl SimSandbox {
     fn reset_solver_search_cache(&mut self) {
         let next_seed = self.next_u64();
         self.solver_pool.begin_craft(next_seed);
+        self.hybrid_pool.reset_search_cache();
     }
 
     fn init_cosmic_duty_for_spec(&mut self, spec: &ExpertRecipeSpec) {
@@ -274,7 +276,7 @@ impl SimSandbox {
     pub fn finish_cosmic_mission(
         &mut self,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         let db = RecipeDatabase::global();
@@ -291,7 +293,7 @@ impl SimSandbox {
         &mut self,
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
         budget_ms: u64,
     ) -> ExpertSolveOutput {
@@ -314,6 +316,13 @@ impl SimSandbox {
                 Some(CosmicDutyActionKind::MaterialMiracle) => DualBoxDutyAction::MaterialMiracle,
                 None => DualBoxDutyAction::None,
             };
+            let duty_action_hybrid = match directive.duty_action {
+                Some(CosmicDutyActionKind::StellarSteadyHand) => {
+                    HybridDutyAction::StellarSteadyHand
+                }
+                Some(CosmicDutyActionKind::MaterialMiracle) => HybridDutyAction::MaterialMiracle,
+                None => HybridDutyAction::None,
+            };
             let live_pool = if self.cosmic_duty_state.action_kind.is_none()
                 || self.cosmic_duty_state.action_contents_exhausted
             {
@@ -323,13 +332,31 @@ impl SimSandbox {
             };
             let (eff_b_low, eff_b_high, eff_tau) =
                 if let Some(stage_idx) = directive.mastery_stage_idx {
-                    self.solver_pool.refine_mastery3_bracket(
-                        stage_idx,
-                        directive.pool_charges_at_craft_start,
-                        &eff_spec,
-                        duty_action,
-                        rl_model.as_ref(),
-                    )
+                    match rl_model.as_ref() {
+                        Some(RlModelHandle::V2Hybrid(hybrid)) => {
+                            self.hybrid_pool.refine_mastery3_bracket(
+                                stage_idx,
+                                directive.pool_charges_at_craft_start,
+                                &eff_spec,
+                                duty_action_hybrid,
+                                hybrid,
+                            )
+                        }
+                        Some(RlModelHandle::V1(v1)) => self.solver_pool.refine_mastery3_bracket(
+                            stage_idx,
+                            directive.pool_charges_at_craft_start,
+                            &eff_spec,
+                            duty_action,
+                            Some(v1),
+                        ),
+                        None => self.solver_pool.refine_mastery3_bracket(
+                            stage_idx,
+                            directive.pool_charges_at_craft_start,
+                            &eff_spec,
+                            duty_action,
+                            None,
+                        ),
+                    }
                 } else {
                     (directive.b_low, directive.b_high, directive.dualbox_tau)
                 };
@@ -341,38 +368,73 @@ impl SimSandbox {
             let chain_final_probs = if directive.use_chain_bellman
                 && rem_low < rem_high
                 && let Some(final_rid) = directive.chain_final_recipe_id
-                && let Some(net) = rl_model.as_ref()
+                && let Some(handle) = rl_model.as_ref()
                 && let Some(final_spec) = recipe_spec_from_id(final_rid, &self.active_profile)
             {
-                Some(self.solver_pool.calibrate_chain_final_probs(
-                    &final_spec,
-                    duty_action,
-                    directive.chain_final_is_normal_hq,
-                    net,
-                ))
+                Some(match handle {
+                    RlModelHandle::V1(net) => self.solver_pool.calibrate_chain_final_probs(
+                        &final_spec,
+                        duty_action,
+                        directive.chain_final_is_normal_hq,
+                        net,
+                    ),
+                    RlModelHandle::V2Hybrid(hybrid) => {
+                        self.hybrid_pool.calibrate_chain_final_probs(
+                            &final_spec,
+                            duty_action_hybrid,
+                            directive.chain_final_is_normal_hq,
+                            hybrid,
+                        )
+                    }
+                })
             } else {
                 None
             };
-            return self
-                .solver_pool
-                .solve_dualbox_step(
-                    state,
-                    &eff_spec,
-                    duty_action,
-                    rem_low,
-                    rem_high,
-                    eff_tau,
-                    chain_final_probs,
-                    engine,
-                    rl_model,
-                    budget_ms,
-                    crate::runtime::DEFAULT_SOLVER_THREADS,
-                    3,
-                    speed_pref,
-                    goal_mode,
-                    None,
-                )
-                .output;
+            return match rl_model {
+                Some(RlModelHandle::V2Hybrid(hybrid)) => {
+                    self.hybrid_pool
+                        .solve_dualbox_step(
+                            state,
+                            &eff_spec,
+                            duty_action_hybrid,
+                            rem_low,
+                            rem_high,
+                            eff_tau,
+                            chain_final_probs,
+                            hybrid.as_ref(),
+                            budget_ms,
+                            speed_pref,
+                            goal_mode,
+                            None,
+                        )
+                        .output
+                }
+                v1_or_none => {
+                    let v1_eval = match v1_or_none {
+                        Some(RlModelHandle::V1(v1)) => Some(v1),
+                        _ => None,
+                    };
+                    self.solver_pool
+                        .solve_dualbox_step(
+                            state,
+                            &eff_spec,
+                            duty_action,
+                            rem_low,
+                            rem_high,
+                            eff_tau,
+                            chain_final_probs,
+                            engine,
+                            v1_eval,
+                            budget_ms,
+                            crate::runtime::DEFAULT_SOLVER_THREADS,
+                            3,
+                            speed_pref,
+                            goal_mode,
+                            None,
+                        )
+                        .output
+                }
+            };
         }
 
         let solver_state = if self.cosmic_duty_state.action_kind.is_some() {
@@ -381,19 +443,36 @@ impl SimSandbox {
         } else {
             *state
         };
-        self.solver_pool.solve_slot(
-            0,
-            engine,
-            rl_model,
-            budget_ms,
-            crate::runtime::DEFAULT_SOLVER_THREADS,
-            3,
-            speed_pref,
-            self.collectible_goal_mode,
-            &solver_state,
-            spec,
-            None,
-        )
+        match rl_model {
+            Some(RlModelHandle::V2Hybrid(hybrid)) => self.hybrid_pool.solve_single_step(
+                hybrid.as_ref(),
+                &solver_state,
+                spec,
+                budget_ms,
+                speed_pref,
+                self.collectible_goal_mode,
+                None,
+            ),
+            v1_or_none => {
+                let v1_eval = match v1_or_none {
+                    Some(RlModelHandle::V1(v1)) => Some(v1),
+                    _ => None,
+                };
+                self.solver_pool.solve_slot(
+                    0,
+                    engine,
+                    v1_eval,
+                    budget_ms,
+                    crate::runtime::DEFAULT_SOLVER_THREADS,
+                    3,
+                    speed_pref,
+                    self.collectible_goal_mode,
+                    &solver_state,
+                    spec,
+                    None,
+                )
+            }
+        }
     }
 
     fn step_sim_once(
@@ -446,7 +525,7 @@ impl SimSandbox {
         scene: SimScene,
         job: DoHJob,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         self.active_profile = profile.clone();
@@ -525,7 +604,7 @@ impl SimSandbox {
         &mut self,
         scene: SimScene,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         self.experimental_cosmic_mission_mode = true;
@@ -767,7 +846,7 @@ impl SimSandbox {
         kind: SimRecipeKind,
         job: DoHJob,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         self.active_profile = profile.clone();
@@ -801,7 +880,7 @@ impl SimSandbox {
     pub fn step_recommended(
         &mut self,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         let (Some(spec), Some(cur_state)) = (self.spec.clone(), self.state) else {
@@ -887,7 +966,7 @@ impl SimSandbox {
         &mut self,
         cond: CraftCondition,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         let (Some(spec), Some(mut state)) = (self.spec.clone(), self.state) else {
@@ -927,7 +1006,7 @@ impl SimSandbox {
     pub fn sync_config_and_resolve(
         &mut self,
         profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
         let (Some(mut spec), Some(mut state)) = (self.spec.clone(), self.state) else {
@@ -1000,7 +1079,7 @@ impl SimSandbox {
         &mut self,
         spec: ExpertRecipeSpec,
         target_step: u16,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) {
         self.started_at = unix_now_secs();
@@ -1055,7 +1134,7 @@ impl SimSandbox {
     fn rollout_to_full_complete(
         &mut self,
         spec: ExpertRecipeSpec,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) {
         let seeds: [u64; 3] = [
@@ -1127,7 +1206,7 @@ impl SimSandbox {
     fn rollout_to_broken(
         &mut self,
         spec: ExpertRecipeSpec,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         speed_pref: SpeedPreferenceMode,
     ) {
         self.started_at = unix_now_secs();
@@ -1357,7 +1436,11 @@ impl SimSandbox {
 
         if let Some(ref out) = self.last_solve {
             live.in_deterministic_kill_zone = out.in_deterministic_kill_zone;
-            live.engine_badge = out.engine_used.short_badge().to_string();
+            live.engine_badge = if out.auto_stance_label.contains("Hybrid") {
+                "Hybrid-v2".to_string()
+            } else {
+                out.engine_used.short_badge().to_string()
+            };
             live.solve_elapsed_us = out.elapsed_us;
             live.solve_elapsed_ms = if out.elapsed_us > 0 {
                 out.elapsed_us as f32 / 1000.0

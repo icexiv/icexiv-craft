@@ -53,6 +53,18 @@ pub use features_v2_afterstate::{
     encode_afterstate_dense_v21, encode_afterstate_dynamic, encode_afterstate_dynamic_v21,
     encode_afterstate_dynamic_versioned,
 };
+pub use finish_oracle::{
+    FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
+    is_low_margin_for_finish, with_tls_finish_oracle,
+};
+pub use hybrid_v2::{
+    DEFAULT_HYBRID_DUALBOX_SAVE_RATIO, DEFAULT_HYBRID_DUALBOX_TAU, HYBRID_CHAIN_BELLMAN_MARGIN,
+    HybridDualBoxCalibKey, HybridDualBoxPool, HybridDualBoxSolveOutput, HybridDutyAction,
+    HybridV2Model, RlModelHandle, afterstate_output_to_expert_output,
+    clone_spec_with_hybrid_duty_charges, clone_state_with_hybrid_duty_charges,
+    decide_hybrid_dual_slot_choice, estimate_recipe_hybrid_zero_shot,
+    estimate_recipe_zero_shot_handle,
+};
 pub use nnue_v2::{
     AXV2_ARCH_FLAG_COND_DUELING, AXV2_ARCH_FLAG_PAIRWISE, AXV2_FORMAT_VERSION,
     AXV2_FORMAT_VERSION_V21, AXV2_FORMAT_VERSION_V22, AXV2_MAGIC, AfterstateActivation,
@@ -70,18 +82,6 @@ pub use policy_v2_tiny::{
     PI_TINY_FP32_BYTES, PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_LEAKY_ALPHA,
     PI_TINY_OUT_DIM, PI_TINY_PARAM_COUNT, PXV2_FORMAT_VERSION, PXV2_MAGIC, PiTiny,
     PiTinyForwardCache, PiTinyGrads, PiTinyStaticAcc, Pxv2Metadata, features_v2_blocks,
-};
-pub use finish_oracle::{
-    FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
-    is_low_margin_for_finish, with_tls_finish_oracle,
-};
-pub use hybrid_v2::{
-    DEFAULT_HYBRID_DUALBOX_SAVE_RATIO, DEFAULT_HYBRID_DUALBOX_TAU, HYBRID_CHAIN_BELLMAN_MARGIN,
-    HybridDualBoxCalibKey, HybridDualBoxPool, HybridDualBoxSolveOutput, HybridDutyAction,
-    HybridV2Model, RlModelHandle, afterstate_output_to_expert_output,
-    clone_spec_with_hybrid_duty_charges, clone_state_with_hybrid_duty_charges,
-    decide_hybrid_dual_slot_choice, estimate_recipe_hybrid_zero_shot,
-    estimate_recipe_zero_shot_handle,
 };
 
 pub use craft_sim::{

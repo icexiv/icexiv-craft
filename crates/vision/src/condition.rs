@@ -404,7 +404,7 @@ fn score_signal_against_bank(
 ) -> Option<ConditionTextAnalysis> {
     let thr = (peak_sig * 0.36).max(30.0);
     let mut row_counts = vec![0usize; h_usize];
-    for y in 0..h_usize {
+    for (y, row_cnt) in row_counts.iter_mut().enumerate() {
         let mut cnt = 0usize;
         let row = y * w_usize;
         for x in 0..w_usize {
@@ -412,7 +412,7 @@ fn score_signal_against_bank(
                 cnt += 1;
             }
         }
-        row_counts[y] = cnt;
+        *row_cnt = cnt;
     }
 
     let (band_y0, band_y1) = find_dominant_row_band(&row_counts)?;

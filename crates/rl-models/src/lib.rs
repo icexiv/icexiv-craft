@@ -17,16 +17,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use craft_rl::{
     APP_MAX_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus,
-    DEFAULT_CN_CDN_BASE as DEFAULT_CN_CDN_BASE_URL, DEFAULT_GITHUB_RELEASE_BASE, ICXV_FORMAT,
-    ICXV_MAX_ABI, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES,
-    MODEL_RELEASE_TAG_PREFIX, ManifestValidationError, ModelArch, ModelBenchmarks,
-    ModelCapabilities, ModelCapability, ModelEntry, ModelManifest, ModelUrls, ModelVersion,
-    check_icxv_version_abi_gate, compare_models_by_released_at_desc,
-    compare_models_by_version_desc, is_safe_token, is_valid_sha256, model_version_from_release_tag,
-    parse_model_release_tag, parse_model_version, parse_rfc3339_utc,
-    release_tag_from_model_version, validate_model_release_tag, validate_model_version,
+    DEFAULT_CN_CDN_BASE as DEFAULT_CN_CDN_BASE_URL, DEFAULT_GITHUB_RELEASE_BASE, HybridV2Model,
+    ICXV_ABI_VERSION_V1, ICXV_ABI_VERSION_V2, ICXV_FORMAT, ICXV_MAX_ABI, MANIFEST_SCHEMA_VERSION,
+    MAX_MANIFEST_BYTES, MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX, ManifestValidationError,
+    ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability, ModelEntry, ModelManifest,
+    ModelUrls, ModelVersion, RlModelHandle, check_icxv_version_abi_gate,
+    compare_models_by_released_at_desc, compare_models_by_version_desc, is_safe_token,
+    is_valid_sha256, model_version_from_release_tag, parse_model_release_tag, parse_model_version,
+    parse_rfc3339_utc, release_tag_from_model_version, validate_model_release_tag,
+    validate_model_version,
 };
-use craft_rl::{ICXV_MAGIC, IcxvCheckpoint, IcxvModel, MlpPolicyValueEvaluator, RlModelMetadata};
+use craft_rl::{
+    ICXV_MAGIC, IcxvCheckpoint, IcxvCheckpointV2, IcxvModel, MlpPolicyValueEvaluator,
+    RlModelMetadata,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -247,6 +251,17 @@ pub fn default_rl_weights_candidates() -> Vec<PathBuf> {
     };
 
     const RELATIVE_SLOTS: &[(&str, &[&str])] = &[
+        (
+            "craft-rl-v2.icxv",
+            &[
+                "artifacts/v2_planb/release-ready/craft-rl-v2.icxv",
+                "artifacts/v2/craft-rl-v2.icxv",
+            ],
+        ),
+        (
+            "craft-rl-v1-1231.icxv",
+            &["artifacts/v1/craft-rl-v1-1231.icxv"],
+        ),
         ("craft-rl-v1.icxv", &["artifacts/v1/craft-rl-v1.icxv"]),
         ("model_v1_fp16.icxv", &["artifacts/v1/model_v1_fp16.icxv"]),
     ];
@@ -721,50 +736,16 @@ impl ModelManager {
     }
 
     /// Inspect and import a local `.icxv` checkpoint (verifying `ICXV` 64B header, TLV, 40B dual
-    /// checksum trailer, and `abi_version <= ICXV_MAX_ABI`).
+    /// checksum trailer, and `abi_version <= ICXV_MAX_ABI`, supporting both `abi=1` and `abi=2`).
     pub fn import_local_file(&self, path: &Path) -> Result<InstalledModel, ModelError> {
         let bytes = fs::read(path).map_err(|e| ModelError::Io(e.to_string()))?;
-        if bytes.len() as u64 > MAX_MODEL_BYTES {
-            return Err(ModelError::SizeMismatch {
-                expected: MAX_MODEL_BYTES,
-                actual: bytes.len() as u64,
-            });
-        }
-        if bytes.len() < 6 {
-            return Err(ModelError::InvalidWeights(
-                "权重文件过短（不足 6 字节头部）".to_string(),
-            ));
-        }
-        if &bytes[0..4] == b"EXPV" {
-            return Err(ModelError::InvalidWeights(
-                "检测到旧版 EXPV 权重，当前版本仅支持 ICXV v1 模型，请重新下载".to_string(),
-            ));
-        }
-        if bytes[0..4] != ICXV_MAGIC {
-            return Err(ModelError::InvalidWeights(
-                "文件头魔数不是 ICXV".to_string(),
-            ));
-        }
-        let header_abi = u32::from(u16::from_le_bytes([bytes[4], bytes[5]]));
-        if header_abi == 0 || header_abi > ICXV_MAX_ABI {
-            return Err(ModelError::IncompatibleAbi {
-                abi_version: header_abi,
-                max_supported: ICXV_MAX_ABI,
-                required_app_version: "latest".to_string(),
-            });
-        }
-        let ckpt = IcxvCheckpoint::from_bytes(&bytes)
-            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
-        let model = IcxvModel::try_from_checkpoint(ckpt)
-            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+        let (abi_version, _fnv1a_64, meta) = validate_icxv_bytes_for_install(&bytes, path)?;
         let sha256 = sha256_hex(&bytes);
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("imported_model.icxv")
             .to_string();
-        let meta = build_model_metadata(&model, path, bytes.len() as u64);
-        let abi_version = u32::from(model.header().abi_version);
         let capabilities = ModelCapabilities::from_icxv_abi_version(abi_version);
         Ok(InstalledModel {
             id: format!("local-{}", &sha256[..12]),
@@ -826,6 +807,19 @@ impl ModelManager {
             return Vec::new();
         }
         let dev_specs: &[(&str, &str, &[&str])] = &[
+            (
+                "dev-craft-rl-v2",
+                "本地开发模型 craft-rl-v2 (ICXV v2)",
+                &[
+                    "artifacts/v2_planb/release-ready/craft-rl-v2.icxv",
+                    "artifacts/v2/craft-rl-v2.icxv",
+                ],
+            ),
+            (
+                "dev-craft-rl-v1-1231",
+                "本地开发模型 craft-rl-v1-1231 (ICXV v1)",
+                &["artifacts/v1/craft-rl-v1-1231.icxv"],
+            ),
             (
                 "dev-craft-rl-v1",
                 "本地开发模型 craft-rl-v1 (ICXV v1)",
@@ -987,9 +981,10 @@ impl ModelManager {
             });
         }
 
-        let ckpt = IcxvCheckpoint::from_bytes(&bytes)
-            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
-        let actual_fnv = format!("{:016x}", ckpt.fnv1a_64);
+        let final_path = self.installed_path_for(entry);
+        let (parsed_ver, actual_fnv_raw, mut meta) =
+            validate_icxv_bytes_for_install(&bytes, &final_path)?;
+        let actual_fnv = format!("{actual_fnv_raw:016x}");
         if let Some(expected_fnv) = entry.fnv1a_64.as_deref()
             && !actual_fnv.eq_ignore_ascii_case(expected_fnv)
         {
@@ -997,9 +992,6 @@ impl ModelManager {
                 "清单声明 FNV-1a-64 ({expected_fnv}) 与权重尾部校验和 ({actual_fnv}) 不一致"
             )));
         }
-        let parsed = IcxvModel::try_from_checkpoint(ckpt)
-            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
-        let parsed_ver = u32::from(parsed.header().abi_version);
         if parsed_ver != entry.abi_version {
             return Err(ModelError::InvalidWeights(format!(
                 "清单声明 ABI v{} 与权重头 ICXV v{} 不一致",
@@ -1010,11 +1002,14 @@ impl ModelManager {
         tmp.as_file()
             .sync_all()
             .map_err(|e| ModelError::Io(e.to_string()))?;
-        let final_path = self.installed_path_for(entry);
         tmp.persist(&final_path)
             .map_err(|e| ModelError::Io(e.error.to_string()))?;
 
-        let meta = build_model_metadata(&parsed, &final_path, total_read);
+        meta.modified_unix_ms = fs::metadata(&final_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
         Ok(InstalledModel {
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
@@ -1077,7 +1072,7 @@ impl ModelManager {
     }
 }
 
-/// Active evaluator paired with its manifest/ABI metadata and capabilities.
+/// Active RL model (`ICXV abi=1` or `ICXV abi=2`) paired with its manifest/ABI metadata and capabilities.
 #[derive(Clone)]
 pub struct LoadedModel {
     pub id: String,
@@ -1085,10 +1080,33 @@ pub struct LoadedModel {
     pub path: PathBuf,
     pub abi_version: u32,
     pub capabilities: ModelCapabilities,
-    pub evaluator: Arc<MlpPolicyValueEvaluator>,
+    pub model: RlModelHandle,
 }
 
-/// Thread-safe atomic hot-swap container for the active RL neural evaluator.
+impl LoadedModel {
+    #[inline]
+    pub fn handle(&self) -> RlModelHandle {
+        self.model.clone()
+    }
+
+    #[inline]
+    pub fn v1_evaluator(&self) -> Option<Arc<MlpPolicyValueEvaluator>> {
+        match &self.model {
+            RlModelHandle::V1(eval) => Some(Arc::clone(eval)),
+            RlModelHandle::V2Hybrid(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn v2_hybrid(&self) -> Option<Arc<HybridV2Model>> {
+        match &self.model {
+            RlModelHandle::V1(_) => None,
+            RlModelHandle::V2Hybrid(hybrid) => Some(Arc::clone(hybrid)),
+        }
+    }
+}
+
+/// Thread-safe atomic hot-swap container for the active RL neural model (`abi=1` or `abi=2`).
 #[derive(Default)]
 pub struct ActiveModelStore {
     current: RwLock<Option<Arc<LoadedModel>>>,
@@ -1103,33 +1121,44 @@ impl ActiveModelStore {
         self.current.read().ok().and_then(|g| g.clone())
     }
 
+    pub fn current_handle(&self) -> Option<RlModelHandle> {
+        self.current().map(|m| m.handle())
+    }
+
     pub fn current_capabilities(&self) -> ModelCapabilities {
         self.current()
             .map(|m| m.capabilities.clone())
             .unwrap_or_default()
     }
 
-    /// Atomically load and swap in a model from disk; on failure keeps the previous model intact.
+    /// Atomically load and swap in a model (`abi=1` or `abi=2`) from disk; on failure keeps the previous model intact.
     pub fn hot_swap_installed(
         &self,
         installed: &InstalledModel,
     ) -> Result<Arc<LoadedModel>, ModelError> {
-        if installed.abi_version > ICXV_MAX_ABI {
+        if installed.abi_version == 0 || installed.abi_version > ICXV_MAX_ABI {
             return Err(ModelError::IncompatibleAbi {
                 abi_version: installed.abi_version,
                 max_supported: ICXV_MAX_ABI,
                 required_app_version: "latest".to_string(),
             });
         }
-        let evaluator = MlpPolicyValueEvaluator::load_from_file(&installed.path)
-            .map_err(ModelError::InvalidWeights)?;
+        let model =
+            RlModelHandle::load_icxv_file(&installed.path).map_err(ModelError::InvalidWeights)?;
+        let loaded_abi = u32::from(model.abi_version());
+        if loaded_abi != installed.abi_version {
+            return Err(ModelError::InvalidWeights(format!(
+                "权重 ABI 版本不一致：期望 v{}，实际 v{loaded_abi}",
+                installed.abi_version
+            )));
+        }
         let loaded = Arc::new(LoadedModel {
             id: installed.id.clone(),
             display_name: installed.display_name.clone(),
             path: installed.path.clone(),
             abi_version: installed.abi_version,
             capabilities: installed.capabilities.clone(),
-            evaluator: Arc::new(evaluator),
+            model,
         });
         if let Ok(mut guard) = self.current.write() {
             *guard = Some(Arc::clone(&loaded));
@@ -1141,6 +1170,97 @@ impl ActiveModelStore {
         if let Ok(mut guard) = self.current.write() {
             *guard = None;
         }
+    }
+}
+
+fn validate_icxv_bytes_for_install(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<(u32, u64, RlModelMetadata), ModelError> {
+    if bytes.len() as u64 > MAX_MODEL_BYTES {
+        return Err(ModelError::SizeMismatch {
+            expected: MAX_MODEL_BYTES,
+            actual: bytes.len() as u64,
+        });
+    }
+    if bytes.len() < 6 {
+        return Err(ModelError::InvalidWeights(
+            "权重文件过短（不足 6 字节头部）".to_string(),
+        ));
+    }
+    if &bytes[0..4] == b"EXPV" {
+        return Err(ModelError::InvalidWeights(
+            "检测到旧版 EXPV 权重，当前版本仅支持 ICXV v1/v2 模型，请重新下载".to_string(),
+        ));
+    }
+    if bytes[0..4] != ICXV_MAGIC {
+        return Err(ModelError::InvalidWeights(
+            "文件头魔数不是 ICXV".to_string(),
+        ));
+    }
+    let header_abi = u32::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if header_abi == 0 || header_abi > ICXV_MAX_ABI {
+        return Err(ModelError::IncompatibleAbi {
+            abi_version: header_abi,
+            max_supported: ICXV_MAX_ABI,
+            required_app_version: "latest".to_string(),
+        });
+    }
+    match header_abi as u16 {
+        ICXV_ABI_VERSION_V1 => {
+            let ckpt = IcxvCheckpoint::from_bytes(bytes)
+                .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+            let fnv = ckpt.fnv1a_64;
+            let model = IcxvModel::try_from_checkpoint(ckpt)
+                .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+            let abi_version = u32::from(model.header().abi_version);
+            let meta = build_model_metadata(&model, path, bytes.len() as u64);
+            Ok((abi_version, fnv, meta))
+        }
+        ICXV_ABI_VERSION_V2 => {
+            let ckpt = IcxvCheckpointV2::from_bytes(bytes)
+                .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+            let fnv = ckpt.fnv1a_64;
+            let abi_version = u32::from(ckpt.header.abi_version);
+            let hybrid = HybridV2Model::from_icxv_v2(ckpt).map_err(ModelError::InvalidWeights)?;
+            let meta = build_hybrid_v2_metadata(&hybrid, path, bytes.len() as u64);
+            Ok((abi_version, fnv, meta))
+        }
+        _ => Err(ModelError::IncompatibleAbi {
+            abi_version: header_abi,
+            max_supported: ICXV_MAX_ABI,
+            required_app_version: "latest".to_string(),
+        }),
+    }
+}
+
+fn build_hybrid_v2_metadata(
+    model: &HybridV2Model,
+    path: &Path,
+    file_size_bytes: u64,
+) -> RlModelMetadata {
+    let modified_unix_ms = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("craft-rl-v2.icxv")
+        .to_string();
+    RlModelMetadata {
+        path: path.to_path_buf(),
+        file_name,
+        format_version: u32::from(ICXV_ABI_VERSION_V2),
+        feature_dim: model.metadata.feature_dim,
+        num_actions: model.metadata.num_actions,
+        num_value_heads: model.metadata.num_value_heads,
+        hidden_dim: model.metadata.hidden_dim,
+        num_res_blocks: 0,
+        num_params: model.metadata.num_params,
+        file_size_bytes,
+        modified_unix_ms,
     }
 }
 

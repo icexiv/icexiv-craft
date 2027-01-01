@@ -113,6 +113,108 @@ def make_synthetic_icxv_v1(
     return body + struct.pack("<Q", fnv) + sha
 
 
+def make_synthetic_icxv_v2(
+    *,
+    v_h2_dim: int = 64,
+    weight_dtype: int = publish_models.WEIGHT_DTYPE_FP16,
+    has_policy: bool = True,
+    has_v_pairwise: bool = True,
+    has_v_cond_dueling: bool = True,
+) -> bytes:
+    v_in_dim = 296
+    v_h1_dim = 256
+    v_h3_dim = 32
+    pi_in_dim = 272 if has_policy else 0
+    pi_h1_dim = 112 if has_policy else 0
+    pi_h2_dim = 56 if has_policy else 0
+    num_actions = 38
+    v_feature_version = 1
+    pi_feature_version = 2 if has_policy else 0
+    v_activation = 2
+    pi_activation = 2 if has_policy else 0
+
+    flags = 0
+    if has_policy:
+        flags |= publish_models.ICXV_V2_FLAG_HAS_POLICY
+    if has_v_pairwise:
+        flags |= publish_models.ICXV_V2_FLAG_V_PAIRWISE
+    if has_v_cond_dueling:
+        flags |= publish_models.ICXV_V2_FLAG_V_COND_DUELING
+
+    action_csv = ",".join(f"Action{i}" for i in range(num_actions)).encode("utf-8")
+    hybrid_spec = {
+        "search_defaults": {
+            "c_puct": 1.05,
+            "fpu_reduction": 0.04,
+            "root_1ply_blend": 0.25,
+            "max_mix": 0.80,
+            "seconds_scale": 75.0,
+            "broken_penalty_seconds": 160.0,
+        },
+        "value_feature_blocks": [{"name": "all_v", "offset": 0, "dim": v_in_dim}],
+        "policy_feature_blocks": [{"name": "all_pi", "offset": 0, "dim": pi_in_dim}]
+        if has_policy
+        else [],
+    }
+    hybrid_spec_bytes = json.dumps(hybrid_spec).encode("utf-8")
+    meta_bytes = json.dumps({"abi_version": 2, "note": "synthetic-v2"}).encode("utf-8")
+
+    tlvs = [
+        _pack_tlv(publish_models.TLV_TAG_ACTION_TABLE, publish_models.TLV_FLAG_REQUIRED, action_csv),
+        _pack_tlv(publish_models.TLV_TAG_HYBRID_SPEC, publish_models.TLV_FLAG_REQUIRED, hybrid_spec_bytes),
+        _pack_tlv(publish_models.TLV_TAG_METADATA_JSON, 0, meta_bytes),
+    ]
+    tlv_blob = b"".join(tlvs)
+    raw_end = publish_models.ICXV_HEADER_SIZE + len(tlv_blob)
+    tensor_offset = ((raw_end + 15) // 16) * 16
+    tlv_pad = b"\x00" * (tensor_offset - raw_end)
+
+    tensor_bytes, _param_count = publish_models.expected_icxv_v2_tensor_layout(
+        v_in_dim=v_in_dim,
+        v_h1_dim=v_h1_dim,
+        v_h2_dim=v_h2_dim,
+        v_h3_dim=v_h3_dim,
+        pi_in_dim=pi_in_dim,
+        pi_h1_dim=pi_h1_dim,
+        pi_h2_dim=pi_h2_dim,
+        num_actions=num_actions,
+        weight_dtype=weight_dtype,
+        has_policy=has_policy,
+        has_v_pairwise=has_v_pairwise,
+        has_v_cond_dueling=has_v_cond_dueling,
+    )
+
+    header = struct.pack(
+        "<4sHHHHBBBBHHHHHHHHHH12sQQ",
+        publish_models.ICXV_MAGIC,
+        2,
+        publish_models.ICXV_HEADER_SIZE,
+        len(tlvs),
+        flags,
+        weight_dtype,
+        publish_models.BACKBONE_HYBRID_AFTERSTATE_NNUE,
+        v_activation,
+        pi_activation,
+        v_in_dim,
+        v_h1_dim,
+        v_h2_dim,
+        v_h3_dim,
+        pi_in_dim,
+        pi_h1_dim,
+        pi_h2_dim,
+        num_actions,
+        v_feature_version,
+        pi_feature_version,
+        b"\x00" * 12,
+        tensor_offset,
+        tensor_bytes,
+    )
+    body = header + tlv_blob + tlv_pad + (b"\x00" * tensor_bytes)
+    fnv = publish_models.fnv1a_64(body)
+    sha = hashlib.sha256(body).digest()
+    return body + struct.pack("<Q", fnv) + sha
+
+
 def make_synthetic_workspace(
     root: Path,
     *,
@@ -761,6 +863,198 @@ suite = "unit-v1-1228"
                     weights_dir=staged_weights,
                     target_tag="model-v1-1228",
                 )
+
+    def test_icxv_abi_v2_inspection_capabilities_and_staging(self) -> None:
+        raw_v2 = make_synthetic_icxv_v2()
+        hdr = publish_models.inspect_icxv_bytes(raw_v2)
+        self.assertEqual(hdr.abi_version, 2)
+        self.assertEqual(hdr.backbone_id, publish_models.BACKBONE_HYBRID_AFTERSTATE_NNUE)
+        self.assertEqual(hdr.feature_dim, 296)
+        self.assertEqual(hdr.hidden_dim, 256)
+        self.assertEqual(hdr.num_res_blocks, 0)
+        self.assertEqual(hdr.action_dim, 38)
+        self.assertEqual(hdr.value_heads, 2)
+        self.assertEqual(hdr.param_count, 125_867)
+
+        caps = [
+            "expert_puct",
+            "unified_utility",
+            "splendorous_175",
+            "cosmic_steady_hand",
+            "step_penalty_slider",
+            "expected_steps",
+            "auto_speed_mode",
+        ]
+        publish_models.validate_capabilities("craft-rl-v2", caps, hdr)
+        publish_models.validate_capabilities("craft-rl-v2", caps + ["hybrid_mcts"], hdr)
+
+        # Corrupted checksum must fail for abi=2 as well
+        bad_v2 = bytearray(raw_v2)
+        bad_v2[128] ^= 0xAA
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            publish_models.inspect_icxv_bytes(bytes(bad_v2))
+
+        # Full workspace validation + staging for model-v2 coexisting with historical v1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_v1 = make_synthetic_icxv_v1(hidden_dim=16, ff_dim=16, num_blocks=1)
+            hdr_v1 = publish_models.inspect_icxv_bytes(bin_v1)
+
+            models_dir = root / "models"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            staged_weights = root / "staged-v2"
+            staged_weights.mkdir()
+            (staged_weights / "craft-rl-v2.icxv").write_bytes(raw_v2)
+
+            reg_path = models_dir / "registry.toml"
+            reg_path.write_text(
+                """schema_version = 1
+release_tag = "model-v2"
+generated_at = "2027-01-02T00:00:00Z"
+
+[base_mirrors]
+cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
+github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
+
+[[models]]
+id = "craft-rl-v1"
+version = "v1"
+display_name = "Synthetic Craft RL v1"
+summary = "Historical v1"
+released_at = "2026-12-27T21:35:00Z"
+source_path = "artifacts/v1/craft-rl-v1.icxv"
+published_filename = "craft-rl-v1.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.1.0"
+deprecated = false
+default = false
+
+[models.benchmarks]
+suite = "unit-v1"
+
+[[models]]
+id = "craft-rl-v2"
+version = "v2"
+display_name = "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)"
+summary = "Synthetic v2"
+notes_url = "https://craft.icexiv.top/docs/models/v2"
+released_at = "2027-01-02T00:00:00Z"
+source_path = "artifacts/v2/craft-rl-v2.icxv"
+published_filename = "craft-rl-v2.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = true
+
+[models.benchmarks]
+suite = "unit-v2"
+pure_latency_us = 1.03
+""",
+                encoding="utf-8",
+            )
+            manifest = {
+                "schema_version": 1,
+                "generated_at": "2027-01-02T00:00:00Z",
+                "base_mirrors": {
+                    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+                },
+                "default_model_id": "craft-rl-v2",
+                "models": [
+                    {
+                        "id": "craft-rl-v1",
+                        "version": "v1",
+                        "display_name": "Synthetic Craft RL v1",
+                        "summary": "Historical v1",
+                        "released_at": "2026-12-27T21:35:00Z",
+                        "abi_version": 1,
+                        "format": "icxv",
+                        "arch": {
+                            "feature_dim": hdr_v1.feature_dim,
+                            "hidden_dim": hdr_v1.hidden_dim,
+                            "num_res_blocks": hdr_v1.num_res_blocks,
+                            "action_dim": hdr_v1.action_dim,
+                            "value_heads": hdr_v1.value_heads,
+                            "param_count": hdr_v1.param_count,
+                        },
+                        "capabilities": caps,
+                        "sha256": hdr_v1.sha256,
+                        "fnv1a_64": hdr_v1.fnv1a_64,
+                        "size_bytes": hdr_v1.size_bytes,
+                        "filename": "craft-rl-v1.icxv",
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                        },
+                        "benchmarks": {"suite": "unit-v1"},
+                        "min_app_version": "0.1.0",
+                        "deprecated": False,
+                    },
+                    {
+                        "id": "craft-rl-v2",
+                        "version": "v2",
+                        "display_name": "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)",
+                        "summary": "Synthetic v2",
+                        "notes_url": "https://craft.icexiv.top/docs/models/v2",
+                        "released_at": "2027-01-02T00:00:00Z",
+                        "abi_version": 2,
+                        "format": "icxv",
+                        "arch": {
+                            "feature_dim": 296,
+                            "hidden_dim": 256,
+                            "num_res_blocks": 0,
+                            "action_dim": 38,
+                            "value_heads": 2,
+                            "param_count": 125_867,
+                        },
+                        "capabilities": caps,
+                        "sha256": hdr.sha256,
+                        "fnv1a_64": hdr.fnv1a_64,
+                        "size_bytes": hdr.size_bytes,
+                        "filename": "craft-rl-v2.icxv",
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v2.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v2.icxv",
+                        },
+                        "benchmarks": {"suite": "unit-v2", "pure_latency_us": 1.03},
+                        "min_app_version": "0.2.0",
+                        "deprecated": False,
+                    },
+                ],
+            }
+            manifest_path = models_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+            man_out, _reg_out, records = publish_models.validate_manifest_and_weights(
+                root,
+                reg_path,
+                manifest_path,
+                weights_dir=staged_weights,
+                target_tag="model-v2",
+            )
+            self.assertEqual(len(records), 2)
+            dist_dir = root / "dist"
+            publish_models.stage_dist(man_out, records, dist_dir, release_tag="model-v2")
+            self.assertEqual(
+                sorted(p.name for p in dist_dir.iterdir()),
+                ["craft-rl-v2.icxv", "manifest.json"],
+            )
 
 
 if __name__ == "__main__":

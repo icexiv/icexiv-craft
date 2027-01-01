@@ -3236,8 +3236,11 @@ fn deep_drill(
     let parent_ln = ((arena.decisions[node_idx].visits.max(1) as f32) + 1.0).ln();
     let mut best_e = edge_start;
     let mut best_ucb = f32::NEG_INFINITY;
-    for e_idx in edge_start..edge_start + edge_len {
-        let e = &arena.actions[e_idx];
+    for (offset, e) in arena.actions[edge_start..edge_start + edge_len]
+        .iter()
+        .enumerate()
+    {
+        let e_idx = edge_start + offset;
         let bonus = c_ucb * (parent_ln / (e.visits as f32 + 1.0)).sqrt();
         let ucb = e.val.score(sec_cost) + bonus;
         if ucb > best_ucb {
@@ -3263,8 +3266,11 @@ fn deep_drill(
     // 3. Pick orb child with largest probability-weighted under-coverage `p_i / (1 + visits_i)`
     let mut chosen_orb = orb_start;
     let mut best_prio = f32::NEG_INFINITY;
-    for o_idx in orb_start..orb_start + orb_len {
-        let o = &arena.orbs[o_idx];
+    for (offset, o) in arena.orbs[orb_start..orb_start + orb_len]
+        .iter()
+        .enumerate()
+    {
+        let o_idx = orb_start + offset;
         let prio = o.prob / (o.visits as f32 + 1.0);
         if prio > best_prio {
             best_prio = prio;
@@ -3315,8 +3321,8 @@ fn deep_drill(
 
     let mut best_node_vp = arena.actions[edge_start].val;
     let mut best_node_score = best_node_vp.score(sec_cost);
-    for e_idx in edge_start + 1..edge_start + edge_len {
-        let vp = arena.actions[e_idx].val;
+    for edge in &arena.actions[edge_start + 1..edge_start + edge_len] {
+        let vp = edge.val;
         let sc = vp.score(sec_cost);
         if sc > best_node_score {
             best_node_score = sc;
@@ -4799,8 +4805,7 @@ fn recompute_hybrid_decision_val(
     let mut best_vp = arena.decisions[node_idx].val;
     let mut best_sc = f32::NEG_INFINITY;
 
-    for e_idx in edge_start..edge_start + edge_len {
-        let e = &arena.actions[e_idx];
+    for e in &arena.actions[edge_start..edge_start + edge_len] {
         if e.visits == 0 {
             continue;
         }
@@ -4896,8 +4901,11 @@ fn hybrid_drill(
 
     let mut best_e: Option<usize> = None;
     let mut best_puct = f32::NEG_INFINITY;
-    for e_idx in edge_start..edge_start + edge_len {
-        let e = &arena.actions[e_idx];
+    for (offset, e) in arena.actions[edge_start..edge_start + edge_len]
+        .iter()
+        .enumerate()
+    {
+        let e_idx = edge_start + offset;
         if e.saturated() {
             continue;
         }
@@ -4977,8 +4985,11 @@ fn hybrid_drill(
     //    (or pure p_i / (1 + N_i) when `enable_neyman_voi == false`).
     let mut chosen_orb: Option<usize> = None;
     let mut best_prio = f32::NEG_INFINITY;
-    for o_idx in orb_start..orb_start + orb_len {
-        let o = &arena.orbs[o_idx];
+    for (offset, o) in arena.orbs[orb_start..orb_start + orb_len]
+        .iter()
+        .enumerate()
+    {
+        let o_idx = orb_start + offset;
         if o.saturated {
             continue;
         }

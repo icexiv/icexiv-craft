@@ -14,7 +14,7 @@ use eframe::egui;
 
 use craft_rl::{
     CollectibleGoalMode, DualBoxDutyAction, DualBoxSolverPool, ExpertSolveOutput,
-    ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
+    ExpertSolverEngine, HybridDualBoxPool, HybridDutyAction, RlModelHandle, SpeedPreferenceMode,
 };
 use craft_session::{
     ActionConfidence, CosmicCraftDirective, CosmicCraftOutcome, CosmicDutyActionKind,
@@ -140,10 +140,7 @@ pub(crate) fn compute_worker_poll_interval_ms_with_burst(
 
 /// Burst-poll at `90ms` strictly during non-Casting extinguished waiting periods;
 /// snap back to `220ms` immediately in Ready or Casting.
-pub(crate) fn should_burst_poll(
-    synthesis_window_open: bool,
-    diag: &CastingTransitionDiag,
-) -> bool {
+pub(crate) fn should_burst_poll(synthesis_window_open: bool, diag: &CastingTransitionDiag) -> bool {
     synthesis_window_open
         && diag.is_casting_transition
         && !matches!(diag.gate_phase, TurnGatePhase::Casting { .. })
@@ -599,6 +596,7 @@ pub struct LiveCopilotPipeline {
     /// Whether the previous frame used an explicit `cfg.pinned_spec`.
     last_used_pinned_spec: bool,
     solver_pool: DualBoxSolverPool,
+    hybrid_pool: HybridDualBoxPool,
     craft_seed_seq: u64,
     session_machine: CraftSessionMachine,
     /// Pre-terminal `ExpertStateTracker` snapshot captured right before ingesting the 1st
@@ -665,6 +663,7 @@ impl LiveCopilotPipeline {
             session_observed_max_cp: None,
             last_used_pinned_spec: false,
             solver_pool: DualBoxSolverPool::new(0x5EED_CAFE_1234_5678),
+            hybrid_pool: HybridDualBoxPool::new(),
             craft_seed_seq: 0,
             session_machine: CraftSessionMachine::new(),
             pre_terminal_tracker_snapshot: None,
@@ -1090,6 +1089,7 @@ impl LiveCopilotPipeline {
         changed
     }
 
+    #[allow(dead_code)]
     pub fn turn_gate(&self) -> TurnGatePhase {
         self.turn_gate
     }
@@ -1392,6 +1392,7 @@ impl LiveCopilotPipeline {
         let next_seed =
             0x5EED_CAFE_1234_5678u64 ^ self.craft_seed_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.solver_pool.begin_craft(next_seed);
+        self.hybrid_pool.reset_search_cache();
     }
 
     fn reset_gcd_watchdog(&mut self) {
@@ -1439,7 +1440,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -1483,7 +1484,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -1529,7 +1530,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -1577,7 +1578,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -1627,7 +1628,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -1679,7 +1680,7 @@ impl LiveCopilotPipeline {
         dat_reloaded: bool,
         reloaded_snapshot: Option<FfxivProfileSnapshot>,
         cfg: &SharedWorkerConfig,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        rl_model: Option<RlModelHandle>,
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
@@ -2749,8 +2750,12 @@ impl LiveCopilotPipeline {
                     let step_advanced = raw_step_eff > prev_state.step;
                     let same_step_changed = raw_step_eff == prev_state.step
                         && (is_terminal_obs || has_same_step_panel_change(&prev_state, &raw_obs));
-                    let quiet_sig = (step_advanced || same_step_changed)
-                        .then(|| (compute_core_panel_quiet_sig(raw_step_eff, &obs, &raw_obs), 1));
+                    let quiet_sig = (step_advanced || same_step_changed).then(|| {
+                        (
+                            compute_core_panel_quiet_sig(raw_step_eff, &obs, &raw_obs),
+                            1,
+                        )
+                    });
                     self.post_gcd_settle = Some(PostGcdSettleState {
                         entered_ms: ts_ms,
                         quiet_sig,
@@ -2796,8 +2801,7 @@ impl LiveCopilotPipeline {
                 let step_advanced = raw_step_eff > prev_state.step;
                 let same_step_changed = raw_step_eff == prev_state.step
                     && (is_terminal_obs || has_same_step_panel_change(&prev_state, &raw_obs));
-                let timed_out =
-                    ts_ms.saturating_sub(settle.entered_ms) >= SETTLE_WAIT_TIMEOUT_MS;
+                let timed_out = ts_ms.saturating_sub(settle.entered_ms) >= SETTLE_WAIT_TIMEOUT_MS;
                 let mut wait_badge: Option<String> = None;
 
                 if raw_signal_a && !self.gate_suppressed_until_clear && !is_terminal_obs {
@@ -3446,6 +3450,11 @@ impl LiveCopilotPipeline {
             Some(CosmicDutyActionKind::MaterialMiracle) => DualBoxDutyAction::MaterialMiracle,
             None => DualBoxDutyAction::None,
         };
+        let duty_action_hybrid = match cosmic_directive.duty_action {
+            Some(CosmicDutyActionKind::StellarSteadyHand) => HybridDutyAction::StellarSteadyHand,
+            Some(CosmicDutyActionKind::MaterialMiracle) => HybridDutyAction::MaterialMiracle,
+            None => HybridDutyAction::None,
+        };
         let live_pool_charges = if self.cosmic_duty_state.action_kind.is_none()
             || self.cosmic_duty_state.action_contents_exhausted
         {
@@ -3456,13 +3465,31 @@ impl LiveCopilotPipeline {
         let (cosmic_rem_low, cosmic_rem_high, cosmic_eff_tau) = if cosmic_directive.active {
             let (eff_b_low, eff_b_high, eff_tau) =
                 if let Some(stage_idx) = cosmic_directive.mastery_stage_idx {
-                    self.solver_pool.refine_mastery3_bracket(
-                        stage_idx,
-                        cosmic_directive.pool_charges_at_craft_start,
-                        &spec_copy,
-                        duty_action_dualbox,
-                        rl_model.as_ref(),
-                    )
+                    match rl_model.as_ref() {
+                        Some(RlModelHandle::V2Hybrid(hybrid)) => {
+                            self.hybrid_pool.refine_mastery3_bracket(
+                                stage_idx,
+                                cosmic_directive.pool_charges_at_craft_start,
+                                &spec_copy,
+                                duty_action_hybrid,
+                                hybrid,
+                            )
+                        }
+                        Some(RlModelHandle::V1(v1)) => self.solver_pool.refine_mastery3_bracket(
+                            stage_idx,
+                            cosmic_directive.pool_charges_at_craft_start,
+                            &spec_copy,
+                            duty_action_dualbox,
+                            Some(v1),
+                        ),
+                        None => self.solver_pool.refine_mastery3_bracket(
+                            stage_idx,
+                            cosmic_directive.pool_charges_at_craft_start,
+                            &spec_copy,
+                            duty_action_dualbox,
+                            None,
+                        ),
+                    }
                 } else {
                     (
                         cosmic_directive.b_low,
@@ -3526,7 +3553,8 @@ impl LiveCopilotPipeline {
         };
         let cfg_changed = self.last_solve_cfg_sig != Some(cfg_sig);
 
-        let casting_reentered_after_commit = matches!(self.turn_gate, TurnGatePhase::Casting { .. });
+        let casting_reentered_after_commit =
+            matches!(self.turn_gate, TurnGatePhase::Casting { .. });
         if casting_reentered_after_commit {
             self.cached_solve = None;
             self.cached_solve_step = None;
@@ -3548,57 +3576,112 @@ impl LiveCopilotPipeline {
                 && cosmic_directive.use_chain_bellman
                 && cosmic_rem_low < cosmic_rem_high
                 && let Some(final_rid) = cosmic_directive.chain_final_recipe_id
-                && let Some(net) = rl_model.as_ref()
+                && let Some(handle) = rl_model.as_ref()
                 && let Some(final_spec) = recipe_spec_from_id(final_rid, &cfg.profile)
             {
-                Some(self.solver_pool.calibrate_chain_final_probs(
-                    &final_spec,
-                    duty_action_dualbox,
-                    cosmic_directive.chain_final_is_normal_hq,
-                    net,
-                ))
+                Some(match handle {
+                    RlModelHandle::V1(net) => self.solver_pool.calibrate_chain_final_probs(
+                        &final_spec,
+                        duty_action_dualbox,
+                        cosmic_directive.chain_final_is_normal_hq,
+                        net,
+                    ),
+                    RlModelHandle::V2Hybrid(hybrid) => {
+                        self.hybrid_pool.calibrate_chain_final_probs(
+                            &final_spec,
+                            duty_action_hybrid,
+                            cosmic_directive.chain_final_is_normal_hq,
+                            hybrid,
+                        )
+                    }
+                })
             } else {
                 None
             };
             let cancel_flag = self.stop_flag.as_deref();
             let solve_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cosmic_directive.active {
-                    self.solver_pool
-                        .solve_dualbox_step(
-                            &raw_state_copy,
-                            &spec_copy,
-                            duty_action_dualbox,
-                            cosmic_rem_low,
-                            cosmic_rem_high,
-                            cosmic_eff_tau,
-                            chain_final_probs,
-                            effective_engine,
-                            rl_model,
-                            budget_ms,
-                            DEFAULT_SOLVER_THREADS,
-                            3,
-                            cfg.speed_preference,
-                            effective_goal_mode,
-                            cancel_flag,
-                        )
-                        .output
+                    match rl_model {
+                        Some(RlModelHandle::V2Hybrid(hybrid)) => {
+                            self.hybrid_pool
+                                .solve_dualbox_step(
+                                    &raw_state_copy,
+                                    &spec_copy,
+                                    duty_action_hybrid,
+                                    cosmic_rem_low,
+                                    cosmic_rem_high,
+                                    cosmic_eff_tau,
+                                    chain_final_probs,
+                                    hybrid.as_ref(),
+                                    budget_ms,
+                                    cfg.speed_preference,
+                                    effective_goal_mode,
+                                    cancel_flag,
+                                )
+                                .output
+                        }
+                        v1_or_none => {
+                            let v1_eval = match v1_or_none {
+                                Some(RlModelHandle::V1(v1)) => Some(v1),
+                                _ => None,
+                            };
+                            self.solver_pool
+                                .solve_dualbox_step(
+                                    &raw_state_copy,
+                                    &spec_copy,
+                                    duty_action_dualbox,
+                                    cosmic_rem_low,
+                                    cosmic_rem_high,
+                                    cosmic_eff_tau,
+                                    chain_final_probs,
+                                    effective_engine,
+                                    v1_eval,
+                                    budget_ms,
+                                    DEFAULT_SOLVER_THREADS,
+                                    3,
+                                    cfg.speed_preference,
+                                    effective_goal_mode,
+                                    cancel_flag,
+                                )
+                                .output
+                        }
+                    }
                 } else {
                     let state_copy = self
                         .cosmic_duty_state
                         .apply_lit_as_1_to_solver_state(raw_state_copy);
-                    self.solver_pool.solve_slot(
-                        0,
-                        effective_engine,
-                        rl_model,
-                        budget_ms,
-                        DEFAULT_SOLVER_THREADS,
-                        3,
-                        cfg.speed_preference,
-                        cfg.collectible_goal_mode,
-                        &state_copy,
-                        &spec_copy,
-                        cancel_flag,
-                    )
+                    match rl_model {
+                        Some(RlModelHandle::V2Hybrid(hybrid)) => {
+                            self.hybrid_pool.solve_single_step(
+                                hybrid.as_ref(),
+                                &state_copy,
+                                &spec_copy,
+                                budget_ms,
+                                cfg.speed_preference,
+                                cfg.collectible_goal_mode,
+                                cancel_flag,
+                            )
+                        }
+                        v1_or_none => {
+                            let v1_eval = match v1_or_none {
+                                Some(RlModelHandle::V1(v1)) => Some(v1),
+                                _ => None,
+                            };
+                            self.solver_pool.solve_slot(
+                                0,
+                                effective_engine,
+                                v1_eval,
+                                budget_ms,
+                                DEFAULT_SOLVER_THREADS,
+                                3,
+                                cfg.speed_preference,
+                                cfg.collectible_goal_mode,
+                                &state_copy,
+                                &spec_copy,
+                                cancel_flag,
+                            )
+                        }
+                    }
                 }
             }));
             match solve_result {
@@ -5529,7 +5612,7 @@ fn run_worker_loop(
             let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::PendingSolve { step });
         };
 
-        let rl_eval = model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_eval = model_store.current_handle();
         let win_title = connected_info
             .as_ref()
             .map(|(_, t, _)| t.as_str())
@@ -7238,7 +7321,12 @@ mod specialist_availability_tests {
             )
             .expect("post-gcd settle timeout");
         assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
-        assert!(p_tp_settled.tracked_state.buffs.trained_perfection_available);
+        assert!(
+            p_tp_settled
+                .tracked_state
+                .buffs
+                .trained_perfection_available
+        );
 
         // 2. 3 consecutive Settled Disabled frames disable TrainedPerfection on frame 3 & re-solve
         for i in 0..3u64 {
@@ -9822,7 +9910,10 @@ mod publish_gating_tests {
         SynthesisObservation {
             window_open: true,
             step: Some(step),
-            durability: Some(ValuePair::new(u32::from(dur), u32::from(spec.max_durability))),
+            durability: Some(ValuePair::new(
+                u32::from(dur),
+                u32::from(spec.max_durability),
+            )),
             progress: Some(ValuePair::new(prog, spec.max_progress)),
             quality: Some(ValuePair::new(0, spec.max_quality)),
             cp: Some(ValuePair::new(u32::from(cp), u32::from(spec.max_cp))),
@@ -9874,19 +9965,54 @@ mod publish_gating_tests {
         let cfg = mk_cfg(spec.clone(), false);
         let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
         let empty = ObservedCraftingBuffs::confirmed_empty();
-        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+        let obs1 = mk_obs(
+            &spec,
+            1,
+            0,
+            spec.max_durability,
+            680,
+            CraftCondition::Normal,
+            empty.clone(),
+        );
 
-        let p0 = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
+        let p0 = feed(
+            &mut pl,
+            &cfg,
+            obs1.clone(),
+            Some(gcd(false)),
+            None,
+            1_000,
+            None,
+        );
         assert!(!p0.casting_transition.is_casting_transition);
         assert!(!should_burst_poll(true, &p0.casting_transition));
 
         // Slow settlement: stays extinguished inside 500ms cap, burst-polls at 90ms, never re-lights old A
-        let p_cast = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(true)), None, 1_300, None);
+        let p_cast = feed(
+            &mut pl,
+            &cfg,
+            obs1.clone(),
+            Some(gcd(true)),
+            None,
+            1_300,
+            None,
+        );
         assert!(p_cast.casting_transition.is_casting_transition);
         assert!(!should_burst_poll(true, &p_cast.casting_transition)); // Casting uses 220ms
         for ts in [2_000u64, 2_090, 2_270] {
-            let pw = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, ts, None);
-            assert_eq!(pw.casting_transition.gate_phase, TurnGatePhase::PostGcdSettle);
+            let pw = feed(
+                &mut pl,
+                &cfg,
+                obs1.clone(),
+                Some(gcd(false)),
+                None,
+                ts,
+                None,
+            );
+            assert_eq!(
+                pw.casting_transition.gate_phase,
+                TurnGatePhase::PostGcdSettle
+            );
             assert!(pw.casting_transition.is_casting_transition);
             assert!(should_burst_poll(true, &pw.casting_transition));
             assert!(pw.persist_ops.is_empty());
@@ -9906,29 +10032,80 @@ mod publish_gating_tests {
                 ..Default::default()
             },
         );
-        let p2a = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 2_360, None);
+        let p2a = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            None,
+            2_360,
+            None,
+        );
         assert!(p2a.casting_transition.is_casting_transition);
-        let p2b = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 2_450, None);
+        let p2b = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            None,
+            2_450,
+            None,
+        );
         assert!(!p2b.casting_transition.is_casting_transition);
         assert!(!should_burst_poll(true, &p2b.casting_transition));
         assert_eq!(p2b.tracked_state.step, 2);
         let top1_s2 = p2b.solve_output.as_ref().expect("solved").recommendations[0].action;
 
         // Misclick non-crafting skill: >= 500ms unchanged -> restores Ready with 0 re-solves & 0 DB writes
-        let _ = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(true)), None, 3_000, None);
-        let pw1 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 3_500, None);
+        let _ = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(true)),
+            None,
+            3_000,
+            None,
+        );
+        let pw1 = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            None,
+            3_500,
+            None,
+        );
         assert!(pw1.casting_transition.is_casting_transition);
-        let pw2 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), None, 3_910, None);
+        let pw2 = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            None,
+            3_910,
+            None,
+        );
         assert!(pw2.casting_transition.is_casting_transition);
         let solves = Cell::new(0usize);
         let cb = |_: u16| solves.set(solves.get() + 1);
-        let p_res = feed(&mut pl, &cfg, obs2, Some(gcd(false)), None, 4_000, Some(&cb));
+        let p_res = feed(
+            &mut pl,
+            &cfg,
+            obs2,
+            Some(gcd(false)),
+            None,
+            4_000,
+            Some(&cb),
+        );
         assert_eq!(p_res.casting_transition.gate_phase, TurnGatePhase::Settled);
         assert!(!p_res.casting_transition.is_casting_transition);
         assert!(!should_burst_poll(true, &p_res.casting_transition));
         assert!(p_res.persist_ops.is_empty());
         assert_eq!(solves.get(), 0);
-        assert_eq!(p_res.solve_output.as_ref().expect("cached").recommendations[0].action, top1_s2);
+        assert_eq!(
+            p_res.solve_output.as_ref().expect("cached").recommendations[0].action,
+            top1_s2
+        );
     }
 
     #[test]
@@ -9938,15 +10115,47 @@ mod publish_gating_tests {
         let cfg = mk_cfg(spec.clone(), false);
         let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
         let empty = ObservedCraftingBuffs::confirmed_empty();
-        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
-        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
+        let obs1 = mk_obs(
+            &spec,
+            1,
+            0,
+            spec.max_durability,
+            680,
+            CraftCondition::Normal,
+            empty.clone(),
+        );
+        let _ = feed(
+            &mut pl,
+            &cfg,
+            obs1.clone(),
+            Some(gcd(false)),
+            None,
+            1_000,
+            None,
+        );
         let _ = feed(&mut pl, &cfg, obs1, Some(gcd(true)), None, 1_300, None);
 
         let solves = Cell::new(0usize);
         let cb = |_: u16| solves.set(solves.get() + 1);
         // Frame 1: step=2 updated, CP/orb/buff still stale (semi-settled)
-        let obs_half = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 680, CraftCondition::Normal, empty);
-        let ph = feed(&mut pl, &cfg, obs_half, Some(gcd(false)), None, 2_000, Some(&cb));
+        let obs_half = mk_obs(
+            &spec,
+            2,
+            1_200,
+            spec.max_durability - 10,
+            680,
+            CraftCondition::Normal,
+            empty,
+        );
+        let ph = feed(
+            &mut pl,
+            &cfg,
+            obs_half,
+            Some(gcd(false)),
+            None,
+            2_000,
+            Some(&cb),
+        );
         assert!(ph.casting_transition.is_casting_transition);
         assert_eq!(solves.get(), 0);
         // Frame 2: CP/orb/buff finish updating -> quiet streak resets to 1, still extinguished
@@ -9963,11 +10172,27 @@ mod publish_gating_tests {
                 ..Default::default()
             },
         );
-        let pf1 = feed(&mut pl, &cfg, obs_full.clone(), Some(gcd(false)), None, 2_090, Some(&cb));
+        let pf1 = feed(
+            &mut pl,
+            &cfg,
+            obs_full.clone(),
+            Some(gcd(false)),
+            None,
+            2_090,
+            Some(&cb),
+        );
         assert!(pf1.casting_transition.is_casting_transition);
         assert_eq!(solves.get(), 0);
         // Frame 3: 2nd identical frame -> commits & solves ONCE with full state
-        let pf2 = feed(&mut pl, &cfg, obs_full.clone(), Some(gcd(false)), None, 2_180, Some(&cb));
+        let pf2 = feed(
+            &mut pl,
+            &cfg,
+            obs_full.clone(),
+            Some(gcd(false)),
+            None,
+            2_180,
+            Some(&cb),
+        );
         assert!(!pf2.casting_transition.is_casting_transition);
         assert_eq!(solves.get(), 1);
         assert_eq!(pf2.tracked_state.condition, CraftCondition::Good);
@@ -9977,7 +10202,11 @@ mod publish_gating_tests {
         let _ = feed(&mut pl, &cfg, obs_full, Some(gcd(true)), None, 3_000, None);
         let mut released_ms = None;
         for i in 0..8u64 {
-            let cond = if i % 2 == 0 { CraftCondition::Normal } else { CraftCondition::Good };
+            let cond = if i % 2 == 0 {
+                CraftCondition::Normal
+            } else {
+                CraftCondition::Good
+            };
             let obs_osc = mk_obs(
                 &spec,
                 3,
@@ -10010,63 +10239,177 @@ mod publish_gating_tests {
         let cfg = mk_cfg(spec.clone(), true);
         let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
         let empty = ObservedCraftingBuffs::confirmed_empty();
-        let obs1 = mk_obs(&spec, 1, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+        let obs1 = mk_obs(
+            &spec,
+            1,
+            0,
+            spec.max_durability,
+            680,
+            CraftCondition::Normal,
+            empty.clone(),
+        );
 
-        let mk_avail = |action: ExpertAction, state: IconAvailabilityState| SpecialistActionAvailability {
-            action,
-            state,
-            visible_slots: u8::from(state != IconAvailabilityState::Unknown),
-            occluded_slots: 0,
-            bright_slots: u8::from(state == IconAvailabilityState::Bright),
-            disabled_slots: u8::from(state == IconAvailabilityState::Disabled),
-            learned_baseline_slots: 0,
-            v_ratio: Some(0.5),
-            chroma_ratio: Some(0.5),
-            state_gain: Some(0.5),
-            veil_alpha: Some(0.0),
-            confidence: 0.95,
-        };
+        let mk_avail =
+            |action: ExpertAction, state: IconAvailabilityState| SpecialistActionAvailability {
+                action,
+                state,
+                visible_slots: u8::from(state != IconAvailabilityState::Unknown),
+                occluded_slots: 0,
+                bright_slots: u8::from(state == IconAvailabilityState::Bright),
+                disabled_slots: u8::from(state == IconAvailabilityState::Disabled),
+                learned_baseline_slots: 0,
+                v_ratio: Some(0.5),
+                chroma_ratio: Some(0.5),
+                state_gain: Some(0.5),
+                veil_alpha: Some(0.0),
+                confidence: 0.95,
+            };
         let co_dim = HotbarSpecialistReading {
-            careful_observation: mk_avail(ExpertAction::CarefulObservation, IconAvailabilityState::Disabled),
+            careful_observation: mk_avail(
+                ExpertAction::CarefulObservation,
+                IconAvailabilityState::Disabled,
+            ),
             heart_and_soul: mk_avail(ExpertAction::HeartAndSoul, IconAvailabilityState::Unknown),
-            quick_innovation: mk_avail(ExpertAction::QuickInnovation, IconAvailabilityState::Unknown),
-            trained_perfection: mk_avail(ExpertAction::TrainedPerfection, IconAvailabilityState::Unknown),
+            quick_innovation: mk_avail(
+                ExpertAction::QuickInnovation,
+                IconAvailabilityState::Unknown,
+            ),
+            trained_perfection: mk_avail(
+                ExpertAction::TrainedPerfection,
+                IconAvailabilityState::Unknown,
+            ),
             gcd_suppressed: false,
             elapsed_ms: 0.3,
         };
 
         // Opening + Casting -> 3 consecutive bright-GCD dim frames (starting right in PostGcdSettle!)
         // commit CarefulObservation=0 on the 3rd frame without wasting an extra Settled frame.
-        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(false)), None, 1_000, None);
-        let _ = feed(&mut pl, &cfg, obs1.clone(), Some(gcd(true)), None, 1_300, None);
-        let obs2 = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 674, CraftCondition::Normal, empty.clone());
-        let p_g1 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), Some(co_dim), 1_600, None);
+        let _ = feed(
+            &mut pl,
+            &cfg,
+            obs1.clone(),
+            Some(gcd(false)),
+            None,
+            1_000,
+            None,
+        );
+        let _ = feed(
+            &mut pl,
+            &cfg,
+            obs1.clone(),
+            Some(gcd(true)),
+            None,
+            1_300,
+            None,
+        );
+        let obs2 = mk_obs(
+            &spec,
+            2,
+            1_200,
+            spec.max_durability - 10,
+            674,
+            CraftCondition::Normal,
+            empty.clone(),
+        );
+        let p_g1 = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            Some(co_dim),
+            1_600,
+            None,
+        );
         assert_eq!(p_g1.tracked_state.buffs.careful_observation_charges, 3);
-        let p_g2 = feed(&mut pl, &cfg, obs2.clone(), Some(gcd(false)), Some(co_dim), 1_690, None);
+        let p_g2 = feed(
+            &mut pl,
+            &cfg,
+            obs2.clone(),
+            Some(gcd(false)),
+            Some(co_dim),
+            1_690,
+            None,
+        );
         assert_eq!(p_g2.tracked_state.buffs.careful_observation_charges, 3);
-        let p_g3 = feed(&mut pl, &cfg, obs2, Some(gcd(false)), Some(co_dim), 1_910, None);
+        let p_g3 = feed(
+            &mut pl,
+            &cfg,
+            obs2,
+            Some(gcd(false)),
+            Some(co_dim),
+            1_910,
+            None,
+        );
         assert_eq!(p_g3.tracked_state.buffs.careful_observation_charges, 0);
 
         // StepOnly: 1st-frame change extinguishes & bursts 90ms; noise fallback restores Ready with 0 re-solves
         let mut pl_so = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
         let ps0 = feed(&mut pl_so, &cfg, obs1.clone(), None, None, 1_000, None);
         assert!(!ps0.casting_transition.is_casting_transition);
-        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &ps0.casting_transition)), 220);
+        assert_eq!(
+            compute_worker_poll_interval_ms_with_burst(
+                true,
+                true,
+                true,
+                should_burst_poll(true, &ps0.casting_transition)
+            ),
+            220
+        );
 
         let solves = Cell::new(0usize);
         let cb = |_: u16| solves.set(solves.get() + 1);
-        let obs_glitch = mk_obs(&spec, 2, 0, spec.max_durability, 680, CraftCondition::Normal, empty.clone());
+        let obs_glitch = mk_obs(
+            &spec,
+            2,
+            0,
+            spec.max_durability,
+            680,
+            CraftCondition::Normal,
+            empty.clone(),
+        );
         let pg1 = feed(&mut pl_so, &cfg, obs_glitch, None, None, 1_220, Some(&cb));
         assert!(pg1.casting_transition.is_casting_transition);
-        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &pg1.casting_transition)), 90);
+        assert_eq!(
+            compute_worker_poll_interval_ms_with_burst(
+                true,
+                true,
+                true,
+                should_burst_poll(true, &pg1.casting_transition)
+            ),
+            90
+        );
         let pg2 = feed(&mut pl_so, &cfg, obs1.clone(), None, None, 1_310, Some(&cb));
         assert!(!pg2.casting_transition.is_casting_transition);
         assert_eq!(solves.get(), 0);
-        assert_eq!(compute_worker_poll_interval_ms_with_burst(true, true, true, should_burst_poll(true, &pg2.casting_transition)), 220);
+        assert_eq!(
+            compute_worker_poll_interval_ms_with_burst(
+                true,
+                true,
+                true,
+                should_burst_poll(true, &pg2.casting_transition)
+            ),
+            220
+        );
 
         // StepOnly genuine 2-frame step advance extinguishes on frame 1, solves once on frame 2
-        let obs_s2 = mk_obs(&spec, 2, 1_200, spec.max_durability - 10, 674, CraftCondition::Good, empty);
-        let pr1 = feed(&mut pl_so, &cfg, obs_s2.clone(), None, None, 2_000, Some(&cb));
+        let obs_s2 = mk_obs(
+            &spec,
+            2,
+            1_200,
+            spec.max_durability - 10,
+            674,
+            CraftCondition::Good,
+            empty,
+        );
+        let pr1 = feed(
+            &mut pl_so,
+            &cfg,
+            obs_s2.clone(),
+            None,
+            None,
+            2_000,
+            Some(&cb),
+        );
         assert!(pr1.casting_transition.is_casting_transition);
         assert!(should_burst_poll(true, &pr1.casting_transition));
         let pr2 = feed(&mut pl_so, &cfg, obs_s2, None, None, 2_090, Some(&cb));
@@ -10075,4 +10418,3 @@ mod publish_gating_tests {
         assert_eq!(solves.get(), 1);
     }
 }
-

@@ -663,7 +663,7 @@ fn tiered_versions_and_forward_compatible_mixed_manifest_sorting_and_fallback() 
     "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
     "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
   },
-  "default_model_id": "craft-rl-v2-future",
+  "default_model_id": "craft-rl-v3-unknown-fmt",
   "models": [
     {
       "id": "craft-rl-v1",
@@ -851,22 +851,27 @@ fn tiered_versions_and_forward_compatible_mixed_manifest_sorting_and_fallback() 
         .into_iter()
         .map(|m| m.version.as_str())
         .collect();
-    assert_eq!(compat_versions, vec!["v1.1-0115", "v1.1", "v1-1230", "v1"]);
+    assert_eq!(
+        compat_versions,
+        vec!["v2", "v1.1-0115", "v1.1", "v1-1230", "v1"]
+    );
 
-    // Future ABI v2 and unknown format v3 are marked IncompatibleAppTooOld per-entry
+    // ABI v2 is compatible with ICXV_MAX_ABI == 2 (and rejected by v0.1.x abi=1 gate),
+    // while unknown format v3 is marked IncompatibleAppTooOld per-entry.
     let v2 = manifest.find_model("craft-rl-v2-future").expect("v2");
-    assert!(!v2.compatibility().is_compatible());
+    assert!(v2.compatibility().is_compatible());
+    assert!(!v2.compatibility_against(1).is_compatible());
     assert!(v2.compatibility_against(2).is_compatible());
     let v3 = manifest.find_model("craft-rl-v3-unknown-fmt").expect("v3");
     assert!(!v3.compatibility().is_compatible());
 
-    // When default_model_id is incompatible (ABI 2 > ICXV_MAX_ABI), automatic fallback picks
-    // the highest compatible version (v1.1-0115).
+    // When default_model_id is incompatible (unknown format v3), automatic fallback picks
+    // the highest compatible version (v2).
     let chosen = manifest
         .default_compatible_model()
         .expect("must pick highest compatible model");
-    assert_eq!(chosen.id, "craft-rl-v1.1-0115");
-    assert_eq!(chosen.version, "v1.1-0115");
+    assert_eq!(chosen.id, "craft-rl-v2-future");
+    assert_eq!(chosen.version, "v2");
 
     // Stale legacy EXPV-only manifest-cache.json on disk is discarded automatically by ModelManager
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1164,4 +1169,150 @@ fn model_entry_optional_summary_and_notes_url_deserialization_and_serialization(
         repo_1231.https_notes_url(),
         Some("https://craft.icexiv.top/docs/models/v1#v1-1231")
     );
+}
+
+fn make_synthetic_icxv_v2_bytes() -> Vec<u8> {
+    use craft_rl::{
+        AfterstateActivation, AfterstateFeatureVersion, AfterstateNnue, HybridSearchDefaults,
+        IcxvCheckpointV2, NNUE_H2_DIM_V21, PiTiny, WeightDtype,
+    };
+
+    let value = AfterstateNnue::new_random_with_arch(
+        AfterstateFeatureVersion::V2_1,
+        NNUE_H2_DIM_V21,
+        AfterstateActivation::LeakyRelu,
+        true,
+        true,
+        2027,
+    );
+    let policy = PiTiny::new_random(2029);
+    let ckpt = IcxvCheckpointV2::from_models(
+        &value,
+        Some(&policy),
+        WeightDtype::Fp16,
+        HybridSearchDefaults::default(),
+        Some(r#"{"abi_version":2,"note":"rl-models-test"}"#.to_string()),
+    )
+    .expect("build synthetic abi=2 checkpoint");
+    ckpt.to_bytes().expect("encode abi=2 bytes")
+}
+
+#[test]
+fn icxv_v2_download_import_and_dual_abi_hot_swap_roundtrip() {
+    let v1_bytes = make_synthetic_icxv_v1_bytes(16, 1);
+    let v2_bytes = make_synthetic_icxv_v2_bytes();
+    let v2_sha = sha256_hex(&v2_bytes);
+    let v2_ckpt = craft_rl::IcxvCheckpointV2::from_bytes(&v2_bytes).expect("parse v2");
+    let v2_fnv = format!("{:016x}", v2_ckpt.fnv1a_64);
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/cn/model-v2/craft-rl-v2.icxv".to_string(),
+        MockRoute {
+            status: 200,
+            body: v2_bytes.clone(),
+        },
+    );
+    let server = MockHttpServer::start(routes);
+
+    let entry_v2 = rl_models::ModelEntry {
+        id: "craft-rl-v2".to_string(),
+        version: "v2".to_string(),
+        display_name: "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)".to_string(),
+        summary: Some("Synthetic v2".to_string()),
+        notes_url: Some("https://craft.icexiv.top/docs/models/v2".to_string()),
+        released_at: "2027-01-02T00:00:00Z".to_string(),
+        abi_version: 2,
+        format: "icxv".to_string(),
+        arch: craft_rl::ModelArch::from_icxv_v2(&v2_ckpt),
+        capabilities: ModelCapabilities::from_icxv_abi_version(2),
+        sha256: v2_sha.clone(),
+        fnv1a_64: Some(v2_fnv),
+        size_bytes: v2_bytes.len() as u64,
+        filename: "craft-rl-v2.icxv".to_string(),
+        urls: rl_models::ModelUrls {
+            cn_cdn: Some(format!("{}/cn/model-v2/craft-rl-v2.icxv", server.base_url)),
+            github_release: None,
+        },
+        benchmarks: Default::default(),
+        min_app_version: "0.2.0".to_string(),
+        deprecated: false,
+    };
+    assert!(entry_v2.compatibility().is_compatible());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = ModelManager::new(ModelManagerConfig {
+        models_dir: tmp.path().join("models"),
+        cache_dir: tmp.path().join("cache"),
+        dev_rl_dir: None,
+        manifest_endpoints: vec![],
+        allow_insecure_http: true,
+        ..ModelManagerConfig::default()
+    })
+    .expect("create manager");
+
+    // 1. Download & verify abi=2 via mock mirror
+    let (installed_v2, src) = mgr
+        .download_and_install(&entry_v2, |_| {})
+        .expect("download & install abi=2");
+    assert_eq!(src, MirrorSource::CnCdn);
+    assert_eq!(installed_v2.abi_version, 2);
+    assert_eq!(installed_v2.metadata.feature_dim, 296);
+    assert_eq!(installed_v2.metadata.hidden_dim, 256);
+    assert_eq!(installed_v2.metadata.num_value_heads, 2);
+    assert_eq!(installed_v2.metadata.num_params, 125_867);
+    assert_eq!(
+        mgr.resolve_local_file_for_entry(&entry_v2),
+        Some(installed_v2.path.clone())
+    );
+
+    // 2. Local import of both v1 and v2 checkpoints
+    let v1_path = tmp.path().join("craft-rl-v1.icxv");
+    std::fs::write(&v1_path, &v1_bytes).expect("write v1");
+    let imported_v1 = mgr.import_local_file(&v1_path).expect("import v1");
+    assert_eq!(imported_v1.abi_version, 1);
+
+    let imported_v2 = mgr
+        .import_local_file(&installed_v2.path)
+        .expect("import v2");
+    assert_eq!(imported_v2.abi_version, 2);
+    assert_eq!(imported_v2.sha256, v2_sha);
+
+    // 3. Hot-swap v1 -> v2 -> v1 in ActiveModelStore
+    let store = ActiveModelStore::new();
+    let loaded_v1 = store.hot_swap_installed(&imported_v1).expect("swap v1");
+    assert_eq!(loaded_v1.abi_version, 1);
+    assert!(loaded_v1.v1_evaluator().is_some());
+    assert!(loaded_v1.v2_hybrid().is_none());
+
+    let loaded_v2 = store.hot_swap_installed(&installed_v2).expect("swap v2");
+    assert_eq!(loaded_v2.abi_version, 2);
+    assert!(loaded_v2.v1_evaluator().is_none());
+    assert!(loaded_v2.v2_hybrid().is_some());
+    assert_eq!(
+        store.current_handle().map(|h| h.abi_version()),
+        Some(craft_rl::ICXV_ABI_VERSION_V2)
+    );
+
+    let loaded_v1_again = store
+        .hot_swap_installed(&imported_v1)
+        .expect("swap back v1");
+    assert_eq!(loaded_v1_again.abi_version, 1);
+    assert!(loaded_v1_again.v1_evaluator().is_some());
+
+    // 4. Default weights candidates probe craft-rl-v2.icxv before v1-1231 and v1
+    let candidates = rl_models::default_rl_weights_candidates();
+    let pos_v2 = candidates
+        .iter()
+        .position(|p| p.file_name().and_then(|n| n.to_str()) == Some("craft-rl-v2.icxv"))
+        .expect("craft-rl-v2.icxv in candidates");
+    let pos_v1_1231 = candidates
+        .iter()
+        .position(|p| p.file_name().and_then(|n| n.to_str()) == Some("craft-rl-v1-1231.icxv"))
+        .expect("craft-rl-v1-1231.icxv in candidates");
+    let pos_v1 = candidates
+        .iter()
+        .position(|p| p.file_name().and_then(|n| n.to_str()) == Some("craft-rl-v1.icxv"))
+        .expect("craft-rl-v1.icxv in candidates");
+    assert!(pos_v2 < pos_v1_1231 && pos_v1_1231 < pos_v1);
 }

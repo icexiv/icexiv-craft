@@ -20,7 +20,7 @@ MAX_MANIFEST_BYTES = 256 * 1024
 ICXV_MAGIC = b"ICXV"
 ICXV_HEADER_SIZE = 64
 ICXV_TRAILER_SIZE = 40
-ICXV_MAX_ABI = 1
+ICXV_MAX_ABI = 2
 CANONICAL_FORMAT = "icxv"
 PUBLISHED_EXT = ".icxv"
 DEFAULT_DEPLOY_HOST = "deploy@icexiv.top"
@@ -34,11 +34,19 @@ ICXV_FLAG_HAS_FILM = 0x0001
 ICXV_FLAG_HAS_HEAD_ACT = 0x0002
 ICXV_KNOWN_HEADER_FLAGS = ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT
 
+ICXV_V2_FLAG_HAS_POLICY = 0x0001
+ICXV_V2_FLAG_V_PAIRWISE = 0x0002
+ICXV_V2_FLAG_V_COND_DUELING = 0x0004
+ICXV_V2_KNOWN_HEADER_FLAGS = (
+    ICXV_V2_FLAG_HAS_POLICY | ICXV_V2_FLAG_V_PAIRWISE | ICXV_V2_FLAG_V_COND_DUELING
+)
+
 TLV_FLAG_REQUIRED = 0x0001
 TLV_TAG_ACTION_TABLE = 0x0001
 TLV_TAG_FEATURE_SCHEMA = 0x0002
 TLV_TAG_HEAD_SPEC = 0x0003
 TLV_TAG_FILM_SPEC = 0x0004
+TLV_TAG_HYBRID_SPEC = 0x0005
 TLV_TAG_METADATA_JSON = 0x0010
 
 WEIGHT_DTYPE_FP32 = 0
@@ -50,6 +58,22 @@ WEIGHT_DTYPE_ELEM_BYTES = {
 
 BACKBONE_PRELN_SILU = 1
 BACKBONE_PRELN_SWIGLU = 2
+BACKBONE_HYBRID_AFTERSTATE_NNUE = 3
+
+NNUE_H1_DIM = 256
+NNUE_H3_DIM = 32
+NNUE_OUT_DIM = 2
+NNUE_COND_DUEL_DIM = 11
+NNUE_MAX_H2_DIM = 128
+V_FEATURE_VERSION_DIMS = {
+    0: 367,
+    1: 296,
+}
+
+PI_TINY_IN_DIM = 272
+PI_TINY_H1_DIM = 112
+PI_TINY_H2_DIM = 56
+PI_TINY_OUT_DIM = 38
 
 MODEL_VERSION_RE = re.compile(
     r"^v([1-9][0-9]*)(?:\.([1-9][0-9]*))?(?:-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$"
@@ -144,6 +168,7 @@ CAPABILITY_RULES = {
     "expected_steps": (1, 128, 38, 8),
     "auto_speed_mode": (1, 128, 38, 8),
     "full_38_actions": (1, 128, 38, 8),
+    "hybrid_mcts": (2, 128, 38, 2),
 }
 
 
@@ -243,12 +268,271 @@ def expected_icxv_tensor_layout(
     return tensor_bytes, param_count
 
 
+def expected_icxv_v2_tensor_layout(
+    *,
+    v_in_dim: int,
+    v_h1_dim: int,
+    v_h2_dim: int,
+    v_h3_dim: int,
+    pi_in_dim: int,
+    pi_h1_dim: int,
+    pi_h2_dim: int,
+    num_actions: int,
+    weight_dtype: int,
+    has_policy: bool,
+    has_v_pairwise: bool,
+    has_v_cond_dueling: bool,
+) -> tuple[int, int]:
+    """Return `(expected_tensor_bytes, param_count)` matching `expected_tensor_bytes_v2` in `icxv.rs`."""
+    elem_bytes = WEIGHT_DTYPE_ELEM_BYTES.get(weight_dtype)
+    if elem_bytes is None:
+        raise ValueError(f"unsupported ICXV weight_dtype={weight_dtype} (expected 0=FP32 or 1=FP16)")
+
+    v_w2_in = v_h1_dim // 2 if has_v_pairwise else v_h1_dim
+    v_duel_mat = v_h3_dim * NNUE_COND_DUEL_DIM if has_v_cond_dueling else 0
+    v_duel_bias = NNUE_COND_DUEL_DIM if has_v_cond_dueling else 0
+    v_mat = v_in_dim * v_h1_dim + v_w2_in * v_h2_dim + v_h2_dim * v_h3_dim + v_h3_dim * NNUE_OUT_DIM + v_duel_mat
+    v_bias = v_h1_dim + v_h2_dim + v_h3_dim + NNUE_OUT_DIM + v_duel_bias
+
+    p_mat = 0
+    p_bias = 0
+    if has_policy:
+        p_mat = pi_in_dim * pi_h1_dim + pi_h1_dim * pi_h2_dim + pi_h2_dim * num_actions
+        p_bias = pi_h1_dim + pi_h2_dim + num_actions
+
+    tensor_bytes = (v_mat + p_mat) * elem_bytes + (v_bias + p_bias) * 4
+    param_count = v_mat + v_bias + p_mat + p_bias
+    return tensor_bytes, param_count
+
+
+def _inspect_icxv_v2_bytes(data: bytes) -> IcxvHeader:
+    (
+        _magic,
+        abi_version,
+        header_size,
+        tlv_count,
+        flags,
+        weight_dtype,
+        backbone_id,
+        v_activation,
+        pi_activation,
+        v_in_dim,
+        v_h1_dim,
+        v_h2_dim,
+        v_h3_dim,
+        pi_in_dim,
+        pi_h1_dim,
+        pi_h2_dim,
+        num_actions,
+        v_feature_version,
+        pi_feature_version,
+        reserved,
+        tensor_offset,
+        tensor_bytes,
+    ) = struct.unpack("<4sHHHHBBBBHHHHHHHHHH12sQQ", data[:ICXV_HEADER_SIZE])
+
+    if abi_version != 2:
+        raise ValueError(f"unexpected ICXV v2 abi_version={abi_version}")
+    if header_size != ICXV_HEADER_SIZE:
+        raise ValueError(f"invalid ICXV header_size={header_size} (expected {ICXV_HEADER_SIZE})")
+    if (flags & ~ICXV_V2_KNOWN_HEADER_FLAGS) != 0:
+        raise ValueError(f"unknown ICXV abi=2 header flags={flags:#06x}")
+    if weight_dtype not in WEIGHT_DTYPE_ELEM_BYTES:
+        raise ValueError(f"unsupported ICXV weight_dtype={weight_dtype} (expected 0=FP32 or 1=FP16)")
+    if backbone_id != BACKBONE_HYBRID_AFTERSTATE_NNUE:
+        raise ValueError(
+            f"unsupported ICXV abi=2 backbone_id={backbone_id} (expected {BACKBONE_HYBRID_AFTERSTATE_NNUE})"
+        )
+    if v_activation not in (0, 1, 2):
+        raise ValueError(f"unknown ICXV abi=2 v_activation={v_activation}")
+    if any(b != 0 for b in reserved):
+        raise ValueError("non-zero ICXV abi=2 reserved header bytes [36..48]")
+
+    expected_v_in = V_FEATURE_VERSION_DIMS.get(v_feature_version)
+    if expected_v_in is None:
+        raise ValueError(f"unknown ICXV abi=2 v_feature_version={v_feature_version}")
+    if (
+        v_in_dim != expected_v_in
+        or v_h1_dim != NNUE_H1_DIM
+        or v_h3_dim != NNUE_H3_DIM
+        or not (16 <= v_h2_dim <= NNUE_MAX_H2_DIM)
+        or (v_h2_dim % 8) != 0
+    ):
+        raise ValueError(
+            f"invalid ICXV abi=2 V_as shape: {v_in_dim}->{v_h1_dim}->{v_h2_dim}->{v_h3_dim}"
+        )
+
+    has_policy = bool(flags & ICXV_V2_FLAG_HAS_POLICY)
+    has_v_pairwise = bool(flags & ICXV_V2_FLAG_V_PAIRWISE)
+    has_v_cond_dueling = bool(flags & ICXV_V2_FLAG_V_COND_DUELING)
+    if has_policy:
+        if (
+            pi_in_dim != PI_TINY_IN_DIM
+            or pi_h1_dim != PI_TINY_H1_DIM
+            or pi_h2_dim != PI_TINY_H2_DIM
+            or num_actions != PI_TINY_OUT_DIM
+            or pi_activation != 2
+            or pi_feature_version != 2
+        ):
+            raise ValueError(
+                f"invalid ICXV abi=2 PiTiny shape/spec: {pi_in_dim}->{pi_h1_dim}->{pi_h2_dim}->{num_actions} "
+                f"act={pi_activation} fv={pi_feature_version}"
+            )
+    elif num_actions != PI_TINY_OUT_DIM:
+        raise ValueError(f"ICXV abi=2 num_actions must be {PI_TINY_OUT_DIM}, got {num_actions}")
+
+    if tensor_offset < ICXV_HEADER_SIZE or (tensor_offset % 16) != 0:
+        raise ValueError(f"invalid ICXV tensor_offset={tensor_offset} (must be >= 64 and 16B-aligned)")
+
+    body_end = tensor_offset + tensor_bytes
+    if body_end + ICXV_TRAILER_SIZE != len(data):
+        raise ValueError(
+            f"ICXV length mismatch: tensor_offset({tensor_offset}) + tensor_bytes({tensor_bytes}) + 40 != len({len(data)})"
+        )
+
+    body = data[:body_end]
+    trailer = data[body_end:]
+    (recorded_fnv,) = struct.unpack("<Q", trailer[:8])
+    actual_fnv = fnv1a_64(body)
+    if recorded_fnv != actual_fnv:
+        raise ValueError(
+            f"ICXV FNV-1a-64 checksum mismatch: recorded {recorded_fnv:016x} != actual {actual_fnv:016x}"
+        )
+    recorded_sha = trailer[8:40]
+    actual_body_sha = hashlib.sha256(body).digest()
+    if recorded_sha != actual_body_sha:
+        raise ValueError("ICXV trailer SHA-256 checksum mismatch")
+
+    pos = ICXV_HEADER_SIZE
+    seen_tags: set[int] = set()
+    has_action_table = False
+    has_hybrid_spec = False
+
+    for _ in range(tlv_count):
+        if pos + 8 > tensor_offset:
+            raise ValueError("ICXV TLV header truncated before tensor_offset")
+        tag, tlv_flags, tlv_len = struct.unpack("<HHI", data[pos : pos + 8])
+        pos += 8
+        pad = (4 - (tlv_len % 4)) % 4
+        if pos + tlv_len + pad > tensor_offset:
+            raise ValueError(f"ICXV TLV {tag:#06x} payload overflows tensor_offset")
+        payload = data[pos : pos + tlv_len]
+        pad_bytes = data[pos + tlv_len : pos + tlv_len + pad]
+        if any(b != 0 for b in pad_bytes):
+            raise ValueError(f"ICXV TLV {tag:#06x} has non-zero 4-byte padding")
+        pos += tlv_len + pad
+
+        if tag in seen_tags and tag in (
+            TLV_TAG_ACTION_TABLE,
+            TLV_TAG_HYBRID_SPEC,
+            TLV_TAG_METADATA_JSON,
+        ):
+            raise ValueError(f"duplicate ICXV abi=2 TLV tag {tag:#06x}")
+        seen_tags.add(tag)
+
+        if tag == TLV_TAG_ACTION_TABLE:
+            names = payload.decode("utf-8").split(",") if payload else []
+            if (
+                len(names) != num_actions
+                or any(not n or any(ch.isspace() or ch == "\x00" for ch in n) for n in names)
+                or len(set(names)) != num_actions
+            ):
+                raise ValueError(
+                    f"ICXV ACTION_TABLE invalid: count={len(names)} expected={num_actions}"
+                )
+            has_action_table = True
+        elif tag == TLV_TAG_HYBRID_SPEC:
+            try:
+                spec = json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"ICXV abi=2 HYBRID_SPEC invalid JSON: {exc}") from exc
+            if not isinstance(spec, dict) or not isinstance(spec.get("search_defaults"), dict):
+                raise ValueError("ICXV abi=2 HYBRID_SPEC must be a JSON object with search_defaults")
+            v_blocks = spec.get("value_feature_blocks", [])
+            if not isinstance(v_blocks, list):
+                raise ValueError("ICXV abi=2 HYBRID_SPEC value_feature_blocks must be a list")
+            if v_blocks:
+                v_sum = sum(int(b["dim"]) for b in v_blocks if isinstance(b, dict) and "dim" in b)
+                if len(v_blocks) != sum(1 for b in v_blocks if isinstance(b, dict) and "dim" in b) or v_sum != v_in_dim:
+                    raise ValueError(
+                        f"ICXV abi=2 HYBRID_SPEC value_feature_blocks dim sum {v_sum} != v_in_dim {v_in_dim}"
+                    )
+            p_blocks = spec.get("policy_feature_blocks", [])
+            if not isinstance(p_blocks, list):
+                raise ValueError("ICXV abi=2 HYBRID_SPEC policy_feature_blocks must be a list")
+            if has_policy and p_blocks:
+                p_sum = sum(int(b["dim"]) for b in p_blocks if isinstance(b, dict) and "dim" in b)
+                if len(p_blocks) != sum(1 for b in p_blocks if isinstance(b, dict) and "dim" in b) or p_sum != pi_in_dim:
+                    raise ValueError(
+                        f"ICXV abi=2 HYBRID_SPEC policy_feature_blocks dim sum {p_sum} != pi_in_dim {pi_in_dim}"
+                    )
+            has_hybrid_spec = True
+        elif tag == TLV_TAG_METADATA_JSON:
+            payload.decode("utf-8")
+        elif tlv_flags & TLV_FLAG_REQUIRED:
+            raise ValueError(f"unknown REQUIRED ICXV abi=2 TLV tag {tag:#06x}")
+
+    expected_offset = ((pos + 15) // 16) * 16
+    if expected_offset != tensor_offset:
+        raise ValueError(
+            f"unexpected gap between TLV stream end ({pos}, aligned {expected_offset}) and tensor_offset ({tensor_offset})"
+        )
+    if any(b != 0 for b in data[pos:tensor_offset]):
+        raise ValueError("non-zero 16-byte alignment padding before tensor_offset")
+
+    if not has_action_table or not has_hybrid_spec:
+        raise ValueError("missing required ICXV abi=2 TLV (ACTION_TABLE / HYBRID_SPEC)")
+
+    exp_tensor_bytes, param_count = expected_icxv_v2_tensor_layout(
+        v_in_dim=v_in_dim,
+        v_h1_dim=v_h1_dim,
+        v_h2_dim=v_h2_dim,
+        v_h3_dim=v_h3_dim,
+        pi_in_dim=pi_in_dim,
+        pi_h1_dim=pi_h1_dim,
+        pi_h2_dim=pi_h2_dim,
+        num_actions=num_actions,
+        weight_dtype=weight_dtype,
+        has_policy=has_policy,
+        has_v_pairwise=has_v_pairwise,
+        has_v_cond_dueling=has_v_cond_dueling,
+    )
+    if exp_tensor_bytes != tensor_bytes:
+        raise ValueError(
+            f"ICXV abi=2 tensor payload size mismatch: got {tensor_bytes}B, expected {exp_tensor_bytes}B"
+        )
+
+    return IcxvHeader(
+        abi_version=abi_version,
+        flags=flags,
+        weight_dtype=weight_dtype,
+        backbone_id=backbone_id,
+        feature_dim=v_in_dim,
+        hidden_dim=v_h1_dim,
+        ff_dim=v_h2_dim,
+        num_res_blocks=0,
+        action_dim=num_actions,
+        value_heads=NNUE_OUT_DIM,
+        has_film=False,
+        param_count=param_count,
+        size_bytes=len(data),
+        fnv1a_64=f"{actual_fnv:016x}",
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
 def inspect_icxv_bytes(data: bytes) -> IcxvHeader:
     min_len = ICXV_HEADER_SIZE + ICXV_TRAILER_SIZE
     if len(data) < min_len:
         raise ValueError(f"ICXV binary truncated ({len(data)} < {min_len} bytes)")
     if data[:4] != ICXV_MAGIC:
         raise ValueError(f"invalid ICXV magic {data[:4]!r} (expected {ICXV_MAGIC!r})")
+
+    (peek_abi,) = struct.unpack("<H", data[4:6])
+    if peek_abi == 2:
+        return _inspect_icxv_v2_bytes(data)
+    if peek_abi != 1:
+        raise ValueError(f"unsupported ICXV abi_version={peek_abi} (supported 1..={ICXV_MAX_ABI})")
 
     (
         _magic,
@@ -451,14 +735,15 @@ def validate_capabilities(model_id: str, capabilities: list[str], header: IcxvHe
         if rule is None:
             raise ValueError(f"model {model_id!r}: unknown capability {cap!r}")
         min_abi, min_f, min_a, min_v = rule
+        eff_min_v = min(min_v, NNUE_OUT_DIM) if header.abi_version >= 2 else min_v
         if (
             header.abi_version < min_abi
             or header.feature_dim < min_f
             or header.action_dim < min_a
-            or header.value_heads < min_v
+            or header.value_heads < eff_min_v
         ):
             raise ValueError(
-                f"model {model_id!r}: capability {cap!r} requires abi>={min_abi}, f>={min_f}, a>={min_a}, v>={min_v}, "
+                f"model {model_id!r}: capability {cap!r} requires abi>={min_abi}, f>={min_f}, a>={min_a}, v>={eff_min_v}, "
                 f"but binary has abi={header.abi_version}, f={header.feature_dim}, a={header.action_dim}, v={header.value_heads}"
             )
     if "expert_puct" not in seen:

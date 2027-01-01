@@ -635,17 +635,34 @@ impl ActiveModelInfo {
             } else {
                 format!("{:.1} KB", self.size_bytes as f64 / 1024.0)
             };
+            let arch_tag = if self.abi_version >= 2 || self.num_res_blocks == 0 {
+                "Hybrid".to_string()
+            } else {
+                format!("{}×Block", self.num_res_blocks)
+            };
             format!(
-                "{} · {}d/{}a/{}v · H={} · {}×Block · {}",
+                "{} · {}d/{}a/{}v · H={} · {} · {}",
                 self.id,
                 self.feature_dim,
                 self.action_dim,
                 self.value_heads,
                 self.hidden_dim,
-                self.num_res_blocks,
+                arch_tag,
                 size_label,
             )
         }
+    }
+}
+
+fn active_engine_badge(model_store: &ActiveModelStore) -> String {
+    match model_store.current_handle() {
+        Some(rl_models::RlModelHandle::V2Hybrid(_)) => "Hybrid-v2".to_string(),
+        Some(rl_models::RlModelHandle::V1(_)) => ExpertSolverEngine::default_for_weights(true)
+            .short_badge()
+            .to_string(),
+        None => ExpertSolverEngine::default_for_weights(false)
+            .short_badge()
+            .to_string(),
     }
 }
 
@@ -3223,7 +3240,11 @@ impl AppState {
         });
         if let Some(ref out) = payload.solve_output {
             self.live.in_deterministic_kill_zone = out.in_deterministic_kill_zone;
-            self.live.engine_badge = out.engine_used.short_badge().to_string();
+            self.live.engine_badge = if out.auto_stance_label.contains("Hybrid") {
+                "Hybrid-v2".to_string()
+            } else {
+                out.engine_used.short_badge().to_string()
+            };
             self.live.solve_elapsed_us = out.elapsed_us;
             self.live.solve_elapsed_ms = if out.elapsed_us > 0 {
                 out.elapsed_us as f32 / 1000.0
@@ -3997,10 +4018,7 @@ impl AppState {
             }
         }
 
-        self.live.engine_badge =
-            ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
-                .short_badge()
-                .to_string();
+        self.live.engine_badge = active_engine_badge(&self.model_store);
     }
 
     /// Effective FF14 viewport/frame size used for HUD placement, Settings Virtual HUD Canvas,
@@ -5059,7 +5077,7 @@ impl AppState {
                     && let Some(mut sandbox) = self.sim_sandbox.take()
                 {
                     let profile = self.effective_profile();
-                    let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+                    let rl_model = self.model_store.current_handle();
                     let speed_pref = self.config.speed_mode();
                     let out = sandbox.finish_cosmic_mission(&profile, rl_model, speed_pref);
                     self.sim_sandbox = Some(sandbox);
@@ -5236,10 +5254,7 @@ impl AppState {
                                 self.config.active_model_id = Some(inst.id);
                                 self.config.active_model_path = Some(inst.path);
                                 self.model_rev = self.model_rev.wrapping_add(1);
-                                self.live.engine_badge =
-                                    ExpertSolverEngine::default_for_weights(true)
-                                        .short_badge()
-                                        .to_string();
+                                self.live.engine_badge = active_engine_badge(&self.model_store);
                                 self.push_worker_config();
                                 self.sync_local_api_health_and_bindings();
                                 self.persist_config();
@@ -5716,7 +5731,7 @@ impl AppState {
         };
         let job = self.config.selected_job;
         let profile = self.effective_profile();
-        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_model = self.model_store.current_handle();
         let speed_pref = self.config.speed_mode();
         if scene.is_cosmic_mission_preset() {
             self.config.experimental_cosmic_mission_mode = true;
@@ -5740,7 +5755,7 @@ impl AppState {
             return;
         };
         let profile = self.effective_profile();
-        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_model = self.model_store.current_handle();
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
@@ -5756,7 +5771,7 @@ impl AppState {
         };
         let job = self.config.selected_job;
         let profile = self.effective_profile();
-        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_model = self.model_store.current_handle();
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
@@ -5776,7 +5791,7 @@ impl AppState {
             return;
         };
         let profile = self.effective_profile();
-        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_model = self.model_store.current_handle();
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
@@ -5791,7 +5806,7 @@ impl AppState {
             return;
         };
         let profile = self.effective_profile();
-        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let rl_model = self.model_store.current_handle();
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
@@ -6719,11 +6734,7 @@ impl AppState {
                             self.config.active_model_id = Some(model_id);
                             self.config.active_model_path = Some(inst.path);
                             self.model_rev = self.model_rev.wrapping_add(1);
-                            self.live.engine_badge = ExpertSolverEngine::default_for_weights(
-                                self.model_store.current().is_some(),
-                            )
-                            .short_badge()
-                            .to_string();
+                            self.live.engine_badge = active_engine_badge(&self.model_store);
                             self.push_worker_config();
                             self.sync_local_api_health_and_bindings();
                             self.persist_config();
@@ -7097,9 +7108,7 @@ impl AppState {
         self.config.active_model_id = None;
         self.config.active_model_path = None;
         self.model_rev = self.model_rev.wrapping_add(1);
-        self.live.engine_badge = ExpertSolverEngine::default_for_weights(false)
-            .short_badge()
-            .to_string();
+        self.live.engine_badge = active_engine_badge(&self.model_store);
         self.push_worker_config();
         self.sync_local_api_health_and_bindings();
         self.persist_config();
@@ -7615,21 +7624,22 @@ impl AppState {
             .clone()
             .unwrap_or_else(audit_sample_manifest);
         if !manifest.models.iter().any(|m| m.abi_version > APP_MAX_ABI) {
+            let next_abi = APP_MAX_ABI + 1;
             manifest.models.push(ModelEntry {
-                id: "craft-rl-v2-nextgen".to_string(),
-                version: "v2".to_string(),
-                display_name: "NextGen Craft RL v2 (未来架构预览)".to_string(),
+                id: "craft-rl-v3-nextgen".to_string(),
+                version: format!("v{next_abi}"),
+                display_name: format!("NextGen Craft RL v{next_abi} (未来架构预览)"),
                 summary: Some("实验性下一代模型架构，需升级新版客户端。".to_string()),
                 notes_url: Some("https://craft.icexiv.top/docs/models/".to_string()),
                 released_at: "2027-06-01T00:00:00Z".to_string(),
-                abi_version: 2,
+                abi_version: next_abi,
                 format: "icxv".to_string(),
                 arch: ModelArch {
-                    feature_dim: 160,
+                    feature_dim: 320,
                     hidden_dim: 256,
-                    num_res_blocks: 6,
+                    num_res_blocks: 0,
                     action_dim: 40,
-                    value_heads: 8,
+                    value_heads: 2,
                     param_count: 820_000,
                 },
                 capabilities: ModelCapabilities::new([
@@ -7641,16 +7651,14 @@ impl AppState {
                 sha256: "a".repeat(64),
                 fnv1a_64: None,
                 size_bytes: 1_640_000,
-                filename: "craft-rl-v2.icxv".to_string(),
+                filename: format!("craft-rl-v{next_abi}.icxv"),
                 urls: ModelUrls {
-                    cn_cdn: Some(
-                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v2.icxv"
-                            .to_string(),
-                    ),
-                    github_release: Some(
-                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v2.icxv"
-                            .to_string(),
-                    ),
+                    cn_cdn: Some(format!(
+                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v{next_abi}/craft-rl-v{next_abi}.icxv"
+                    )),
+                    github_release: Some(format!(
+                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v{next_abi}/craft-rl-v{next_abi}.icxv"
+                    )),
                 },
                 benchmarks: ModelBenchmarks::default(),
                 min_app_version: "0.3.0".to_string(),

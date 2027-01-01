@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 
 use craft_sim::{ExpertAction, ExpertRecipeSpec, ExpertSim, ExpertState, UtilityWeights};
 
@@ -217,7 +217,7 @@ impl RlModelHandle {
     pub fn from_icxv_bytes(bytes: &[u8]) -> Result<Self, String> {
         match AnyIcxvCheckpoint::from_bytes(bytes).map_err(|e| e.to_string())? {
             AnyIcxvCheckpoint::V1(ckpt) => {
-                let model = IcxvModel::from_checkpoint(*ckpt);
+                let model = IcxvModel::try_from_checkpoint(*ckpt).map_err(|e| e.to_string())?;
                 Ok(Self::V1(Arc::new(MlpPolicyValueEvaluator::from_icxv(
                     model, None,
                 ))))
@@ -228,10 +228,50 @@ impl RlModelHandle {
         }
     }
 
-    /// Load any `ICXV` checkpoint (`abi=1` or `abi=2`) from a file path.
+    /// Load any `ICXV` checkpoint (`abi=1` or `abi=2`) from a file path, populating file metadata.
     pub fn load_icxv_file(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_icxv_bytes(&bytes)
+        let modified_unix_ms = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.icxv")
+            .to_string();
+        match AnyIcxvCheckpoint::from_bytes(&bytes).map_err(|e| e.to_string())? {
+            AnyIcxvCheckpoint::V1(ckpt) => {
+                let model = IcxvModel::try_from_checkpoint(*ckpt).map_err(|e| e.to_string())?;
+                let h = model.header();
+                let meta = RlModelMetadata {
+                    path: path.to_path_buf(),
+                    file_name,
+                    format_version: u32::from(h.abi_version),
+                    feature_dim: usize::from(h.feature_dim),
+                    num_actions: usize::from(h.num_actions),
+                    num_value_heads: usize::from(h.num_value_logits),
+                    hidden_dim: usize::from(h.hidden_dim),
+                    num_res_blocks: usize::from(h.num_blocks),
+                    num_params: model.num_params(),
+                    file_size_bytes: bytes.len() as u64,
+                    modified_unix_ms,
+                };
+                Ok(Self::V1(Arc::new(MlpPolicyValueEvaluator::from_icxv(
+                    model,
+                    Some(meta),
+                ))))
+            }
+            AnyIcxvCheckpoint::V2(ckpt) => {
+                let mut hybrid = HybridV2Model::from_icxv_v2(*ckpt)?;
+                hybrid.metadata.path = path.to_path_buf();
+                hybrid.metadata.file_name = file_name;
+                hybrid.metadata.file_size_bytes = bytes.len() as u64;
+                hybrid.metadata.modified_unix_ms = modified_unix_ms;
+                Ok(Self::V2Hybrid(Arc::new(hybrid)))
+            }
+        }
     }
 
     #[inline]
@@ -539,7 +579,63 @@ impl HybridDualBoxPool {
         }
         let (f0, _) = self.estimate_recipe_nn(&eval_spec, duty_action, 0, model);
         let (f1, _) = self.estimate_recipe_nn(&eval_spec, duty_action, 1, model);
+        let f0 = f0.max(0.01);
+        let f1 = f1.max(f0);
         (f0, f1)
+    }
+
+    /// Refine a `Mastery3Stage` craft's `(b_low, b_high, tau)` using cached `< 20 us` 1-ply
+    /// zero-shot `V_as` calibration (aligned 1-to-1 with `DualBoxSolverPool::refine_mastery3_bracket`).
+    pub fn refine_mastery3_bracket(
+        &mut self,
+        stage_idx: u8,
+        pool_at_start: u8,
+        base_spec: &ExpertRecipeSpec,
+        duty_action: HybridDutyAction,
+        model: &Arc<HybridV2Model>,
+    ) -> (u8, u8, f32) {
+        if pool_at_start == 0 {
+            return (0, 0, DEFAULT_HYBRID_DUALBOX_TAU);
+        }
+        if pool_at_start == 1 {
+            return (1, 1, DEFAULT_HYBRID_DUALBOX_TAU);
+        }
+        let (p1, _) = self.estimate_recipe_nn(base_spec, duty_action, 1, model);
+        let p2 = if pool_at_start >= 3 && p1 < 0.91 {
+            Some(self.estimate_recipe_nn(base_spec, duty_action, 2, model).0)
+        } else {
+            None
+        };
+        crate::dualbox::refine_mastery3_bracket_from_probs(stage_idx, pool_at_start, p1, p2)
+    }
+
+    /// Execute a single-craft (or Cosmic `cap1-litas1`) step on `slot 0` using `HybridMcts`
+    /// with frozen Plan B defaults (`tree_reuse=true, atm=true, closeout_cert=true,
+    /// enable_cond_duel=false, enable_neyman_voi=false, max_steps=160`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_single_step(
+        &mut self,
+        model: &HybridV2Model,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        budget_ms: u64,
+        speed_preference: SpeedPreferenceMode,
+        collectible_goal_mode: CollectibleGoalMode,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ExpertSolveOutput {
+        let out = self.solve_slot(
+            0,
+            model,
+            state,
+            spec,
+            budget_ms,
+            true,
+            speed_preference,
+            collectible_goal_mode,
+            cancel_flag,
+        );
+        let u_eff = self.slots[0].solver.config.step_cost_u;
+        afterstate_output_to_expert_output(&out, state, spec, u_eff)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -585,6 +681,7 @@ impl HybridDualBoxPool {
             }
             SpeedPreferenceMode::Manual(v) => v.clamp(0.0, 1.0),
         };
+        let uw_arr = weights.as_array();
         let mut sig = 0xCBF2_9CE4_8422_2325u64;
         for v in [
             u64::from(eff_spec.recipe_level),
@@ -594,8 +691,22 @@ impl HybridDualBoxPool {
             u64::from(eff_spec.base_progress),
             u64::from(eff_spec.base_quality),
             u64::from(eff_spec.max_cp),
+            u64::from(eff_spec.job_level),
+            u64::from(eff_spec.recipe_job_level),
             u64::from(eff_spec.stellar_steady_hand_charges),
             u64::from(eff_spec.material_miracle_charges),
+            u64::from(eff_spec.is_expert),
+            u64::from(eff_spec.is_collectable),
+            u64::from(eff_spec.specialist),
+            u64::from(eff_spec.splendorous_good_bonus),
+            u64::from(eff_spec.conditions.source_flag.unwrap_or(0)),
+            u64::from(tiers[0]),
+            u64::from(tiers[1]),
+            u64::from(tiers[2]),
+            u64::from(uw_arr[0].to_bits()),
+            u64::from(uw_arr[1].to_bits()),
+            u64::from(uw_arr[2].to_bits()),
+            u64::from(uw_arr[3].to_bits()),
             std::ptr::from_ref(model) as u64,
         ] {
             sig ^= v;
@@ -632,8 +743,12 @@ impl HybridDualBoxPool {
             hybrid_max_mix: model.search_defaults.max_mix,
             enable_tree_reuse: true,
             enable_adaptive_time: true,
+            enable_closeout_cert: true,
+            enable_cond_duel: false,
+            enable_neyman_voi: false,
             step_cost_u: u_eff,
             horizon_rem: None,
+            max_steps: DEFAULT_SEARCH_MAX_STEPS,
             ..AfterstateSearchConfig::default()
         };
         if !allow_atm_extension {
@@ -728,6 +843,22 @@ impl HybridDualBoxPool {
             collectible_goal_mode,
             cancel_flag,
         );
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            let out_low = afterstate_output_to_expert_output(
+                &raw_low,
+                &st_low,
+                &sp_low,
+                self.slots[0].solver.config.step_cost_u,
+            );
+            return HybridDualBoxSolveOutput {
+                output: out_low,
+                used_dual_box: false,
+                chosen_charges: lo,
+                v_low: None,
+                v_high: None,
+                tree_reused: raw_low.tree_reused,
+            };
+        }
         let elapsed_low_ms = step_t0.elapsed().as_millis() as u64;
         let spend_ms = budget_ms.saturating_sub(elapsed_low_ms).max(1);
 
@@ -757,6 +888,9 @@ impl HybridDualBoxPool {
             &sp_high,
             self.slots[1].solver.config.step_cost_u,
         );
+        let total_sims = out_low.simulations.saturating_add(out_high.simulations);
+        let total_ms = out_low.elapsed_ms.saturating_add(out_high.elapsed_ms);
+        let total_us = out_low.elapsed_us.saturating_add(out_high.elapsed_us);
         let pick_high = decide_hybrid_dual_slot_choice(
             &out_low,
             &out_high,
@@ -766,24 +900,22 @@ impl HybridDualBoxPool {
         let v_low = out_low.predicted_max_quality_prob.max(out_low.win_prob);
         let v_high = out_high.predicted_max_quality_prob.max(out_high.win_prob);
 
-        if pick_high {
-            HybridDualBoxSolveOutput {
-                output: out_high,
-                used_dual_box: true,
-                chosen_charges: hi,
-                v_low: Some(v_low),
-                v_high: Some(v_high),
-                tree_reused: raw_high.tree_reused,
-            }
+        let (mut chosen, chosen_charges, tree_reused) = if pick_high {
+            (out_high, hi, raw_high.tree_reused)
         } else {
-            HybridDualBoxSolveOutput {
-                output: out_low,
-                used_dual_box: true,
-                chosen_charges: lo,
-                v_low: Some(v_low),
-                v_high: Some(v_high),
-                tree_reused: raw_low.tree_reused,
-            }
+            (out_low, lo, raw_low.tree_reused)
+        };
+        chosen.simulations = total_sims;
+        chosen.elapsed_ms = total_ms;
+        chosen.elapsed_us = total_us;
+
+        HybridDualBoxSolveOutput {
+            output: chosen,
+            used_dual_box: true,
+            chosen_charges,
+            v_low: Some(v_low),
+            v_high: Some(v_high),
+            tree_reused,
         }
     }
 }

@@ -1037,8 +1037,9 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
     assert!(check_icxv_version_abi_gate("v1.1-0115", 1, ICXV_MAX_ABI).is_ok());
     assert!(check_icxv_version_abi_gate("v1.10", 1, ICXV_MAX_ABI).is_ok());
     assert!(check_icxv_version_abi_gate("v1", 2, 2).is_err()); // major != abi_version
-    assert!(check_icxv_version_abi_gate("v2", 2, ICXV_MAX_ABI).is_err()); // abi_version > ICXV_MAX_ABI
-    assert!(check_icxv_version_abi_gate("v2", 2, 2).is_ok());
+    assert!(check_icxv_version_abi_gate("v2", 2, 1).is_err()); // v0.1.x client gate
+    assert!(check_icxv_version_abi_gate("v2", 2, ICXV_MAX_ABI).is_ok());
+    assert!(check_icxv_version_abi_gate("v3", 3, ICXV_MAX_ABI).is_err()); // abi_version > ICXV_MAX_ABI
 
     // Manifest validation, sorting by version + released_at tie-break, and per-entry forward compatibility
     let make_entry = |id: &str, ver: &str, abi: u32, fmt: &str, released_at: &str| ModelEntry {
@@ -1140,17 +1141,31 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         .collect();
     assert_eq!(
         compat_ids,
-        vec!["m-v1-10-new", "m-v1-10-old", "m-v1-2", "m-v1-1230", "m-v1"]
+        vec![
+            "m-v2",
+            "m-v1-10-new",
+            "m-v1-10-old",
+            "m-v1-2",
+            "m-v1-1230",
+            "m-v1"
+        ]
     );
-    assert_eq!(
-        manifest.default_compatible_model().unwrap().id,
-        "m-v1-10-new"
+    assert_eq!(manifest.default_compatible_model().unwrap().id, "m-v2");
+    assert!(
+        manifest
+            .find_model("m-v2")
+            .unwrap()
+            .compatibility()
+            .is_compatible()
     );
     assert!(matches!(
-        manifest.find_model("m-v2").unwrap().compatibility(),
+        manifest
+            .find_model("m-v2")
+            .unwrap()
+            .compatibility_against(1),
         CompatibilityStatus::IncompatibleAppTooOld {
             abi_version: 2,
-            max_supported_abi: ICXV_MAX_ABI,
+            max_supported_abi: 1,
             ..
         }
     ));
@@ -1174,7 +1189,8 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         .expect("repo manifest.json must stay valid");
     let entry = repo_man.find_model("craft-rl-v1").expect("craft-rl-v1");
     assert_eq!(entry.format, CANONICAL_FORMAT);
-    assert_eq!(entry.abi_version, APP_MAX_ABI);
+    assert_eq!(entry.abi_version, 1);
+    assert!(entry.abi_version <= APP_MAX_ABI);
     assert_eq!(entry.filename, "craft-rl-v1.icxv");
     assert_eq!(entry.arch.value_heads, 8);
     assert!(entry.compatibility().is_compatible());
@@ -1654,11 +1670,11 @@ fn p1_4_icxv_default_capabilities_and_manifest_fallback_ordering() {
         schema_version: 1,
         generated_at: "2027-01-15T00:00:00Z".to_string(),
         base_mirrors: Default::default(),
-        default_model_id: "m-v2-future".to_string(), // incompatible (abi_version=2 > ICXV_MAX_ABI)
+        default_model_id: "m-v3-future".to_string(), // incompatible (abi_version=3 > ICXV_MAX_ABI)
         models: vec![
             make_icxv_entry("m-v1-2-newer-ts", "v1.2", 1, "2027-01-10T00:00:00Z"),
             make_icxv_entry("m-v1-10-older-ts", "v1.10", 1, "2026-12-26T00:00:00Z"),
-            make_icxv_entry("m-v2-future", "v2", 2, "2027-02-01T00:00:00Z"),
+            make_icxv_entry("m-v3-future", "v3", 3, "2027-02-01T00:00:00Z"),
         ],
     };
     manifest.validate().expect("valid ICXV manifest");

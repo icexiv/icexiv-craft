@@ -1579,8 +1579,8 @@ mod tests {
         );
         assert!(state.active_model.capabilities.supports_expected_steps());
 
-        // Attempting to activate ABI v2 future model must be blocked safely
-        state.update(Message::ActivateModel("craft-rl-v2-nextgen".to_string()));
+        // Attempting to activate ABI v3 future model must be blocked safely
+        state.update(Message::ActivateModel("craft-rl-v3-nextgen".to_string()));
         assert_eq!(state.active_model.abi_version, 1);
         assert!(
             state
@@ -1827,10 +1827,7 @@ mod tests {
             confidence: 0.99,
         };
 
-        let rl_eval = state
-            .model_store
-            .current()
-            .map(|m| Arc::clone(&m.evaluator));
+        let rl_eval = state.model_store.current_handle();
         let payload = pipeline
             .ingest_sample(
                 "headless-test",
@@ -19522,7 +19519,11 @@ mod tests {
                             width: 44.0,
                             height: 44.0,
                             fill: None,
-                            stroke: Some((accent.with_alpha(248), 3.0, overlay::StrokeStyle::Solid)),
+                            stroke: Some((
+                                accent.with_alpha(248),
+                                3.0,
+                                overlay::StrokeStyle::Solid,
+                            )),
                             radius: 6.0,
                         },
                     );
@@ -19589,9 +19590,7 @@ mod tests {
                 let lh = 380u32;
                 let pw = (lw as f32 * dpi).round() as u32;
                 let ph = (lh as f32 * dpi).round() as u32;
-                let vp = overlay::OverlayViewport::from_target_and_frame(
-                    0, 0, lw, lh, dpi, lw, lh,
-                );
+                let vp = overlay::OverlayViewport::from_target_and_frame(0, 0, lw, lh, dpi, lw, lh);
                 let mut frame = overlay::RenderedFrame::transparent(pw, ph);
                 renderer.render_to_size_with_opacity_into(
                     &demo_scene,
@@ -19684,7 +19683,11 @@ mod tests {
         assert_eq!(reloaded2.ui_font_family, None);
 
         // 5. Headless Settings render check: 界面字体 row renders cleanly with zero overlap/clipping
-        for (dark, w, h) in [(false, 1180u32, 900u32), (true, 1180, 900), (false, 800, 640)] {
+        for (dark, w, h) in [
+            (false, 1180u32, 900u32),
+            (true, 1180, 900),
+            (false, 800, 640),
+        ] {
             let mut s = state::AppState::audit_settings_state(dark);
             s.config_path = temp_dir.join(format!("config-render-{dark}-{w}.json"));
             let (img, out) = render_audit::render_state_to_image(&mut s, w, h);
@@ -19845,5 +19848,188 @@ mod tests {
                 .any(|u| u == "https://craft.icexiv.top/docs/models/v1#v1-1231"),
             "clicking 说明 ↗ must emit OpenUrl for notes_url, got: {collected_urls:?}"
         );
+    }
+
+    #[test]
+    fn icxv_abi_v2_model_import_pipeline_cosmic_dualbox_and_sim_sandbox_e2e() {
+        use craft_rl::{
+            AfterstateActivation, AfterstateFeatureVersion, AfterstateNnue, HybridSearchDefaults,
+            IcxvCheckpointV2, NNUE_H2_DIM_V21, PiTiny, WeightDtype,
+        };
+        use vision::{SynthesisObservation, SynthesisWindowRois, ValuePair};
+
+        // 1. Build a synthetic ICXV abi=2 (Plan B shape: 296->256->Pairwise128->64->32->2+11 + PiTiny)
+        let value = AfterstateNnue::new_random_with_arch(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            true,
+            true,
+            7701,
+        );
+        let policy = PiTiny::new_random(7703);
+        let ckpt = IcxvCheckpointV2::from_models(
+            &value,
+            Some(&policy),
+            WeightDtype::Fp16,
+            HybridSearchDefaults::default(),
+            Some(r#"{"abi_version":2,"note":"helper-e2e-test"}"#.to_string()),
+        )
+        .expect("build abi=2 checkpoint");
+        let bytes = ckpt.to_bytes().expect("serialize abi=2 checkpoint");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("icexiv-helper-v2-e2e-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let v2_path = tmp_dir.join("craft-rl-v2.icxv");
+        std::fs::write(&v2_path, &bytes).expect("write v2 checkpoint");
+
+        // 2. Import via AppState (Message::ImportLocalModel) -> verifies APP_MAX_ABI == 2,
+        //    ActiveModelStore hot-swap, badge, tech_summary, engine_badge, and telemetry model_abi.
+        assert_eq!(rl_models::APP_MAX_ABI, 2);
+        let mut state = AppState::new_isolated(None);
+        state.update(Message::SetLocalImportPath(
+            v2_path.to_string_lossy().into_owned(),
+        ));
+        state.update(Message::ImportLocalModel);
+
+        assert_eq!(state.active_model.abi_version, 2);
+        assert!(state.active_model.loaded_in_memory);
+        assert_eq!(state.active_model.compact_badge(), "Craft RL v2");
+        assert!(state.active_model.tech_summary().contains("Hybrid"));
+        assert!(!state.active_model.tech_summary().contains("ICXV"));
+        assert!(!state.active_model.tech_summary().contains("ABI"));
+        assert_eq!(state.live.engine_badge, "Hybrid-v2");
+        assert_eq!(state.telemetry_model_info().abi_version, 2);
+        assert!(
+            state
+                .model_store
+                .current()
+                .and_then(|m| m.v2_hybrid())
+                .is_some(),
+            "ActiveModelStore must hold V2Hybrid handle"
+        );
+
+        // 3. Exercise LiveCopilotPipeline single-craft inference with V2Hybrid handle
+        let spec = craft_sim::damaged_waterway_component_preset(&state.effective_profile());
+        let mut pipeline = runtime::LiveCopilotPipeline::new(spec.clone(), 0);
+        let worker_cfg = runtime::SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: state.effective_profile(),
+            pinned_spec: Some(spec.clone()),
+            speed_preference: state.config.speed_mode(),
+            collectible_goal_mode: state.config.collectible_goal_mode,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
+            calibration: ffprofile::GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: state.model_rev,
+            solver_rev: state.solver_rev,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let obs = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            progress: Some(ValuePair {
+                current: 0,
+                max: spec.max_progress,
+            }),
+            quality: Some(ValuePair {
+                current: 0,
+                max: spec.max_quality,
+            }),
+            durability: Some(ValuePair {
+                current: u32::from(spec.max_durability),
+                max: u32::from(spec.max_durability),
+            }),
+            cp: Some(ValuePair {
+                current: u32::from(spec.max_cp),
+                max: u32::from(spec.max_cp),
+            }),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.99,
+        };
+        let payload = pipeline
+            .ingest_sample(
+                "headless-v2",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                false,
+                None,
+                &worker_cfg,
+                state.model_store.current_handle(),
+                1_700_000_000_000,
+                None,
+            )
+            .expect("v2 pipeline ingest");
+        let solve_out = payload
+            .solve_output
+            .as_ref()
+            .expect("v2 pipeline must produce solve_output");
+        assert!(!solve_out.recommendations.is_empty());
+        assert_eq!(solve_out.auto_stance_label, "Hybrid-MCTS v2");
+
+        // 4. Exercise SimSandbox (`--sim`) across single-craft, Cosmic cap1-litas1, and Cosmic DualBox
+        let mut sandbox = sim_sandbox::SimSandbox::new();
+        let profile = state.effective_profile();
+        let handle = state.model_store.current_handle();
+
+        // Single-craft Live scene
+        let live_out = sandbox.load_scene(
+            sim_sandbox::SimScene::Live,
+            DoHJob::Wvr,
+            &profile,
+            handle.clone(),
+            craft_rl::SpeedPreferenceMode::Auto,
+        );
+        assert_eq!(live_out.live.engine_badge, "Hybrid-v2");
+        assert!(!live_out.live.recommendations.is_empty());
+
+        // Cosmic cap1-litas1 (mission mode disabled, cosmic recipe with duty limit=1)
+        sandbox.experimental_cosmic_mission_mode = false;
+        sandbox.cosmic_duty_limit_enabled = true;
+        sandbox.cosmic_duty_per_craft_limit = 1;
+        let cap1_out = sandbox.start_new_craft(
+            sim_sandbox::SimRecipeKind::CosmicSteadyHand,
+            DoHJob::Wvr,
+            &profile,
+            handle.clone(),
+            craft_rl::SpeedPreferenceMode::Auto,
+        );
+        assert_eq!(cap1_out.live.engine_badge, "Hybrid-v2");
+        assert!(!cap1_out.live.recommendations.is_empty());
+
+        // Cosmic Exploration DualBox (U1067 2-craft chain)
+        sandbox.experimental_cosmic_mission_mode = true;
+        let dualbox_out = sandbox.load_scene(
+            sim_sandbox::SimScene::CosmicU1067,
+            DoHJob::Wvr,
+            &profile,
+            handle,
+            craft_rl::SpeedPreferenceMode::Auto,
+        );
+        assert_eq!(dualbox_out.live.engine_badge, "Hybrid-v2");
+        assert!(!dualbox_out.live.recommendations.is_empty());
+
+        // 5. Unload cleanly resets engine_badge back to Heuristic
+        state.update(Message::UnloadModel);
+        assert_eq!(state.active_model.abi_version, 0);
+        assert_eq!(state.live.engine_badge, "Heuristic");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

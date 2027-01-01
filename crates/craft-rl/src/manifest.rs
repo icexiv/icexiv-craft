@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::icxv::{ICXV_ABI_VERSION_V1, IcxvCheckpoint};
+use crate::icxv::{ICXV_ABI_VERSION_V2, IcxvCheckpoint, IcxvCheckpointV2};
 
 /// Canonical manifest JSON schema version.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -25,9 +25,9 @@ pub const CANONICAL_FORMAT: &str = "icxv";
 pub const ICXV_FORMAT: &str = "icxv";
 
 /// Highest `ICXV` binary ABI version supported by this crate.
-pub const ICXV_MAX_ABI: u32 = ICXV_ABI_VERSION_V1 as u32;
+pub const ICXV_MAX_ABI: u32 = ICXV_ABI_VERSION_V2 as u32;
 
-/// Highest binary ABI version supported by this application (`ICXV abi=1`).
+/// Highest binary ABI version supported by this application (`ICXV abi=1..=2`).
 pub const APP_MAX_ABI: u32 = ICXV_MAX_ABI;
 
 /// Upper bound on a single RL model checkpoint download (64 MiB).
@@ -251,6 +251,24 @@ impl ModelArch {
             action_dim: usize::from(ckpt.header.num_actions),
             value_heads: usize::from(ckpt.header.num_value_logits),
             param_count,
+        }
+    }
+
+    /// Populate all 6 required `ModelArch` fields from an `ICXV abi=2` (`V_as + PiTiny`) checkpoint
+    /// so deployed `v0.1.x` clients continue deserializing `manifest.json` cleanly.
+    pub fn from_icxv_v2(ckpt: &IcxvCheckpointV2) -> Self {
+        let policy_params = if ckpt.policy_model.is_some() {
+            crate::policy_v2_tiny::PiTiny::param_count()
+        } else {
+            0
+        };
+        Self {
+            feature_dim: usize::from(ckpt.header.v_in_dim),
+            hidden_dim: usize::from(ckpt.header.v_h1_dim),
+            num_res_blocks: 0,
+            action_dim: usize::from(ckpt.header.num_actions),
+            value_heads: crate::nnue_v2::NNUE_OUT_DIM,
+            param_count: ckpt.value_model.instance_param_count() + policy_params,
         }
     }
 }
@@ -938,5 +956,40 @@ mod tests {
         let utc = parse_rfc3339_utc("2026-12-26T06:30:00Z").expect("utc");
         let cst = parse_rfc3339_utc("2026-12-26T14:30:00+08:00").expect("cst");
         assert_eq!(utc, cst);
+    }
+
+    #[test]
+    fn test_model_arch_from_icxv_v2_plan_b_dimensions_and_param_count() {
+        use crate::features_v2_afterstate::AfterstateFeatureVersion;
+        use crate::icxv::{HybridSearchDefaults, IcxvCheckpointV2, WeightDtype};
+        use crate::nnue_v2::{AfterstateActivation, AfterstateNnue, NNUE_H2_DIM_V21};
+        use crate::policy_v2_tiny::PiTiny;
+
+        let value = AfterstateNnue::new_random_with_arch(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            true,
+            true,
+            101,
+        );
+        let policy = PiTiny::new_random(103);
+        let ckpt = IcxvCheckpointV2::from_models(
+            &value,
+            Some(&policy),
+            WeightDtype::Fp16,
+            HybridSearchDefaults::default(),
+            None,
+        )
+        .expect("build abi=2 checkpoint");
+        let arch = super::ModelArch::from_icxv_v2(&ckpt);
+        assert_eq!(arch.feature_dim, 296);
+        assert_eq!(arch.hidden_dim, 256);
+        assert_eq!(arch.num_res_blocks, 0);
+        assert_eq!(arch.action_dim, 38);
+        assert_eq!(arch.value_heads, 2);
+        assert_eq!(arch.param_count, 125_867);
+        assert_eq!(super::ICXV_MAX_ABI, 2);
+        assert_eq!(super::APP_MAX_ABI, 2);
     }
 }

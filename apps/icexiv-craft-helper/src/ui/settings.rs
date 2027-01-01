@@ -1855,14 +1855,19 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 let is_active = entry.id == active.id && active.loaded_in_memory;
                 let compat = entry.compatibility();
                 let is_local = state.local_model_paths.contains_key(&entry.id);
+                let arch_tag = if entry.abi_version >= 2 || entry.arch.num_res_blocks == 0 {
+                    "Hybrid".to_string()
+                } else {
+                    format!("{}×Block", entry.arch.num_res_blocks)
+                };
                 let tech_tip = format!(
-                    "ID: {} · {}d/{}a/{}v · H={} · {}×Block",
+                    "ID: {} · {}d/{}a/{}v · H={} · {}",
                     entry.id,
                     entry.arch.feature_dim,
                     entry.arch.action_dim,
                     entry.arch.value_heads,
                     entry.arch.hidden_dim,
-                    entry.arch.num_res_blocks
+                    arch_tag
                 );
 
                 match compat {

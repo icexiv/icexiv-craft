@@ -690,3 +690,99 @@ suite = "unit-test-v1-1228"
         "unexpected contamination error: {err}"
     );
 }
+
+#[test]
+fn generate_and_verify_icxv_abi_v2_manifest_roundtrip() {
+    use craft_rl::{
+        AfterstateActivation, AfterstateFeatureVersion, AfterstateNnue, HybridSearchDefaults,
+        IcxvCheckpointV2, NNUE_H2_DIM_V21, PiTiny, WeightDtype,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let weights_dir = root.join("artifacts/v2");
+    std::fs::create_dir_all(&weights_dir).expect("mkdir weights");
+    std::fs::create_dir_all(root.join("models")).expect("mkdir models");
+
+    let value = AfterstateNnue::new_random_with_arch(
+        AfterstateFeatureVersion::V2_1,
+        NNUE_H2_DIM_V21,
+        AfterstateActivation::LeakyRelu,
+        true,
+        true,
+        901,
+    );
+    let policy = PiTiny::new_random(903);
+    let ckpt_v2 = IcxvCheckpointV2::from_models(
+        &value,
+        Some(&policy),
+        WeightDtype::Fp16,
+        HybridSearchDefaults::default(),
+        Some(r#"{"abi_version":2,"note":"unit-test"}"#.to_string()),
+    )
+    .expect("build v2 ckpt");
+    let bytes_v2 = ckpt_v2.to_bytes().expect("encode v2 bytes");
+    std::fs::write(weights_dir.join("craft-rl-v2.icxv"), &bytes_v2).expect("write v2");
+
+    let reg_toml = r#"schema_version = 1
+release_tag = "model-v2"
+generated_at = "2027-01-02T00:00:00Z"
+
+[base_mirrors]
+cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
+github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
+
+[[models]]
+id = "craft-rl-v2"
+version = "v2"
+display_name = "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)"
+summary = "Synthetic v2 test model"
+notes_url = "https://craft.icexiv.top/docs/models/v2"
+released_at = "2027-01-02T00:00:00Z"
+source_path = "artifacts/v2/craft-rl-v2.icxv"
+published_filename = "craft-rl-v2.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = true
+
+[models.benchmarks]
+suite = "unit-v2"
+pure_latency_us = 1.03
+"#;
+    let reg_path = root.join("models/registry.toml");
+    std::fs::write(&reg_path, reg_toml).expect("write registry");
+    let registry = load_registry(&reg_path).expect("load registry");
+
+    let manifest = generate_manifest(&registry, root, None).expect("generate v2 manifest");
+    assert_eq!(manifest.models.len(), 1);
+    let entry = &manifest.models[0];
+    assert_eq!(entry.abi_version, 2);
+    assert_eq!(entry.arch.feature_dim, 296);
+    assert_eq!(entry.arch.hidden_dim, 256);
+    assert_eq!(entry.arch.num_res_blocks, 0);
+    assert_eq!(entry.arch.action_dim, 38);
+    assert_eq!(entry.arch.value_heads, 2);
+    assert_eq!(entry.arch.param_count, 125_867);
+    assert_eq!(entry.size_bytes, bytes_v2.len() as u64);
+
+    let man_path = root.join("models/manifest.json");
+    std::fs::write(&man_path, serialize_manifest(&manifest).unwrap()).expect("write manifest");
+    verify_manifest_file_for_release(
+        &man_path,
+        &registry,
+        root,
+        Some(&weights_dir),
+        true,
+        Some("model-v2"),
+    )
+    .expect("verify v2 manifest passes");
+}

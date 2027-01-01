@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use craft_rl::{IcxvCheckpoint, IcxvModel};
+use craft_rl::{
+    HybridV2Model, ICXV_ABI_VERSION_V1, ICXV_ABI_VERSION_V2, ICXV_MAGIC, IcxvCheckpoint,
+    IcxvCheckpointV2, IcxvModel,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -125,7 +128,7 @@ pub fn build_model_urls(
     })
 }
 
-/// Strictly validate declared capabilities against parsed `ICXV` binary header dimensions and ABI.
+/// Strictly validate declared capabilities against parsed `ICXV` abi=1 binary header dimensions.
 pub fn validate_capabilities_against_binary(
     model_id: &str,
     capabilities: &[String],
@@ -139,6 +142,75 @@ pub fn validate_capabilities_against_binary(
         usize::from(ckpt.header.num_actions),
         usize::from(ckpt.header.num_value_logits),
     )
+}
+
+/// Strictly validate declared capabilities against parsed `ICXV` abi=2 binary header dimensions.
+pub fn validate_capabilities_against_binary_v2(
+    model_id: &str,
+    capabilities: &[String],
+    ckpt: &IcxvCheckpointV2,
+) -> Result<(), String> {
+    let arch = ModelArch::from_icxv_v2(ckpt);
+    validate_capabilities_against_dims(
+        model_id,
+        capabilities,
+        u32::from(ckpt.header.abi_version),
+        arch.feature_dim,
+        arch.action_dim,
+        arch.value_heads,
+    )
+}
+
+fn inspect_icxv_checkpoint_for_manifest(
+    model_id: &str,
+    bin_path: &Path,
+    bytes: &[u8],
+) -> Result<(u32, ModelArch, u64), String> {
+    if bytes.len() < 6 || bytes[0..4] != ICXV_MAGIC {
+        return Err(format!(
+            "model {model_id:?}: ICXV validation failed for {}: invalid ICXV header",
+            bin_path.display()
+        ));
+    }
+    let header_abi = u16::from_le_bytes([bytes[4], bytes[5]]);
+    match header_abi {
+        ICXV_ABI_VERSION_V1 => {
+            let ckpt = IcxvCheckpoint::from_bytes(bytes).map_err(|e| {
+                format!(
+                    "model {model_id:?}: ICXV validation failed for {}: {e}",
+                    bin_path.display()
+                )
+            })?;
+            let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
+                format!(
+                    "model {model_id:?}: ICXV runtime validation failed for {}: {e}",
+                    bin_path.display()
+                )
+            })?;
+            let arch = ModelArch::from_icxv(&ckpt, model.num_params());
+            Ok((u32::from(ckpt.header.abi_version), arch, ckpt.fnv1a_64))
+        }
+        ICXV_ABI_VERSION_V2 => {
+            let ckpt = IcxvCheckpointV2::from_bytes(bytes).map_err(|e| {
+                format!(
+                    "model {model_id:?}: ICXV v2 validation failed for {}: {e}",
+                    bin_path.display()
+                )
+            })?;
+            let _model = HybridV2Model::from_icxv_v2(ckpt.clone()).map_err(|e| {
+                format!(
+                    "model {model_id:?}: ICXV v2 runtime validation failed for {}: {e}",
+                    bin_path.display()
+                )
+            })?;
+            let arch = ModelArch::from_icxv_v2(&ckpt);
+            Ok((u32::from(ckpt.header.abi_version), arch, ckpt.fnv1a_64))
+        }
+        other => Err(format!(
+            "model {model_id:?}: unsupported ICXV abi_version {other} (supported 1..={MAX_SUPPORTED_ABI}) in {}",
+            bin_path.display()
+        )),
+    }
 }
 
 fn validate_capabilities_against_dims(
@@ -160,6 +232,7 @@ fn validate_capabilities_against_dims(
         ));
     }
 
+    let min_value_logits = if abi_version >= 2 { 2 } else { 8 };
     let mut seen = BTreeSet::new();
     for cap in capabilities {
         if !seen.insert(cap.as_str()) {
@@ -174,10 +247,21 @@ fn validate_capabilities_against_dims(
             | "expected_steps"
             | "auto_speed_mode"
             | "full_38_actions" => {
-                if abi_version < 1 || feature_dim < 128 || num_actions < 38 || num_value_logits < 8
+                if abi_version < 1
+                    || feature_dim < 128
+                    || num_actions < 38
+                    || num_value_logits < min_value_logits
                 {
                     return Err(format!(
-                        "model {model_id:?}: capability '{cap}' requires ICXV abi_version >= 1, feature_dim >= 128, action_dim >= 38, value_logits >= 8, but binary has abi_version={abi_version} feature_dim={feature_dim} action_dim={num_actions} value_logits={num_value_logits}"
+                        "model {model_id:?}: capability '{cap}' requires ICXV abi_version >= 1, feature_dim >= 128, action_dim >= 38, value_logits >= {min_value_logits}, but binary has abi_version={abi_version} feature_dim={feature_dim} action_dim={num_actions} value_logits={num_value_logits}"
+                    ));
+                }
+            }
+            "hybrid_mcts" => {
+                if abi_version < 2 || feature_dim < 128 || num_actions < 38 || num_value_logits < 2
+                {
+                    return Err(format!(
+                        "model {model_id:?}: capability '{cap}' requires ICXV abi_version >= 2, feature_dim >= 128, action_dim >= 38, value_logits >= 2, but binary has abi_version={abi_version} feature_dim={feature_dim} action_dim={num_actions} value_logits={num_value_logits}"
                     ));
                 }
             }
@@ -402,28 +486,21 @@ pub fn generate_manifest_with_existing(
                     bin_path.display()
                 )
             })?;
-            let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
-                format!(
-                    "ICXV validation failed for {:?} ({}): {e}",
-                    entry.id,
-                    bin_path.display()
-                )
-            })?;
-            let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
-                format!(
-                    "ICXV runtime validation failed for {:?} ({}): {e}",
-                    entry.id,
-                    bin_path.display()
-                )
-            })?;
-            let abi_version = u32::from(ckpt.header.abi_version);
+            let (abi_version, arch, fnv_raw) =
+                inspect_icxv_checkpoint_for_manifest(&entry.id, &bin_path, &bytes)?;
             check_icxv_version_abi_gate(&entry.version, abi_version, MAX_SUPPORTED_ABI)
                 .map_err(|e| format!("model {:?}: {e}", entry.id))?;
-            validate_capabilities_against_binary(&entry.id, &entry.capabilities, &ckpt)?;
+            validate_capabilities_against_dims(
+                &entry.id,
+                &entry.capabilities,
+                abi_version,
+                arch.feature_dim,
+                arch.action_dim,
+                arch.value_heads,
+            )?;
 
             let sha256 = sha256_hex(&bytes);
-            let arch = ModelArch::from_icxv(&ckpt, model.num_params());
-            let fnv1a_64 = Some(format_fnv1a_64(ckpt.fnv1a_64));
+            let fnv1a_64 = Some(format_fnv1a_64(fnv_raw));
             let size_bytes = bytes.len() as u64;
             (abi_version, arch, sha256, fnv1a_64, size_bytes)
         };
@@ -815,35 +892,28 @@ pub fn verify_manifest_struct_for_release(
                     bin_path.display()
                 )
             })?;
-            let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
-                format!(
-                    "model {:?}: ICXV validation failed for {}: {e}",
-                    entry.id,
-                    bin_path.display()
-                )
-            })?;
-            let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
-                format!(
-                    "model {:?}: ICXV runtime validation failed for {}: {e}",
-                    entry.id,
-                    bin_path.display()
-                )
-            })?;
+            let (actual_abi, actual_arch, actual_fnv_raw) =
+                inspect_icxv_checkpoint_for_manifest(&entry.id, &bin_path, &bytes)?;
             let entry_cap_strings: Vec<String> = entry
                 .capabilities
                 .iter()
                 .map(|c| c.as_str().to_string())
                 .collect();
-            validate_capabilities_against_binary(&entry.id, &entry_cap_strings, &ckpt)?;
+            validate_capabilities_against_dims(
+                &entry.id,
+                &entry_cap_strings,
+                actual_abi,
+                actual_arch.feature_dim,
+                actual_arch.action_dim,
+                actual_arch.value_heads,
+            )?;
 
-            let actual_abi = u32::from(ckpt.header.abi_version);
             if entry.abi_version != actual_abi {
                 return Err(format!(
                     "model {:?}: abi_version mismatch (manifest {} vs binary {})",
                     entry.id, entry.abi_version, actual_abi
                 ));
             }
-            let actual_arch = ModelArch::from_icxv(&ckpt, model.num_params());
             if entry.arch != actual_arch {
                 return Err(format!(
                     "model {:?}: arch mismatch (manifest {:?} vs binary {:?})",
@@ -857,7 +927,7 @@ pub fn verify_manifest_struct_for_release(
                     entry.id, entry.size_bytes, actual_size
                 ));
             }
-            let actual_fnv = format_fnv1a_64(ckpt.fnv1a_64);
+            let actual_fnv = format_fnv1a_64(actual_fnv_raw);
             if entry.fnv1a_64.as_deref() != Some(actual_fnv.as_str()) {
                 return Err(format!(
                     "model {:?}: fnv1a_64 mismatch (manifest {:?} vs binary {})",

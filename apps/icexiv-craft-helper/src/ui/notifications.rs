@@ -891,8 +891,12 @@ fn render_versioned_changelog_split(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                                 ui.add(
-                                    egui::Label::new(bold_text(&selected_entry.title, 15.0, p.text))
-                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Label::new(bold_text(
+                                        &selected_entry.title,
+                                        15.0,
+                                        p.text,
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
                                 if is_running {
                                     pill_badge(ui, "当前版本", p.progress, p.progress_soft);

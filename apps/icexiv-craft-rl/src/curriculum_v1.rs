@@ -2352,6 +2352,13 @@ pub fn is_lv50_64_no_manip_task(t: &CurriculumTaskV1) -> bool {
         && !t.spec.manipulation_unlocked
 }
 
+/// Returns `true` when `t` is a `Lv80–89` Expert craft (including `Lv80–89 Expert MultiTier`,
+/// protected from boost dilution in ExIt 2.0).
+#[inline]
+pub fn is_lv80_89_expert_task(t: &CurriculumTaskV1) -> bool {
+    (80..=89).contains(&t.spec.job_level) && t.spec.is_expert
+}
+
 /// Dedicated Wing-B procedural sampler strictly generating `4c_B4_NoRobust` Lv100 hard-threshold
 /// experts (zero `Robust`, diverse non-Robust flags + Dirichlet perturbations, zero leakage).
 fn sample_wing_b_bucket4_no_robust_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
@@ -2494,21 +2501,25 @@ pub fn sample_curriculum_v1_task_with_boost(
     // Protected regimes that must never be diluted by boosts:
     // - authentic 11-state Robust (~13.2%)
     // - Lv90 recipes (~8% incl. ~6% Lv90 experts)
+    // - Lv80-89 Expert (incl. MultiTier, ~4-5%)
+    // - FinalAppraisal boundary scenarios (~6-8%)
     // - existing 4c_B4_NoRobust (~10.8%)
     // - existing Lv50-64 (~11.5%)
     let is_protected = task.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6
         || task.spec.job_level == 90
+        || is_lv80_89_expert_task(&task)
+        || task.mechanics.final_appraisal_scenario
         || is_b4_no_robust_hard_expert_task(&task)
         || is_lv50_64_no_manip_task(&task);
     if is_protected {
         return task;
     }
 
-    // Unprotected pool accounts for ~56.5% of baseline draws; rescale conditional trigger probs
-    // so overall additive lift matches `b4_no_robust_boost` and `lv50_64_no_manip_boost`.
-    const UNPROTECTED_POOL_SHARE: f32 = 0.565;
-    let p_b4 = (boost.b4_no_robust_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.45);
-    let p_lv50 = (boost.lv50_64_no_manip_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.45);
+    // Remaining unprotected pool accounts for ~46.5% of baseline draws; rescale conditional
+    // trigger probs so overall additive lift matches `b4_no_robust_boost` and `lv50_64_no_manip_boost`.
+    const UNPROTECTED_POOL_SHARE: f32 = 0.465;
+    let p_b4 = (boost.b4_no_robust_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.48);
+    let p_lv50 = (boost.lv50_64_no_manip_boost.clamp(0.0, 0.25) / UNPROTECTED_POOL_SHARE).min(0.48);
     let roll = rng.next_f32();
     if roll < p_b4 {
         sample_wing_b_bucket4_no_robust_hard_expert(rng)
@@ -3030,6 +3041,21 @@ mod tests {
         let mut lv50_64_no_manip = 0usize;
         let mut total_rob = 0usize;
         let mut lv90_exp = 0usize;
+        let mut lv80_89_exp = 0usize;
+        let mut final_app = 0usize;
+
+        let mut base_rng = FastRng::new(0xB005_7C00_2027_0001);
+        let mut base_lv80_89_exp = 0usize;
+        let mut base_final_app = 0usize;
+        for _ in 0..total {
+            let b = sample_curriculum_v1_task(&mut base_rng);
+            if is_lv80_89_expert_task(&b) {
+                base_lv80_89_exp += 1;
+            }
+            if b.mechanics.final_appraisal_scenario {
+                base_final_app += 1;
+            }
+        }
 
         for _ in 0..total {
             let t = sample_curriculum_v1_task_with_boost(&mut rng, &boost);
@@ -3046,6 +3072,12 @@ mod tests {
             }
             if is_lv90_expert_task(&t) {
                 lv90_exp += 1;
+            }
+            if is_lv80_89_expert_task(&t) {
+                lv80_89_exp += 1;
+            }
+            if t.mechanics.final_appraisal_scenario {
+                final_app += 1;
             }
         }
 
@@ -3069,6 +3101,18 @@ mod tests {
             (0.052..=0.070).contains(&f(lv90_exp)),
             "expected preserved Lv90 expert share in [5.2%, 7.0%], got {:.2}%",
             f(lv90_exp) * 100.0
+        );
+        assert!(
+            f(lv80_89_exp) >= f(base_lv80_89_exp) - 0.008,
+            "Lv80-89 Expert must not be diluted by boosts: boosted={:.2}% vs base={:.2}%",
+            f(lv80_89_exp) * 100.0,
+            f(base_lv80_89_exp) * 100.0
+        );
+        assert!(
+            f(final_app) >= f(base_final_app) - 0.008,
+            "FinalAppraisal boundary must not be diluted by boosts: boosted={:.2}% vs base={:.2}%",
+            f(final_app) * 100.0,
+            f(base_final_app) * 100.0
         );
 
         // Zero-boost mode must remain bit-identical to baseline `sample_curriculum_v1_task`

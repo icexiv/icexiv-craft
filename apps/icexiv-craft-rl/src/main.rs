@@ -219,24 +219,32 @@ fn print_usage() {
     --metrics-out <FILE>    Optional JSONL epoch metrics log path
 
   icexiv-craft-rl exit-v2-hybrid [options]
-    Stage 3 Hybrid-MCTS ExIt alternating fine-tuning for physically decoupled (V_as, PiTiny).
+    Stage 3 Hybrid-MCTS ExIt 2.0 alternating fine-tuning with KataGo PCR & Stage 1/2 anti-forgetting.
     --value-model <FILE>    Starting AfterstateNnue .axv2 checkpoint (required)
     --policy-model <FILE>   Starting PiTiny .pxv2 checkpoint (required)
-    --rounds <N>            ExIt alternating rounds (default: 1)
-    --games <N>             HybridMcts self-play games per round (default: 4000)
-    --sims-per-step <N>     Deterministic HybridMcts simulations per decision step (default: 128)
+    --anchor-value-model <F> Optional explicit frozen Stage 1 V_as anchor path (default: --value-model)
+    --anchor-policy-model <F> Optional explicit frozen Stage 2 PiTiny anchor path (default: --policy-model)
+    --rounds <N>            ExIt 2.0 alternating rounds with global cosine decay (default: 6)
+    --games <N>             HybridMcts self-play games per round (default: 12000)
+    --fast-sims <N>         KataGo PCR fast-search sims for V_as trajectory only (default: 64)
+    --full-sims <N>         KataGo PCR full-search sims for V_as + PiTiny targets (default: 512)
+    --full-prob <P>         KataGo PCR probability of full-search step in [0, 1] (default: 0.25)
+    --sims-per-step <N>     Legacy fixed sims override (sets fast=full=N, full_prob=1.0)
+    --anchor-ratio <P>      Stage 1/2 anti-forgetting replay sample share in [0, 0.75] (default: 0.25)
+    --policy-anchor-kl <F>  Soft KL anchor weight toward frozen Stage 2 PiTiny (default: 0.03)
+    --root-noise-eps <P>    Dirichlet root prior exploration noise on full-search steps (default: 0.15)
     --budget-ms <MS>        Per-step wall safety cap in ms (default: 5000)
     --lambda <F>            Reverse TD(lambda) mixing parameter (default: 0.75)
-    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.30)
-    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.25)
-    --explore-eps <P>       Root exploration probability (default: 0.05)
+    --c-scale <F>           Completed-Q Q-transformation scale (default: 0.50)
+    --visit-blend <P>       Root visit distribution blend with Completed-Q in [0, 1] (default: 0.05)
+    --explore-eps <P>       Root action exploration probability (default: 0.05)
     --value-epochs <N>      Value fine-tuning epochs per round (default: 3)
     --value-batch-size <N>  Value minibatch size (default: 256)
-    --value-lr-start <F>    Initial value fine-tuning LR (default: 1.5e-4)
-    --value-lr-end <F>      Final cosine value LR (default: 3e-5)
-    --policy-epochs <N>     Policy re-distillation epochs per round (default: 6)
+    --value-lr-start <F>    Initial value fine-tuning LR (default: 8e-5)
+    --value-lr-end <F>      Final cosine value LR (default: 1.5e-5)
+    --policy-epochs <N>     Policy re-distillation epochs per round (default: 5)
     --policy-batch-size <N> Policy minibatch size (default: 512)
-    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 1e-3)
+    --policy-lr-start <F>   Initial policy fine-tuning LR (default: 8e-4)
     --policy-lr-end <F>     Final cosine policy LR (default: 5e-5)
     --boost-b4-no-robust <P> Additional sampling boost for 4c_B4_NoRobust (default: 0.05)
     --boost-lv50-64-no-manip <P> Additional sampling boost for Lv50-64 NoManip (default: 0.03)
@@ -249,8 +257,8 @@ fn print_usage() {
   icexiv-craft-rl val-ood-v2-afterstate [options]
     Evaluate a v2-afterstate .axv2 checkpoint (plus optional .pxv2 policy for hybrid-mcts)
     on the frozen 530-episode val_ood_v1 suite.
-    --weights <FILE>        Experimental .axv2 checkpoint path (required)
-    --policy <FILE>         Pre-state PiTiny .pxv2 policy checkpoint (required for hybrid-mcts)
+    --weights <FILE>        Experimental .axv2 or ICXV abi=2 .icxv checkpoint path (required)
+    --policy <FILE>         Pre-state PiTiny .pxv2 policy checkpoint (optional when --weights is .icxv)
     --search <expectimax|afterstate-deep|hybrid|hybrid-mcts>  Search engine mode (default: expectimax)
     --budget-ms <MS>        Per-step wall-clock budget in ms (default: 20)
     --width <W>             B-Expectimax high-entropy candidate width (default: 12)
@@ -260,9 +268,14 @@ fn print_usage() {
     --hybrid-c-puct <F>     HybridMcts PUCT exploration constant (default: 1.05)
     --hybrid-fpu <F>        HybridMcts FPU reduction (default: 0.04)
     --hybrid-root-blend <F> HybridMcts root 1-ply V_as prior blend in [0, 1] (default: 0.25)
-    --hybrid-max-mix <F>    HybridMcts decision-node max/mean backup mix in [0, 1] (default: 0.80)
+    --hybrid-max-mix <F>    HybridMcts fixed max/mean backup mix when --fixed-max-mix is set (default: 0.80)
     --no-tree-reuse         Disable HybridMcts 2-hop Root Advancement tree reuse
     --no-atm                Disable HybridMcts Zero-Debt Proportional ATM early stopping
+    --no-closeout-cert      Disable 1-3 step deterministic Byregot closeout certificate
+    --adaptive-max-mix      Enable visit-adaptive max_mix(N) = 0.25 + 0.70*N/(N+16) (default: off)
+    --fixed-max-mix         Use fixed --hybrid-max-mix (default: on)
+    --dag-tt                Enable fixed-size Afterstate-layer DAG transposition table (default: off)
+    --no-dag-tt             Disable fixed-size Afterstate-layer DAG transposition table
     --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
     --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
     --buckets <LIST>        Optional comma-separated bucket filter substrings (e.g. 4a,4c)
@@ -1468,6 +1481,12 @@ fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
                 cfg.policy_model_path = PathBuf::from(next_val(args, &mut i, key)?);
                 has_policy_model = true;
             }
+            "--anchor-value-model" => {
+                cfg.anchor_value_model_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
+            "--anchor-policy-model" => {
+                cfg.anchor_policy_model_path = Some(PathBuf::from(next_val(args, &mut i, key)?));
+            }
             "--rounds" => {
                 cfg.rounds = next_val(args, &mut i, key)?
                     .parse()
@@ -1478,8 +1497,42 @@ fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--fast-sims" => {
+                cfg.fast_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-sims" => {
+                cfg.full_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-prob" => {
+                cfg.full_prob = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--sims-per-step" | "--sims" => {
-                cfg.sims_per_step = next_val(args, &mut i, key)?
+                let s: u32 = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                cfg.sims_per_step = s;
+                cfg.fast_sims = s;
+                cfg.full_sims = s;
+                cfg.full_prob = 1.0;
+            }
+            "--anchor-ratio" => {
+                cfg.anchor_ratio = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--policy-anchor-kl" => {
+                cfg.policy_anchor_kl = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--root-noise-eps" => {
+                cfg.root_noise_eps = next_val(args, &mut i, key)?
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
@@ -1681,6 +1734,11 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
             }
             "--no-tree-reuse" => cfg.enable_tree_reuse = false,
             "--no-atm" => cfg.enable_adaptive_time = false,
+            "--no-closeout-cert" => cfg.enable_closeout_cert = false,
+            "--adaptive-max-mix" => cfg.enable_adaptive_max_mix = true,
+            "--fixed-max-mix" => cfg.enable_adaptive_max_mix = false,
+            "--dag-tt" => cfg.enable_dag_tt = true,
+            "--no-dag-tt" => cfg.enable_dag_tt = false,
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()

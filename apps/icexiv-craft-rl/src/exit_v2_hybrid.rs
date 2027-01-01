@@ -30,7 +30,8 @@ use craft_rl::{
     AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS, HybridRootActionStats, PI_TINY_H1_DIM,
     PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, SparseFeature,
     action_index, apply_zero_step_free_action, compute_completed_q_and_policy,
-    encode_afterstate_dynamic_versioned, eval_state_1ply_best_with_max_steps,
+    encode_afterstate_dynamic_versioned, eval_action_1ply_with_max_steps,
+    eval_action_2ply_with_max_steps, eval_state_1ply_best_with_max_steps,
     expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
     speed_pref_to_lambda,
 };
@@ -50,14 +51,40 @@ use crate::curriculum_v1::{
 use crate::rng::FastRng;
 use crate::universal::perturb_conditions_dirichlet;
 
-/// Configuration for Stage 3 Hybrid-MCTS ExIt (`exit-v2-hybrid`).
+/// Configuration for Stage 3 Hybrid-MCTS ExIt 2.0 (`exit-v2-hybrid`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitHybridConfig {
     pub value_model_path: PathBuf,
     pub policy_model_path: PathBuf,
+    /// Optional explicit frozen Stage 1 `V_as` anchor path (`None` = freeze initial `value_model_path`).
+    #[serde(default)]
+    pub anchor_value_model_path: Option<PathBuf>,
+    /// Optional explicit frozen Stage 2 `PiTiny` anchor path (`None` = freeze initial `policy_model_path`).
+    #[serde(default)]
+    pub anchor_policy_model_path: Option<PathBuf>,
     pub rounds: usize,
     pub games_per_round: usize,
+    /// Legacy fixed simulation count alias; when PCR is active (`full_prob < 1.0`), `fast_sims`
+    /// and `full_sims` govern per-step budgets.
     pub sims_per_step: u32,
+    /// KataGo PCR fast-search simulation cap (value trajectory only, default `64`).
+    #[serde(default = "default_fast_sims")]
+    pub fast_sims: u32,
+    /// KataGo PCR full-search simulation cap (value + cleaned Gumbel Completed-Q policy, default `512`).
+    #[serde(default = "default_full_sims")]
+    pub full_sims: u32,
+    /// KataGo PCR probability of executing a `full_sims` search step (default `0.25`).
+    #[serde(default = "default_full_prob")]
+    pub full_prob: f32,
+    /// Fraction of training samples mixed from frozen Stage 1/2 anti-forgetting anchor replay (default `0.25`).
+    #[serde(default = "default_anchor_ratio")]
+    pub anchor_ratio: f32,
+    /// Soft KL anchor regularization weight pulling `PiTiny` toward frozen Stage 2 `PiTiny` (default `0.03`).
+    #[serde(default = "default_policy_anchor_kl")]
+    pub policy_anchor_kl: f32,
+    /// Dirichlet exploration noise weight injected into root priors on `full_sims` steps only (default `0.15`).
+    #[serde(default = "default_root_noise_eps")]
+    pub root_noise_eps: f32,
     pub budget_ms: u64,
     pub lambda: f32,
     pub c_scale: f32,
@@ -87,18 +114,50 @@ pub struct ExitHybridConfig {
     pub metrics_path: Option<PathBuf>,
 }
 
+fn default_fast_sims() -> u32 {
+    64
+}
+
+fn default_full_sims() -> u32 {
+    512
+}
+
+fn default_full_prob() -> f32 {
+    0.25
+}
+
+fn default_anchor_ratio() -> f32 {
+    0.25
+}
+
+fn default_policy_anchor_kl() -> f32 {
+    0.03
+}
+
+fn default_root_noise_eps() -> f32 {
+    0.15
+}
+
 impl Default for ExitHybridConfig {
     fn default() -> Self {
         Self {
-            value_model_path: PathBuf::from("artifacts/v2_afterstate/exp_b1_p1_leaky64_8000r.axv2"),
-            policy_model_path: PathBuf::from("artifacts/v2_hybrid/pi_tiny_32k_e10.pxv2"),
-            rounds: 1,
-            games_per_round: 4_000,
-            sims_per_step: 128,
+            value_model_path: PathBuf::from("artifacts/v2_formal/v_as_stage1_16k.axv2"),
+            policy_model_path: PathBuf::from("artifacts/v2_formal/pi_tiny_stage2_48k_e12.pxv2"),
+            anchor_value_model_path: None,
+            anchor_policy_model_path: None,
+            rounds: 6,
+            games_per_round: 12_000,
+            sims_per_step: 176,
+            fast_sims: default_fast_sims(),
+            full_sims: default_full_sims(),
+            full_prob: default_full_prob(),
+            anchor_ratio: default_anchor_ratio(),
+            policy_anchor_kl: default_policy_anchor_kl(),
+            root_noise_eps: default_root_noise_eps(),
             budget_ms: 5_000,
             lambda: 0.75,
-            c_scale: 0.30,
-            visit_blend: 0.25,
+            c_scale: 0.50,
+            visit_blend: 0.05,
             explore_eps: 0.05,
             max_steps: 85,
             contested_prob: 0.60,
@@ -107,30 +166,36 @@ impl Default for ExitHybridConfig {
             curriculum_boost: CurriculumBoostConfig::default(),
             value_epochs: 3,
             value_batch_size: 256,
-            value_lr_start: 1.5e-4,
-            value_lr_end: 3.0e-5,
+            value_lr_start: 8.0e-5,
+            value_lr_end: 1.5e-5,
             value_weight_decay: 1.0e-4,
-            policy_epochs: 6,
+            policy_epochs: 5,
             policy_batch_size: 512,
-            policy_lr_start: 1.0e-3,
+            policy_lr_start: 8.0e-4,
             policy_lr_end: 5.0e-5,
             policy_weight_decay: 1.0e-4,
             grad_clip_norm: 5.0,
             num_threads: 8,
             seed: 2027_0301,
-            out_value_path: PathBuf::from("artifacts/v2_hybrid/v_as_exit.axv2"),
-            out_policy_path: PathBuf::from("artifacts/v2_hybrid/pi_tiny_exit.pxv2"),
-            metrics_path: Some(PathBuf::from("artifacts/v2_hybrid/exit_metrics.jsonl")),
+            out_value_path: PathBuf::from("artifacts/v2_hybrid/v_as_exit2.axv2"),
+            out_policy_path: PathBuf::from("artifacts/v2_hybrid/pi_tiny_exit2.pxv2"),
+            metrics_path: Some(PathBuf::from("artifacts/v2_hybrid/exit2_metrics.jsonl")),
         }
     }
 }
 
-/// Per-round ExIt telemetry logged to stdout and optional JSONL.
+/// Per-round ExIt 2.0 telemetry logged to stdout and optional JSONL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitRoundMetrics {
     pub round: usize,
     pub games: usize,
     pub sims_per_step: u32,
+    pub fast_steps: usize,
+    pub full_steps: usize,
+    pub anchor_value_samples: usize,
+    pub anchor_policy_samples: usize,
+    pub value_lr: f32,
+    pub policy_lr: f32,
     pub completion_rate: f32,
     pub full_goal_rate: f32,
     pub mean_utility: f32,
@@ -213,6 +278,37 @@ fn unpack_legal_mask(bits: u64) -> [bool; PI_TINY_OUT_DIM] {
         *slot = ((bits >> i) & 1) != 0;
     }
     mask
+}
+
+#[inline]
+fn masked_softmax_logits(
+    logits: &[f32; PI_TINY_OUT_DIM],
+    mask: &[bool; PI_TINY_OUT_DIM],
+) -> [f32; PI_TINY_OUT_DIM] {
+    let mut max_l = f32::NEG_INFINITY;
+    for (&m, &l) in mask.iter().zip(logits.iter()) {
+        if m && l > max_l {
+            max_l = l;
+        }
+    }
+    let mut probs = [0.0f32; PI_TINY_OUT_DIM];
+    let mut sum = 0.0f32;
+    for (i, (&m, &l)) in mask.iter().zip(logits.iter()).enumerate() {
+        if m {
+            let e = (l - max_l).clamp(-40.0, 0.0).exp();
+            probs[i] = e;
+            sum += e;
+        }
+    }
+    if sum > 1e-12 {
+        let inv = 1.0 / sum;
+        for (p, &m) in probs.iter_mut().zip(mask.iter()) {
+            if m {
+                *p *= inv;
+            }
+        }
+    }
+    probs
 }
 
 struct PiAdamWState {
@@ -341,6 +437,10 @@ struct WorkerRolloutAcc {
     steps_sum: usize,
     sims_sum: u64,
     search_steps: usize,
+    fast_steps: usize,
+    full_steps: usize,
+    anchor_val_samples: usize,
+    anchor_pi_samples: usize,
 }
 
 impl WorkerRolloutAcc {
@@ -356,6 +456,10 @@ impl WorkerRolloutAcc {
             steps_sum: 0,
             sims_sum: 0,
             search_steps: 0,
+            fast_steps: 0,
+            full_steps: 0,
+            anchor_val_samples: 0,
+            anchor_pi_samples: 0,
         }
     }
 
@@ -370,6 +474,10 @@ impl WorkerRolloutAcc {
         self.steps_sum += other.steps_sum;
         self.sims_sum += other.sims_sum;
         self.search_steps += other.search_steps;
+        self.fast_steps += other.fast_steps;
+        self.full_steps += other.full_steps;
+        self.anchor_val_samples += other.anchor_val_samples;
+        self.anchor_pi_samples += other.anchor_pi_samples;
     }
 }
 
@@ -394,14 +502,15 @@ fn maybe_perturb_task(task: &mut CurriculumTaskV1, perturb_prob: f32, rng: &mut 
 fn sample_exit_task(
     value_model: &AfterstateNnue,
     cfg: &ExitHybridConfig,
+    boost: &CurriculumBoostConfig,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
-    let mut t1 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
+    let mut t1 = sample_curriculum_v1_task_with_boost(rng, boost);
     maybe_perturb_task(&mut t1, cfg.perturb_prob, rng);
     if rng.next_f32() >= cfg.contested_prob {
         return t1;
     }
-    let mut t2 = sample_curriculum_v1_task_with_boost(rng, &cfg.curriculum_boost);
+    let mut t2 = sample_curriculum_v1_task_with_boost(rng, boost);
     maybe_perturb_task(&mut t2, cfg.perturb_prob, rng);
 
     let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
@@ -604,7 +713,10 @@ fn build_improved_root_policy_target(
     Some((legal_bits, target_probs, best_idx as u8))
 }
 
-/// Run one HybridMcts ExIt self-play game, appending value and policy samples into `acc`.
+/// Run one HybridMcts ExIt 2.0 self-play game with KataGo Playout-Cap Randomization (PCR):
+/// - Fast steps (`fast_sims`, probability `1 - full_prob`): collect `V_as` trajectory only;
+/// - Full steps (`full_sims`, probability `full_prob`): inject lightweight root prior exploration
+///   noise and collect both `V_as` trajectory and pure Gumbel Completed-Q `PiTiny` policy target.
 fn run_exit_game(
     value_model: &AfterstateNnue,
     policy_model: &PiTiny,
@@ -615,7 +727,7 @@ fn run_exit_game(
     acc: &mut WorkerRolloutAcc,
 ) {
     let mut rng = FastRng::new(game_seed);
-    let task = sample_exit_task(value_model, cfg, &mut rng);
+    let task = sample_exit_task(value_model, cfg, &cfg.curriculum_boost, &mut rng);
     let spec = &task.spec;
     let v_ctx = AfterstateStaticContext::new(
         spec,
@@ -635,6 +747,7 @@ fn run_exit_game(
     let pi_acc = policy_model.prepare_static(&pi_ctx);
     let sec_cost = speed_pref_to_lambda(task.step_cost_u) / 2.5;
     let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
+    solver.reset_search_cache();
 
     let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
         generate_random_start_state(&task, &v_ctx, &mut rng)
@@ -651,6 +764,7 @@ fn run_exit_game(
     let mut steps = 0usize;
     let mut zero_streak = 0u8;
     let mut truncated = false;
+    let full_prob = cfg.full_prob.clamp(0.0, 1.0);
 
     while !state.is_terminal(spec) {
         if h_rem == Some(0) || steps >= cfg.max_steps {
@@ -658,10 +772,25 @@ fn run_exit_game(
             break;
         }
 
+        let is_full_step = full_prob >= 1.0 || (full_prob > 0.0 && rng.next_f32() < full_prob);
+        let step_sims = if is_full_step {
+            cfg.full_sims.max(8)
+        } else {
+            cfg.fast_sims.max(8)
+        };
+        let step_noise_eps = if is_full_step && !is_val {
+            cfg.root_noise_eps.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+
         solver.config = AfterstateSearchConfig {
             mode: AfterstateSearchMode::HybridMcts,
             budget_ms: cfg.budget_ms.max(10),
-            deep_max_iters: Some(cfg.sims_per_step.max(8)),
+            deep_max_iters: Some(step_sims),
+            enable_adaptive_time: false,
+            hybrid_root_noise_eps: step_noise_eps,
+            hybrid_root_noise_seed: game_seed ^ (steps as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
             step_cost_u: task.step_cost_u,
             horizon_rem: h_rem,
             max_steps: max_steps_u16,
@@ -686,14 +815,23 @@ fn run_exit_game(
         if !solve_out.in_deterministic_kill_zone {
             acc.sims_sum += solve_out.sims;
             acc.search_steps += 1;
+            if is_full_step {
+                acc.full_steps += 1;
+            } else {
+                acc.fast_steps += 1;
+            }
         }
 
         let root_v = solve_out.v_craft.clamp(0.0, 1.0);
         let root_s = solve_out.seconds.clamp(1.0, 180.0);
         let root_v_pi = root_v - sec_cost * root_s;
 
-        // Build improved root policy target for PiTiny when non-trivial & outside deterministic kill zone
-        let improved_policy = if !solve_out.in_deterministic_kill_zone && root_stats.len() >= 2 {
+        // KataGo PCR policy target pruning: collect PiTiny targets strictly on full-search steps
+        // (using clean un-noised root priors + Gumbel Completed-Q with low `visit_blend`).
+        let improved_policy = if is_full_step
+            && !solve_out.in_deterministic_kill_zone
+            && root_stats.len() >= 2
+        {
             build_improved_root_policy_target(&root_stats, root_v_pi, cfg.c_scale, cfg.visit_blend)
         } else {
             None
@@ -892,6 +1030,324 @@ fn run_exit_game(
     }
 }
 
+/// Run one fast Stage 1/2 anti-forgetting anchor replay game on unbiased general `curriculum_v1`:
+/// - Uses frozen Stage 1 `anchor_v` 1-ply Bellman + `TD(λ)` for general `V_as` replay samples;
+/// - On a PCR-matched fraction of steps, generates exact Stage 2 1-ply (75%) / 2-ply (25%)
+///   low-temperature (`T = 0.03`) masked softmax policy targets for `PiTiny` anti-forgetting.
+fn run_anchor_game(
+    anchor_v: &AfterstateNnue,
+    cfg: &ExitHybridConfig,
+    game_seed: u64,
+    acc: &mut WorkerRolloutAcc,
+) {
+    let mut rng = FastRng::new(game_seed);
+    let task = sample_exit_task(anchor_v, cfg, &CurriculumBoostConfig::none(), &mut rng);
+    let spec = &task.spec;
+    let v_ctx = AfterstateStaticContext::new(
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        task.step_cost_u,
+        task.horizon_limit.is_some(),
+    );
+    let v_acc = anchor_v.prepare_static(&v_ctx);
+    let pi_ctx = StaticFeatureContextV2::new(
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        task.step_cost_u,
+        task.horizon_limit.is_some(),
+    );
+    let sec_cost = speed_pref_to_lambda(task.step_cost_u) / 2.5;
+    let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
+    let pi_sample_prob = cfg.full_prob.clamp(0.15, 1.0);
+
+    let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
+        generate_random_start_state(&task, &v_ctx, &mut rng)
+    } else {
+        (ExpertState::initial(spec), task.horizon_limit)
+    };
+
+    let mut traj: Vec<RecordedAfterstate> = Vec::with_capacity(48);
+    let mut branches = [AfterstateBranch::Terminal {
+        prob: 0.0,
+        succeeded: false,
+        state,
+    }; 2];
+    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut steps = 0usize;
+    let mut zero_streak = 0u8;
+    let mut truncated = false;
+    let mut leaves = 0u64;
+
+    while !state.is_terminal(spec) {
+        if h_rem == Some(0) || steps >= cfg.max_steps {
+            truncated = true;
+            break;
+        }
+        let n = filter_legal_actions_into(&state, spec, &v_ctx, h_rem, true, &mut actions);
+        if n == 0 {
+            truncated = true;
+            break;
+        }
+
+        let mut scores = [f32::NEG_INFINITY; EXPERT_ACTION_COUNT];
+        let mut best_i = 0usize;
+        let mut best_vp = craft_rl::ValuePair::default();
+        let mut best_sc = f32::NEG_INFINITY;
+        for i in 0..n {
+            let a = actions[i];
+            if zero_streak >= 2 && is_zero_step_free_action(a) {
+                continue;
+            }
+            let vp = eval_action_1ply_with_max_steps(
+                anchor_v,
+                &v_acc,
+                &state,
+                spec,
+                &v_ctx,
+                a,
+                sec_cost,
+                h_rem,
+                zero_streak,
+                max_steps_u16,
+                &mut leaves,
+            );
+            let sc = vp.score(sec_cost);
+            scores[i] = sc;
+            if sc > best_sc {
+                best_sc = sc;
+                best_vp = vp;
+                best_i = i;
+            }
+        }
+        if !best_sc.is_finite() {
+            truncated = true;
+            break;
+        }
+
+        // Exact Stage 2 1-ply (75%) / 2-ply (25%) masked softmax anchor policy sample
+        if n >= 2 && rng.next_f32() < pi_sample_prob {
+            let mut q_final = scores;
+            if rng.next_f32() < 0.25 {
+                let mut order = [0usize; EXPERT_ACTION_COUNT];
+                let mut m = 0usize;
+                for (i, &sc) in scores.iter().enumerate().take(n) {
+                    if sc.is_finite() {
+                        order[m] = i;
+                        m += 1;
+                    }
+                }
+                order[..m].sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                let top_k = m.min(8);
+                for &idx in &order[..top_k] {
+                    let vp2 = eval_action_2ply_with_max_steps(
+                        anchor_v,
+                        &v_acc,
+                        &state,
+                        spec,
+                        &v_ctx,
+                        actions[idx],
+                        sec_cost,
+                        h_rem,
+                        zero_streak,
+                        max_steps_u16,
+                        &mut leaves,
+                    );
+                    q_final[idx] = vp2.score(sec_cost);
+                }
+            }
+
+            let mut max_q = f32::NEG_INFINITY;
+            let mut legal_bits = 0u64;
+            let mut best_a_idx = action_index(actions[best_i]);
+            for i in 0..n {
+                if q_final[i].is_finite() {
+                    let a_idx = action_index(actions[i]);
+                    legal_bits |= 1u64 << a_idx;
+                    if q_final[i] > max_q {
+                        max_q = q_final[i];
+                        best_a_idx = a_idx;
+                    }
+                }
+            }
+            if max_q.is_finite() && legal_bits.count_ones() >= 2 {
+                const TEMP: f32 = 0.03;
+                let mut target_probs = [0.0f32; PI_TINY_OUT_DIM];
+                let mut sum_e = 0.0f32;
+                for i in 0..n {
+                    if q_final[i].is_finite() {
+                        let a_idx = action_index(actions[i]);
+                        let e = ((q_final[i] - max_q) / TEMP).clamp(-40.0, 0.0).exp();
+                        target_probs[a_idx] = e;
+                        sum_e += e;
+                    }
+                }
+                if sum_e > 1e-12 && sum_e.is_finite() {
+                    let inv = 1.0 / sum_e;
+                    for i in 0..n {
+                        if q_final[i].is_finite() {
+                            target_probs[action_index(actions[i])] *= inv;
+                        }
+                    }
+                    let sp = pi_ctx.encode_state_sparse(&state, h_rem);
+                    let feat_start = acc.pi_train.indices.len() as u32;
+                    acc.pi_train.indices.extend_from_slice(sp.indices());
+                    acc.pi_train.weights.extend_from_slice(sp.weights());
+                    acc.pi_train.samples.push(ExitPolicySampleRef {
+                        feat_start,
+                        feat_len: sp.len() as u16,
+                        legal_mask_bits: legal_bits,
+                        target_probs,
+                        best_action_idx: best_a_idx as u8,
+                    });
+                    acc.anchor_pi_samples += 1;
+                }
+            }
+        }
+
+        let mut chosen_i = best_i;
+        if n >= 2 && rng.next_f32() < 0.08 {
+            let mut valid_idx = [0usize; EXPERT_ACTION_COUNT];
+            let mut vn = 0usize;
+            for (i, &sc) in scores.iter().enumerate().take(n) {
+                if sc.is_finite() {
+                    valid_idx[vn] = i;
+                    vn += 1;
+                }
+            }
+            if vn > 0 {
+                chosen_i = valid_idx[rng.gen_usize(vn)];
+            }
+        }
+        let chosen = actions[chosen_i];
+        let is_greedy = chosen_i == best_i;
+        let dt = f32::from(chosen.animation_seconds());
+        let root_v = best_vp.v_craft.clamp(0.0, 1.0);
+        let root_s = best_vp.seconds.clamp(1.0, 180.0);
+
+        if let Some(prev) = traj.last_mut()
+            && prev.dt_after == 0.0
+        {
+            prev.next_b_v = root_v;
+            prev.next_b_s = root_s;
+            prev.next_was_greedy = is_greedy;
+        }
+        if let Some(prev) = traj.last_mut() {
+            prev.dt_after += dt;
+            if !is_greedy {
+                prev.next_was_greedy = false;
+            }
+        }
+
+        steps += 1;
+        if is_zero_step_free_action(chosen) {
+            zero_streak += 1;
+            let Some(ns) = apply_zero_step_free_action(&state, spec, chosen) else {
+                truncated = true;
+                break;
+            };
+            state = ns;
+            continue;
+        }
+        zero_streak = 0;
+        if chosen.advances_step() {
+            h_rem = h_rem.map(|h| h.saturating_sub(1));
+        }
+
+        let bn = expand_action_afterstates_into(&state, spec, chosen, &mut branches);
+        if bn == 0 {
+            truncated = true;
+            break;
+        }
+        let picked = if bn == 1 {
+            branches[0]
+        } else {
+            let p0 = match branches[0] {
+                AfterstateBranch::Terminal { prob, .. }
+                | AfterstateBranch::NonTerminal { prob, .. } => prob,
+            };
+            if rng.next_f32() < p0 {
+                branches[0]
+            } else {
+                branches[1]
+            }
+        };
+        match picked {
+            AfterstateBranch::Terminal { state: ts, .. } => {
+                state = ts;
+                break;
+            }
+            AfterstateBranch::NonTerminal { afterstate, .. } => {
+                let feats = combine_sparse(
+                    anchor_v.feature_version,
+                    &v_ctx,
+                    &afterstate,
+                    spec,
+                    h_rem,
+                    max_steps_u16,
+                );
+                traj.push(RecordedAfterstate {
+                    features: feats,
+                    next_b_v: 0.0,
+                    next_b_s: BROKEN_TERMINAL_PENALTY_SECONDS,
+                    next_was_greedy: true,
+                    dt_after: 0.0,
+                });
+                state = afterstate.sample_next_state(spec, rng.next_f32());
+            }
+        }
+    }
+
+    let completed = state.is_completed(spec) && !truncated;
+    let utility = if completed {
+        unified_terminal_reward(&state, spec, task.quality_tiers, task.utility_weights)
+    } else {
+        0.0
+    };
+    let lambda = cfg.lambda.clamp(0.0, 1.0);
+    if !traj.is_empty() {
+        let mut g_v = if completed { utility } else { 0.0 };
+        let mut g_s = if completed {
+            0.0
+        } else {
+            BROKEN_TERMINAL_PENALTY_SECONDS
+        };
+        let mut ep_samples = Vec::with_capacity(traj.len());
+        for (rev_idx, rec) in traj.into_iter().rev().enumerate() {
+            if rev_idx == 0 {
+                if truncated {
+                    g_v = 0.0;
+                    g_s = BROKEN_TERMINAL_PENALTY_SECONDS;
+                } else if !rec.next_was_greedy {
+                    g_v = rec.next_b_v;
+                    g_s = rec.next_b_s;
+                } else if !completed {
+                    g_v = 0.0;
+                    g_s = (rec.dt_after + BROKEN_TERMINAL_PENALTY_SECONDS).min(180.0);
+                } else {
+                    g_v = utility;
+                    g_s = rec.dt_after.max(1.0);
+                }
+            } else if !rec.next_was_greedy {
+                g_v = rec.next_b_v;
+                g_s = rec.next_b_s;
+            } else {
+                g_v = (1.0 - lambda) * rec.next_b_v + lambda * g_v;
+                g_s = (1.0 - lambda) * rec.next_b_s + lambda * (rec.dt_after + g_s);
+            }
+            ep_samples.push(AviSample {
+                features: rec.features,
+                target_v: g_v.clamp(0.0, 1.0),
+                target_s: g_s.clamp(1.0, 180.0),
+            });
+        }
+        ep_samples.reverse();
+        acc.anchor_val_samples += ep_samples.len();
+        acc.val_train.extend(ep_samples);
+    }
+}
+
 fn eval_value_dataset(model: &AfterstateNnue, samples: &[AviSample]) -> (f32, f32, f32) {
     if samples.is_empty() {
         return (0.0, 0.0, 0.0);
@@ -940,11 +1396,20 @@ fn eval_policy_dataset(model: &PiTiny, ds: &FlatPolicyDataset) -> (f32, f32) {
     ((kl_sum / n) as f32, (hits as f64 / n) as f32)
 }
 
-/// Execute Stage 3 Hybrid-MCTS ExIt alternating fine-tuning (`exit-v2-hybrid`).
+/// Execute Stage 3 Hybrid-MCTS ExIt 2.0 alternating fine-tuning (`exit-v2-hybrid`).
 pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, String> {
     let t0 = Instant::now();
     let mut value_model = AfterstateNnue::load_from_file(&cfg.value_model_path)?;
     let mut policy_model = PiTiny::load_from_file(&cfg.policy_model_path)?;
+
+    let anchor_v = match cfg.anchor_value_model_path.as_deref() {
+        Some(p) => AfterstateNnue::load_from_file(p)?,
+        None => value_model.clone(),
+    };
+    let anchor_pi = match cfg.anchor_policy_model_path.as_deref() {
+        Some(p) => PiTiny::load_from_file(p)?,
+        None => policy_model.clone(),
+    };
 
     let threads = cfg.num_threads.clamp(1, 64);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -954,9 +1419,21 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
 
     let rounds = cfg.rounds.max(1);
     let games_per_round = cfg.games_per_round.max(1);
+    let anchor_ratio = cfg.anchor_ratio.clamp(0.0, 0.75);
+    let anchor_games = if anchor_ratio > 1e-4 {
+        ((games_per_round as f32) * (anchor_ratio / (1.0 - anchor_ratio).max(0.05)))
+            .round()
+            .max(1.0) as usize
+    } else {
+        0
+    };
+    let policy_anchor_kl = cfg.policy_anchor_kl.clamp(0.0, 0.5);
+    let eff_avg_sims = ((1.0 - cfg.full_prob.clamp(0.0, 1.0)) * cfg.fast_sims as f32
+        + cfg.full_prob.clamp(0.0, 1.0) * cfg.full_sims as f32)
+        .round() as u32;
 
     println!(
-        "[exit-v2-hybrid] V_as={} ({}d h2={} act={}) + PiTiny={} | rounds={} games/r={} sims={} threads={} boost=(4c:{:.0}%,lv50:{:.0}%)",
+        "[exit-v2-hybrid] ExIt 2.0 | V_as={} ({}d h2={} act={}) + PiTiny={} | rounds={} games/r={} (+{} anchor) | PCR=({}/{} @ {:.0}% full, ~{} avg) | anchor={:.0}% kl_anc={:.3} vb={:.2} noise={:.2} threads={} boost=(4c:{:.0}%,lv50:{:.0}%)",
         cfg.value_model_path.display(),
         value_model.in_dim,
         value_model.h2_dim,
@@ -964,7 +1441,15 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         cfg.policy_model_path.display(),
         rounds,
         games_per_round,
-        cfg.sims_per_step,
+        anchor_games,
+        cfg.fast_sims,
+        cfg.full_sims,
+        cfg.full_prob * 100.0,
+        eff_avg_sims,
+        anchor_ratio * 100.0,
+        policy_anchor_kl,
+        cfg.visit_blend,
+        cfg.root_noise_eps,
         threads,
         cfg.curriculum_boost.b4_no_robust_boost * 100.0,
         cfg.curriculum_boost.lv50_64_no_manip_boost * 100.0,
@@ -1002,12 +1487,12 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
     let mut total_policy_samples = 0usize;
 
     for r in 0..rounds {
-        // 1. Multi-threaded HybridMcts self-play collection
+        // 1. Multi-threaded HybridMcts PCR self-play + Stage 1/2 anti-forgetting anchor replay
         let t_sp = Instant::now();
         let round_seed = cfg
             .seed
             .wrapping_add((r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let rolled = pool.install(|| {
+        let mut rolled = pool.install(|| {
             (0..games_per_round)
                 .into_par_iter()
                 .fold(
@@ -1039,15 +1524,42 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
                     a
                 })
         });
+
+        if anchor_games > 0 {
+            let anchor_seed = round_seed ^ 0xA11C_04E2_2027_0001;
+            let anchor_acc = pool.install(|| {
+                (0..anchor_games)
+                    .into_par_iter()
+                    .fold(WorkerRolloutAcc::new, |mut acc, g_idx| {
+                        let g_seed =
+                            anchor_seed ^ (g_idx as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        run_anchor_game(&anchor_v, cfg, g_seed, &mut acc);
+                        acc
+                    })
+                    .reduce(WorkerRolloutAcc::new, |mut a, b| {
+                        a.merge(b);
+                        a
+                    })
+            });
+            rolled.val_train.extend(anchor_acc.val_train);
+            rolled.pi_train.extend_from(anchor_acc.pi_train);
+            rolled.anchor_val_samples += anchor_acc.anchor_val_samples;
+            rolled.anchor_pi_samples += anchor_acc.anchor_pi_samples;
+        }
         let selfplay_secs = t_sp.elapsed().as_secs_f64();
 
         total_games += games_per_round;
         total_value_samples += rolled.val_train.len() + rolled.val_eval.len();
         total_policy_samples += rolled.pi_train.samples.len() + rolled.pi_eval.samples.len();
 
+        // Global multi-round cosine annealing window `[r/rounds, (r+1)/rounds]`
+        let r_start_frac = r as f32 / rounds as f32;
+        let r_end_frac = (r + 1) as f32 / rounds as f32;
+
         // 2. Value network low-LR warm-start fine-tuning (deterministic Rayon parallel SGD)
         let t_val = Instant::now();
         let mut val_train_loss = 0.0f32;
+        let mut last_val_lr = cfg.value_lr_start;
         if !rolled.val_train.is_empty() && cfg.value_epochs > 0 {
             let n_v = rolled.val_train.len();
             let bs = cfg.value_batch_size.clamp(16, n_v);
@@ -1063,10 +1575,14 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
                 }
                 let mut ep_loss = 0.0f64;
                 for chunk in order.chunks(bs) {
-                    let prog = (step_idx as f32 / total_steps.saturating_sub(1).max(1) as f32)
+                    let local_prog = (step_idx as f32
+                        / total_steps.saturating_sub(1).max(1) as f32)
                         .clamp(0.0, 1.0);
-                    let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * prog).cos());
+                    let global_prog =
+                        (r_start_frac + (r_end_frac - r_start_frac) * local_prog).clamp(0.0, 1.0);
+                    let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * global_prog).cos());
                     let lr = cfg.value_lr_end + (cfg.value_lr_start - cfg.value_lr_end) * cos_f;
+                    last_val_lr = lr;
 
                     let (b_tot, _, _) = accumulate_minibatch_grads_parallel(
                         &pool,
@@ -1103,9 +1619,10 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         };
         let value_train_secs = t_val.elapsed().as_secs_f64();
 
-        // 3. Policy network re-distillation from HybridMcts Completed-Q + visit targets
+        // 3. Policy network re-distillation from cleaned Gumbel Completed-Q + anchor KL regularization
         let t_pi = Instant::now();
         let mut policy_train_kl = 0.0f32;
+        let mut last_pi_lr = cfg.policy_lr_start;
         if !rolled.pi_train.samples.is_empty() && cfg.policy_epochs > 0 {
             let n_p = rolled.pi_train.samples.len();
             let bs = cfg.policy_batch_size.clamp(16, n_p);
@@ -1121,10 +1638,14 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
                 }
                 let mut ep_kl = 0.0f64;
                 for chunk in order.chunks(bs) {
-                    let prog = (step_idx as f32 / total_steps.saturating_sub(1).max(1) as f32)
+                    let local_prog = (step_idx as f32
+                        / total_steps.saturating_sub(1).max(1) as f32)
                         .clamp(0.0, 1.0);
-                    let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * prog).cos());
+                    let global_prog =
+                        (r_start_frac + (r_end_frac - r_start_frac) * local_prog).clamp(0.0, 1.0);
+                    let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * global_prog).cos());
                     let lr = cfg.policy_lr_end + (cfg.policy_lr_start - cfg.policy_lr_end) * cos_f;
+                    last_pi_lr = lr;
 
                     let chunk_size = chunk.len().div_ceil(threads).max(16);
                     let active_chunks = chunk.len().div_ceil(chunk_size);
@@ -1144,11 +1665,24 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
                                     let (f_idx, f_w) = rolled.pi_train.sample_features(s);
                                     let cache = policy_model.forward_train_sparse(f_idx, f_w);
                                     let mask = unpack_legal_mask(s.legal_mask_bits);
-                                    let (kl, d_logits) = PiTiny::compute_masked_kl_loss_and_grad(
-                                        &cache.logits,
-                                        &mask,
-                                        &s.target_probs,
-                                    );
+                                    let (kl, mut d_logits) =
+                                        PiTiny::compute_masked_kl_loss_and_grad(
+                                            &cache.logits,
+                                            &mask,
+                                            &s.target_probs,
+                                        );
+                                    if policy_anchor_kl > 1e-6 {
+                                        let anc_cache = anchor_pi.forward_train_sparse(f_idx, f_w);
+                                        let p_anc = masked_softmax_logits(&anc_cache.logits, &mask);
+                                        let (_, d_anc) = PiTiny::compute_masked_kl_loss_and_grad(
+                                            &cache.logits,
+                                            &mask,
+                                            &p_anc,
+                                        );
+                                        for k in 0..PI_TINY_OUT_DIM {
+                                            d_logits[k] += policy_anchor_kl * d_anc[k];
+                                        }
+                                    }
                                     c_kl += f64::from(kl);
                                     policy_model.backward_accumulate_sparse(
                                         f_idx, f_w, &cache, &d_logits, local_g,
@@ -1204,7 +1738,13 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         let metrics = ExitRoundMetrics {
             round: r + 1,
             games: games_per_round,
-            sims_per_step: cfg.sims_per_step,
+            sims_per_step: eff_avg_sims,
+            fast_steps: rolled.fast_steps,
+            full_steps: rolled.full_steps,
+            anchor_value_samples: rolled.anchor_val_samples,
+            anchor_policy_samples: rolled.anchor_pi_samples,
+            value_lr: last_val_lr,
+            policy_lr: last_pi_lr,
             completion_rate: (rolled.completed as f64 / g_f) as f32,
             full_goal_rate: (rolled.full_goal as f64 / g_f) as f32,
             mean_utility: (rolled.util_sum / g_f) as f32,
@@ -1234,7 +1774,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         }
 
         println!(
-            "[exit-v2-hybrid r{:>2}/{}] comp={:.1}% full={:.1}% util={:.4} steps={:.1} sims/st={:.1} | V: tr={:.4} val={:.4} (v={:.4} s={:.4}, n={}) | Pi: tr_kl={:.4} val_kl={:.4} top1={:.1}% (n={}) | sp={:.1}s v={:.1}s pi={:.1}s",
+            "[exit-v2-hybrid r{:>2}/{}] comp={:.1}% full={:.1}% util={:.4} steps={:.1} sims/st={:.1} (fast={} full={}) | V: tr={:.4} val={:.4} (v={:.4} s={:.4}, n={}[anc={}]) lr={:.1e} | Pi: tr_kl={:.4} val_kl={:.4} top1={:.1}% (n={}[anc={}]) lr={:.1e} | sp={:.1}s v={:.1}s pi={:.1}s",
             metrics.round,
             rounds,
             metrics.completion_rate * 100.0,
@@ -1242,15 +1782,21 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
             metrics.mean_utility,
             metrics.mean_steps,
             metrics.mean_sims_per_step,
+            metrics.fast_steps,
+            metrics.full_steps,
             metrics.value_train_loss,
             metrics.value_val_loss,
             metrics.value_val_v_loss,
             metrics.value_val_s_loss,
             metrics.value_train_samples,
+            metrics.anchor_value_samples,
+            metrics.value_lr,
             metrics.policy_train_kl,
             metrics.policy_val_kl,
             metrics.policy_val_top1 * 100.0,
             metrics.policy_train_samples,
+            metrics.anchor_policy_samples,
+            metrics.policy_lr,
             metrics.selfplay_secs,
             metrics.value_train_secs,
             metrics.policy_train_secs,
@@ -1263,8 +1809,8 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         .episodes_seen
         .saturating_add(total_games as u64);
     value_model.metadata.note = format!(
-        "route4-stage3-exit rounds={} games={} sims={} lam={:.2}",
-        rounds, total_games, cfg.sims_per_step, cfg.lambda
+        "route4-exit2 rounds={} games={} pcr={}/{}@{:.2} anc={:.2} lam={:.2}",
+        rounds, total_games, cfg.fast_sims, cfg.full_sims, cfg.full_prob, anchor_ratio, cfg.lambda
     );
     value_model.save_to_file(&cfg.out_value_path)?;
 
@@ -1278,8 +1824,15 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
         policy_model.metadata.final_kl = last.policy_val_kl;
     }
     policy_model.metadata.note = format!(
-        "route4-stage3-exit rounds={} games={} sims={} c_scale={:.2}",
-        rounds, total_games, cfg.sims_per_step, cfg.c_scale
+        "route4-exit2 rounds={} games={} pcr={}/{}@{:.2} anc={:.2} kl_anc={:.3} vb={:.2}",
+        rounds,
+        total_games,
+        cfg.fast_sims,
+        cfg.full_sims,
+        cfg.full_prob,
+        anchor_ratio,
+        policy_anchor_kl,
+        cfg.visit_blend
     );
     policy_model.save_to_file(&cfg.out_policy_path)?;
 
@@ -1321,9 +1874,15 @@ mod tests {
         let cfg = ExitHybridConfig {
             value_model_path: v_in,
             policy_model_path: pi_in,
-            rounds: 1,
-            games_per_round: 6,
-            sims_per_step: 24,
+            rounds: 2,
+            games_per_round: 8,
+            fast_sims: 12,
+            full_sims: 32,
+            full_prob: 0.35,
+            anchor_ratio: 0.25,
+            policy_anchor_kl: 0.03,
+            root_noise_eps: 0.15,
+            visit_blend: 0.05,
             budget_ms: 2_000,
             value_epochs: 2,
             value_batch_size: 16,
@@ -1338,12 +1897,16 @@ mod tests {
             ..ExitHybridConfig::default()
         };
 
-        let summary = run_exit_v2_hybrid(&cfg).expect("exit smoke succeeds");
-        assert_eq!(summary.rounds_log.len(), 1);
+        let summary = run_exit_v2_hybrid(&cfg).expect("exit 2.0 smoke succeeds");
+        assert_eq!(summary.rounds_log.len(), 2);
         assert!(summary.total_value_samples > 0);
         assert!(summary.total_policy_samples > 0);
+        assert!(summary.rounds_log[0].fast_steps > 0);
+        assert!(summary.rounds_log[0].full_steps > 0);
+        assert!(summary.rounds_log[0].anchor_value_samples > 0);
         assert!(summary.rounds_log[0].value_train_loss.is_finite());
         assert!(summary.rounds_log[0].policy_train_kl.is_finite());
+        assert!(summary.rounds_log[1].value_lr < summary.rounds_log[0].value_lr);
         assert!(v_out.exists());
         assert!(pi_out.exists());
         assert!(metrics_out.exists());

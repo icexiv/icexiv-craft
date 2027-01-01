@@ -49,6 +49,9 @@ pub struct ValOodV2AfterstateConfig {
     pub hybrid_max_mix: f32,
     pub enable_tree_reuse: bool,
     pub enable_adaptive_time: bool,
+    pub enable_adaptive_max_mix: bool,
+    pub enable_closeout_cert: bool,
+    pub enable_dag_tt: bool,
     pub num_threads: usize,
     /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
     pub max_episodes: Option<usize>,
@@ -73,6 +76,9 @@ impl Default for ValOodV2AfterstateConfig {
             hybrid_max_mix: def.hybrid_max_mix,
             enable_tree_reuse: def.enable_tree_reuse,
             enable_adaptive_time: def.enable_adaptive_time,
+            enable_adaptive_max_mix: def.enable_adaptive_max_mix,
+            enable_closeout_cert: def.enable_closeout_cert,
+            enable_dag_tt: def.enable_dag_tt,
             num_threads: 1,
             max_episodes: None,
             bucket_filter: None,
@@ -89,6 +95,8 @@ struct CaseEvalResult {
     search_elapsed_us: u64,
     tree_reuse_hits: u64,
     reused_visits_total: u64,
+    dag_tt_probes_total: u64,
+    dag_tt_hits_total: u64,
 }
 
 fn sample_env_step(
@@ -166,6 +174,8 @@ fn eval_single_case(
     let mut solve_elapsed_us = 0u64;
     let mut tree_reuse_hits = 0u64;
     let mut reused_visits_total = 0u64;
+    let mut dag_tt_probes_total = 0u64;
+    let mut dag_tt_hits_total = 0u64;
     let mut step50_steps = 0usize;
     let mut step50_observe_steps = 0usize;
     let mut step50_careful_obs_steps = 0usize;
@@ -203,6 +213,11 @@ fn eval_single_case(
             hybrid_max_mix: cfg.hybrid_max_mix,
             enable_tree_reuse: cfg.enable_tree_reuse,
             enable_adaptive_time: cfg.enable_adaptive_time,
+            enable_adaptive_max_mix: cfg.enable_adaptive_max_mix,
+            enable_closeout_cert: cfg.enable_closeout_cert,
+            enable_dag_tt: cfg.enable_dag_tt,
+            hybrid_root_noise_eps: 0.0,
+            hybrid_root_noise_seed: 0,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
             horizon_rem: rem_h,
             max_steps: state
@@ -230,6 +245,8 @@ fn eval_single_case(
                 tree_reuse_hits += 1;
                 reused_visits_total += u64::from(out.reused_visits);
             }
+            dag_tt_probes_total += out.dag_tt_probes;
+            dag_tt_hits_total += out.dag_tt_hits;
         }
         let pred_u = if out.v_craft.is_finite() {
             out.v_craft.clamp(0.0, 1.0)
@@ -335,6 +352,8 @@ fn eval_single_case(
         search_elapsed_us,
         tree_reuse_hits,
         reused_visits_total,
+        dag_tt_probes_total,
+        dag_tt_hits_total,
     }
 }
 
@@ -477,6 +496,8 @@ pub fn run_val_ood_v2_afterstate(
     let total_search_us: u64 = results.iter().map(|r| r.search_elapsed_us).sum();
     let total_reuse_hits: u64 = results.iter().map(|r| r.tree_reuse_hits).sum();
     let total_reused_visits: u64 = results.iter().map(|r| r.reused_visits_total).sum();
+    let total_dag_probes: u64 = results.iter().map(|r| r.dag_tt_probes_total).sum();
+    let total_dag_hits: u64 = results.iter().map(|r| r.dag_tt_hits_total).sum();
 
     if total_search_steps > 0 {
         let search_s = (total_search_us as f64 / 1_000_000.0).max(1e-9);
@@ -490,8 +511,13 @@ pub fn run_val_ood_v2_afterstate(
         } else {
             0.0
         };
+        let dag_hit_pct = if total_dag_probes > 0 {
+            (total_dag_hits as f64 / total_dag_probes as f64) * 100.0
+        } else {
+            0.0
+        };
         println!(
-            "[val-ood-v2-afterstate] search throughput ({}, {}ms budget, {} search steps): {:.0} sims/s | {:.1} sims/step | {:.1} expanded_nodes/step | {:.1} leaves/step | reuse={:.1}% (avg {:.0} warm visits) | Peak RSS={:.2} MiB",
+            "[val-ood-v2-afterstate] search throughput ({}, {}ms budget, {} search steps): {:.0} sims/s | {:.1} sims/step | {:.1} expanded_nodes/step | {:.1} leaves/step | reuse={:.1}% (avg {:.0} warm visits) | dag_tt={:.1}% ({}/{}) | Peak RSS={:.2} MiB",
             cfg.search_mode.name(),
             cfg.budget_ms,
             total_search_steps,
@@ -501,6 +527,9 @@ pub fn run_val_ood_v2_afterstate(
             leaves_per_step,
             reuse_pct,
             avg_reused_v,
+            dag_hit_pct,
+            total_dag_hits,
+            total_dag_probes,
             read_peak_rss_mib(),
         );
     }

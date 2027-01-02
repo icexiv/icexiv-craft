@@ -235,7 +235,7 @@ mod native_assets_tests {
 
             assert!(summary.cjk_font.available);
             assert_eq!(summary.cjk_font.source.as_deref(), Some("ChnAXIS_180.fdt"));
-            assert_eq!(summary.specialist_icon_refs, 12);
+            assert_eq!(summary.specialist_icon_refs, 14);
             assert_eq!(summary.hotbar_bright_icon_refs, 11);
             assert_eq!(summary.duty_icon_descriptors, 2);
 

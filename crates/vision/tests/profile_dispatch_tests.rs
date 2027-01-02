@@ -2103,3 +2103,226 @@ fn duty_action_dx11_bottom_aligned_badge_and_top_margin_neighbor_border_regressi
     );
     assert_eq!(obs_dim.observed_charges, Some(0));
 }
+
+#[test]
+fn duty_action_outlined_badge_recovers_antialiased_one_and_translucent_scales() {
+    use craft_sim::ExpertAction as Action;
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{DutySteadyHandObservationSource, detect_duty_action_charges_for_candidates};
+
+    const G0: &[&str] = &[
+        "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##",
+        "##....##", "##....##", "##....##", ".##..##.", "..####..",
+    ];
+    // Thin 1px-stem `1` and `/` matching 1.0x~1.25x anti-aliased FFXIV AXIS strokes
+    const G1_THIN: &[&str] = &[
+        "...#....", "..##....", "...#....", "...#....", "...#....", "...#....", "...#....",
+        "...#....", "...#....", "...#....", "...#....", "..###...",
+    ];
+    const G2: &[&str] = &[
+        ".######.", "##....##", "......##", "......##", ".....##.", "....##..", "...##...",
+        "..##....", ".##.....", "##......", "########", "########",
+    ];
+    const G3: &[&str] = &[
+        ".######.", "##....##", "......##", "......##", ".....##.", "..#####.", ".....##.",
+        "......##", "......##", "##....##", ".######.", "..####..",
+    ];
+    const G4: &[&str] = &[
+        ".....##.", "....###.", "...####.", "..##.##.", ".##..##.", "##...##.", "########",
+        "########", ".....##.", ".....##.", ".....##.", ".....##.",
+    ];
+    const GSLASH_THIN: &[&str] = &[
+        "......#.", "......#.", ".....#..", ".....#..", "....#...", "....#...", "...#....",
+        "...#....", "..#.....", "..#.....", ".#......", "#.......",
+    ];
+
+    let glyph_for = |d: u8| -> &'static [&'static str] {
+        match d {
+            0 => G0,
+            1 => G1_THIN,
+            2 => G2,
+            3 => G3,
+            _ => G4,
+        }
+    };
+
+    let build_scene = |scale: f32,
+                       bg: Rgba<u8>,
+                       cur: u8,
+                       max: u8,
+                       num_luma: u8,
+                       slash_luma: u8,
+                       den_luma: u8,
+                       draw_text: bool|
+     -> (RgbaImage, PixelRect) {
+        let wx = 40.0f32;
+        let wy = 30.0f32;
+        let widget = PixelRect::new(wx, wy, 180.0 * scale, 120.0 * scale);
+        let fw = (wx + widget.width + 60.0).ceil() as u32;
+        let fh = (wy + widget.height + 60.0).ceil() as u32;
+        let mut img = RgbaImage::from_pixel(fw, fh, bg);
+
+        let draw_slot = |img: &mut RgbaImage, lx: f32, ly: f32| -> (u32, u32, u32, u32) {
+            let sx = (wx + lx * scale).round() as u32;
+            let sy = (wy + ly * scale).round() as u32;
+            let sw = (48.0 * scale).round() as u32;
+            let sh = (48.0 * scale).round() as u32;
+            for dy in 0..sh {
+                for dx in 0..sw {
+                    let border = dx < 4 || dx + 4 >= sw || dy < 4 || dy + 4 >= sh;
+                    let px = if border {
+                        Rgba([232, 198, 108, 255])
+                    } else if (dx + dy) % 8 < 4 {
+                        // Bright golden icon body (`mean_v >= 0.65`) so old `mean_v < 0.48` fallback never fired
+                        Rgba([218, 184, 122, 255])
+                    } else {
+                        Rgba([162, 134, 92, 255])
+                    };
+                    img.put_pixel(sx + dx, sy + dy, px);
+                }
+            }
+            (sx, sy, sw, sh)
+        };
+
+        let (sx, sy, sw, sh) = draw_slot(&mut img, 38.0, 26.0);
+        draw_slot(&mut img, 93.0, 26.0);
+
+        if draw_text {
+            let glyphs = [
+                (glyph_for(cur), num_luma),
+                (GSLASH_THIN, slash_luma),
+                (glyph_for(max), den_luma),
+            ];
+            let target_h = (sh as f32 * 0.21).round().clamp(9.0, 14.0) as u32;
+            let target_w = (sw as f32 * 0.14).round().clamp(6.0, 9.0) as u32;
+            let step_x = target_w + 1;
+            let total_w = step_x * 2 + target_w;
+            let base_x = sx + sw.saturating_sub(total_w + 2);
+            let base_y = sy + sh.saturating_sub(target_h + 1);
+
+            for (gi, &(g, _)) in glyphs.iter().enumerate() {
+                let gx0 = base_x + (gi as u32) * step_x;
+                for ty in 0..target_h {
+                    let sy_g = ((ty as usize) * g.len()) / (target_h as usize);
+                    let row = g[sy_g].as_bytes();
+                    for tx in 0..target_w {
+                        let sx_g = ((tx as usize) * row.len()) / (target_w as usize);
+                        if row[sx_g] == b'#' {
+                            for oy in -1i32..=1 {
+                                for ox in -1i32..=1 {
+                                    let px = (gx0 + tx) as i32 + ox;
+                                    let py = (base_y + ty) as i32 + oy;
+                                    if px >= 0 && py >= 0 && (px as u32) < fw && (py as u32) < fh {
+                                        img.put_pixel(
+                                            px as u32,
+                                            py as u32,
+                                            Rgba([20, 20, 24, 255]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (gi, &(g, luma)) in glyphs.iter().enumerate() {
+                let gx0 = base_x + (gi as u32) * step_x;
+                for ty in 0..target_h {
+                    let sy_g = ((ty as usize) * g.len()) / (target_h as usize);
+                    let row = g[sy_g].as_bytes();
+                    for tx in 0..target_w {
+                        let sx_g = ((tx as usize) * row.len()) / (target_w as usize);
+                        if row[sx_g] == b'#' {
+                            img.put_pixel(gx0 + tx, base_y + ty, Rgba([luma, luma, luma, 255]));
+                        }
+                    }
+                }
+            }
+        }
+        (img, widget)
+    };
+
+    // 1. Bright icon with anti-aliased dim thin `1`/`/` (luma 182/186 vs thick denominator 248):
+    //    `HudOverlay` luma_floor = 248 - 29 = 219 previously erased `1` and `/` completely!
+    for (scale, bg, cur, max) in [
+        (1.00f32, Rgba([34, 38, 44, 255]), 1u8, 2u8), // Dark theme, 100% scale, 1/2
+        (1.00f32, Rgba([232, 224, 210, 255]), 1, 2),  // Light theme, 100% scale, 1/2
+        (1.25f32, Rgba([34, 38, 44, 255]), 1, 3),     // Dark theme, 125% scale, 1/3
+        (1.25f32, Rgba([28, 46, 72, 255]), 1, 4),     // Classic blue theme, 125% scale, 1/4
+        (1.50f32, Rgba([34, 38, 44, 255]), 1, 2),     // 150% scale, 1/2
+        (1.00f32, Rgba([34, 38, 44, 255]), 2, 2),     // 100% scale, 2/2
+    ] {
+        let (img, widget) = build_scene(scale, bg, cur, max, 182, 186, 248, true);
+        let obs = detect_duty_action_charges_for_candidates(
+            &img,
+            widget,
+            &[(Action::StellarSteadyHand, max)],
+            DutyActionLayoutMode::Dual,
+            255,
+            None,
+            None,
+        );
+        assert_eq!(
+            obs.source,
+            DutySteadyHandObservationSource::ChargeFractionOcr,
+            "scale={scale} {cur}/{max} dim thin strokes must hit ChargeFractionOcr: {obs:?}"
+        );
+        assert_eq!(
+            obs.ocr_fraction,
+            Some((cur, max)),
+            "scale={scale} {cur}/{max} fraction mismatch: {obs:?}"
+        );
+    }
+
+    // 2. Semi-transparent HUD (`addon_alpha = 180`, peak white 166 < 188 HudOverlay cutoff)
+    for (cur, max) in [(1u8, 2u8), (2, 2), (0, 2)] {
+        let (img, widget) = build_scene(
+            1.25,
+            Rgba([220, 215, 205, 255]),
+            cur,
+            max,
+            156,
+            158,
+            166,
+            true,
+        );
+        let obs = detect_duty_action_charges_for_candidates(
+            &img,
+            widget,
+            &[(Action::StellarSteadyHand, max)],
+            DutyActionLayoutMode::Dual,
+            180,
+            None,
+            None,
+        );
+        assert_eq!(
+            obs.source,
+            DutySteadyHandObservationSource::ChargeFractionOcr,
+            "translucent HUD {cur}/{max} must hit ChargeFractionOcr: {obs:?}"
+        );
+        assert_eq!(
+            obs.ocr_fraction,
+            Some((cur, max)),
+            "translucent HUD {cur}/{max} mismatch: {obs:?}"
+        );
+    }
+
+    // 3. Negative control: bright golden icon with NO text must NOT fabricate ChargeFractionOcr
+    let (no_text_img, widget) = build_scene(1.25, Rgba([232, 224, 210, 255]), 1, 2, 0, 0, 0, false);
+    let obs_empty = detect_duty_action_charges_for_candidates(
+        &no_text_img,
+        widget,
+        &[(Action::StellarSteadyHand, 2)],
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_ne!(
+        obs_empty.source,
+        DutySteadyHandObservationSource::ChargeFractionOcr,
+        "bright icon with no text must not fabricate OCR: {obs_empty:?}"
+    );
+    assert_eq!(obs_empty.ocr_fraction, None);
+}

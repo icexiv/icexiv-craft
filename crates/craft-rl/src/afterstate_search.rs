@@ -185,6 +185,10 @@ fn default_enable_neyman_voi() -> bool {
     false
 }
 
+fn default_enable_jit_hs() -> bool {
+    true
+}
+
 /// Configuration for [`AfterstateSolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AfterstateSearchConfig {
@@ -238,6 +242,10 @@ pub struct AfterstateSearchConfig {
     /// when `false`, uses pure `p_i / (1+N_i)`).
     #[serde(default = "default_enable_neyman_voi")]
     pub enable_neyman_voi: bool,
+    /// Enable Just-in-Time `HeartAndSoul` weak-dominance pruning across root/interior search
+    /// (default `true`; set `false` to simulate legacy `v0.2.1` clients without JIT-HS search pruning).
+    #[serde(default = "default_enable_jit_hs")]
+    pub enable_jit_hs: bool,
     /// Optional Dirichlet exploration noise weight injected into root priors during ExIt 2.0 full-search
     /// training steps (`0.0` = disabled for online inference; clean un-noised priors remain in root stats).
     #[serde(default)]
@@ -276,12 +284,86 @@ impl Default for AfterstateSearchConfig {
             enable_dag_tt: default_enable_dag_tt(),
             enable_cond_duel: default_enable_cond_duel(),
             enable_neyman_voi: default_enable_neyman_voi(),
+            enable_jit_hs: default_enable_jit_hs(),
             hybrid_root_noise_eps: 0.0,
             hybrid_root_noise_seed: 0,
             step_cost_u: 0.5,
             horizon_rem: None,
             max_steps: DEFAULT_SEARCH_MAX_STEPS,
         }
+    }
+}
+
+/// Actions that immediately consume a newly activated `HeartAndSoul` buff on non-Good/Excellent orbs.
+#[inline]
+pub const fn is_heart_and_soul_consumer_action(action: ExpertAction) -> bool {
+    matches!(
+        action,
+        ExpertAction::PreciseTouch
+            | ExpertAction::IntensiveSynthesis
+            | ExpertAction::TricksOfTheTrade
+    )
+}
+
+/// Physical exception to Just-in-Time `HeartAndSoul` dominance: when `MaterialMiracle` has charges
+/// remaining and its 45s timer has not started yet, activating `HeartAndSoul` immediately before
+/// `MaterialMiracle` saves 2s of the 45s `MaterialMiracle` window.
+#[inline]
+pub const fn allows_material_miracle_pre_hs(state: &ExpertState) -> bool {
+    state.material_miracle_charges > 0 && state.material_miracle_left == 0
+}
+
+/// Search-only follow-up constraint immediately after expanding a `HeartAndSoul` edge from
+/// `heart_and_soul_available == true`. Root states entering the solver with
+/// `heart_and_soul_active == true` ALWAYS use `None`, so manually pre-activated buffs expand
+/// all legal actions normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JitHsFollowupConstraint {
+    #[default]
+    None,
+    /// Only `{PreciseTouch, IntensiveSynthesis, TricksOfTheTrade}` (non-Good/Exc, no MM pre-hang).
+    ConsumersOnly,
+    /// `{PreciseTouch, IntensiveSynthesis, TricksOfTheTrade, MaterialMiracle}` (non-Good/Exc + MM).
+    ConsumersOrMaterialMiracle,
+    /// Only `{MaterialMiracle}` (Good/Exc + MM pre-hang).
+    MaterialMiracleOnly,
+}
+
+impl JitHsFollowupConstraint {
+    /// Returns the required immediate follow-up set after expanding `HeartAndSoul` from `pre_state`,
+    /// or `None` if expanding `HeartAndSoul` on `pre_state` is strictly dominated (Good/Excellent
+    /// without `MaterialMiracle` pre-hang eligibility).
+    #[inline]
+    pub const fn after_expanding_heart_and_soul(pre_state: &ExpertState) -> Option<Self> {
+        let is_good_or_exc = matches!(
+            pre_state.condition,
+            CraftCondition::Good | CraftCondition::Excellent
+        );
+        let allow_mm = allows_material_miracle_pre_hs(pre_state);
+        match (is_good_or_exc, allow_mm) {
+            (false, false) => Some(Self::ConsumersOnly),
+            (false, true) => Some(Self::ConsumersOrMaterialMiracle),
+            (true, true) => Some(Self::MaterialMiracleOnly),
+            (true, false) => None,
+        }
+    }
+
+    #[inline]
+    pub const fn allows(self, action: ExpertAction) -> bool {
+        match self {
+            Self::None => true,
+            Self::ConsumersOnly => is_heart_and_soul_consumer_action(action),
+            Self::ConsumersOrMaterialMiracle => {
+                is_heart_and_soul_consumer_action(action)
+                    || matches!(action, ExpertAction::MaterialMiracle)
+            }
+            Self::MaterialMiracleOnly => matches!(action, ExpertAction::MaterialMiracle),
+        }
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -482,12 +564,15 @@ pub fn is_unsafe_low_dur_gamble(
 /// - redundant `TrainedEye` when `max_quality == 0` or already at `max_quality`;
 /// - condition-aware lossless redundant `WasteNot` / `WasteNot2`;
 /// - full-stack redundant `Veneration` (`>= 4 + primed`), `Innovation` (`>= 4 + primed`),
-///   or `GreatStrides` (`>= 3 + primed`).
+///   or `GreatStrides` (`>= 3 + primed`);
+/// - when `enable_jit_hs` is enabled, `HeartAndSoul` on `Good` / `Excellent` without
+///   `MaterialMiracle` pre-hang eligibility.
 #[inline]
-pub fn is_dominated_rl_action(
+pub fn is_dominated_rl_action_with_jit_hs(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
     action: ExpertAction,
+    enable_jit_hs: bool,
 ) -> bool {
     let primed_bonus: u8 = if state.condition == CraftCondition::Primed {
         2
@@ -521,15 +606,32 @@ pub fn is_dominated_rl_action(
                 || (state.buffs.innovation >= 2 && !special_buff_window)
         }
         ExpertAction::GreatStrides => state.buffs.great_strides >= 2,
+        ExpertAction::HeartAndSoul if enable_jit_hs => {
+            matches!(
+                state.condition,
+                CraftCondition::Good | CraftCondition::Excellent
+            ) && !allows_material_miracle_pre_hs(state)
+        }
         _ => false,
     }
+}
+
+/// Default dominated-action predicate (with Just-in-Time `HeartAndSoul` enabled).
+#[inline]
+pub fn is_dominated_rl_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    is_dominated_rl_action_with_jit_hs(state, spec, action, true)
 }
 
 /// Compute filtered legal actions for a state (used at both root and interior nodes), enforcing:
 /// 1. Unconditional `is_instant_break` & `is_rng_lethal_gamble` hazard filtering (even on `reqQ > 0`);
 /// 2. `reqQ > 0` unmet hard-threshold premature-completion pruning;
 /// 3. `is_unsafe_low_dur_gamble` on non-`reqQ` crafts when safe recovery exists;
-/// 4. `is_dominated_rl_action` (full-dur mend, full-stack buff refresh, redundant `FinalAppraisal`/`TrainedEye`);
+/// 4. `is_dominated_rl_action` (full-dur mend, full-stack buff refresh, redundant `FinalAppraisal`/`TrainedEye`,
+///    and JIT `HeartAndSoul` on `Good`/`Excellent`);
 /// 5. Optional `ProgressFinishOracle::safe_action_mask` when `apply_finish_safety` is true and
 ///    NOT in unmet hard `reqQ > 0` mode;
 /// 6. Multi-tier graceful fallback (never looping on `[FinalAppraisal]` alone).
@@ -541,10 +643,39 @@ pub fn filter_legal_actions_into(
     apply_finish_safety: bool,
     out: &mut [ExpertAction; EXPERT_ACTION_COUNT],
 ) -> usize {
+    filter_legal_actions_with_hs_constraint_into(
+        state,
+        spec,
+        ctx,
+        horizon_rem,
+        apply_finish_safety,
+        JitHsFollowupConstraint::None,
+        true,
+        out,
+    )
+}
+
+/// Explicit JIT-HS-aware legal action filter shared by search engines and trainers.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_legal_actions_with_hs_constraint_into(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    horizon_rem: Option<u16>,
+    apply_finish_safety: bool,
+    hs_constraint: JitHsFollowupConstraint,
+    enable_jit_hs: bool,
+    out: &mut [ExpertAction; EXPERT_ACTION_COUNT],
+) -> usize {
+    let eff_constraint = if enable_jit_hs {
+        hs_constraint
+    } else {
+        JitHsFollowupConstraint::None
+    };
     let mut raw = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
     let mut raw_len = 0usize;
     for &a in ExpertAction::ALL {
-        if ExpertSim::is_legal(state, spec, a) {
+        if eff_constraint.allows(a) && ExpertSim::is_legal(state, spec, a) {
             raw[raw_len] = a;
             raw_len += 1;
         }
@@ -589,7 +720,7 @@ pub fn filter_legal_actions_into(
         let hazard = is_instant_break(state, spec, a)
             || early_req_q
             || is_unsafe_low_dur_gamble(state, spec, a, unmet_hard_req)
-            || is_dominated_rl_action(state, spec, a);
+            || is_dominated_rl_action_with_jit_hs(state, spec, a, enable_jit_hs);
         if !hazard {
             safe_buf[safe_len] = a;
             safe_len += 1;
@@ -732,6 +863,7 @@ pub fn eval_action_1ply(
         horizon_rem,
         zero_step_streak,
         DEFAULT_SEARCH_MAX_STEPS,
+        true,
         leaf_evals,
     )
 }
@@ -762,6 +894,39 @@ pub fn eval_action_1ply_with_max_steps(
         horizon_rem,
         zero_step_streak,
         max_steps,
+        true,
+        leaf_evals,
+    )
+}
+
+/// Exact 1-ply Afterstate evaluation with explicit `max_steps` and `enable_jit_hs` control.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_action_1ply_with_jit_hs(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    action: ExpertAction,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    enable_jit_hs: bool,
+    leaf_evals: &mut u64,
+) -> ValuePair {
+    eval_action_1ply_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        action,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        max_steps,
+        enable_jit_hs,
         leaf_evals,
     )
 }
@@ -778,6 +943,7 @@ fn eval_action_1ply_inner(
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
     max_steps: u16,
+    enable_jit_hs: bool,
     leaf_evals: &mut u64,
 ) -> ValuePair {
     let dt = f32::from(action.animation_seconds());
@@ -785,6 +951,14 @@ fn eval_action_1ply_inner(
         if zero_step_streak >= MAX_ZERO_STEP_STREAK {
             return TIMEOUT_TERMINAL_VALUE;
         }
+        let next_hs_constraint = if enable_jit_hs && action == ExpertAction::HeartAndSoul {
+            match JitHsFollowupConstraint::after_expanding_heart_and_soul(state) {
+                Some(c) => c,
+                None => return TIMEOUT_TERMINAL_VALUE,
+            }
+        } else {
+            JitHsFollowupConstraint::None
+        };
         let Some(next_state) = apply_zero_step_free_action(state, spec, action) else {
             return TIMEOUT_TERMINAL_VALUE;
         };
@@ -809,6 +983,8 @@ fn eval_action_1ply_inner(
             horizon_rem,
             zero_step_streak + 1,
             max_steps,
+            next_hs_constraint,
+            enable_jit_hs,
             leaf_evals,
         );
         return ValuePair {
@@ -889,6 +1065,8 @@ pub fn eval_state_1ply_best(
         horizon_rem,
         zero_step_streak,
         DEFAULT_SEARCH_MAX_STEPS,
+        JitHsFollowupConstraint::None,
+        true,
         leaf_evals,
     )
 }
@@ -917,6 +1095,40 @@ pub fn eval_state_1ply_best_with_max_steps(
         horizon_rem,
         zero_step_streak,
         max_steps,
+        JitHsFollowupConstraint::None,
+        true,
+        leaf_evals,
+    )
+}
+
+/// Exact 1-ply Bellman backup with explicit `max_steps`, `hs_constraint`, and `enable_jit_hs`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_state_1ply_best_with_jit_hs(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    hs_constraint: JitHsFollowupConstraint,
+    enable_jit_hs: bool,
+    leaf_evals: &mut u64,
+) -> (Option<ExpertAction>, ValuePair) {
+    eval_state_1ply_best_inner(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        max_steps,
+        hs_constraint,
+        enable_jit_hs,
         leaf_evals,
     )
 }
@@ -939,11 +1151,51 @@ pub fn eval_action_2ply_with_max_steps(
     max_steps: u16,
     leaf_evals: &mut u64,
 ) -> ValuePair {
+    eval_action_2ply_with_jit_hs(
+        model,
+        static_acc,
+        state,
+        spec,
+        ctx,
+        action,
+        sec_cost,
+        horizon_rem,
+        zero_step_streak,
+        max_steps,
+        true,
+        leaf_evals,
+    )
+}
+
+/// Exact 2-ply Afterstate Bellman evaluation with explicit `enable_jit_hs` control.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_action_2ply_with_jit_hs(
+    model: &AfterstateNnue,
+    static_acc: &StaticHiddenAcc,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    ctx: &AfterstateStaticContext,
+    action: ExpertAction,
+    sec_cost: f32,
+    horizon_rem: Option<u16>,
+    zero_step_streak: u8,
+    max_steps: u16,
+    enable_jit_hs: bool,
+    leaf_evals: &mut u64,
+) -> ValuePair {
     let dt = f32::from(action.animation_seconds());
     if is_zero_step_free_action(action) {
         if zero_step_streak >= MAX_ZERO_STEP_STREAK {
             return TIMEOUT_TERMINAL_VALUE;
         }
+        let next_hs_constraint = if enable_jit_hs && action == ExpertAction::HeartAndSoul {
+            match JitHsFollowupConstraint::after_expanding_heart_and_soul(state) {
+                Some(c) => c,
+                None => return TIMEOUT_TERMINAL_VALUE,
+            }
+        } else {
+            JitHsFollowupConstraint::None
+        };
         let Some(next_state) = apply_zero_step_free_action(state, spec, action) else {
             return TIMEOUT_TERMINAL_VALUE;
         };
@@ -961,7 +1213,16 @@ pub fn eval_action_2ply_with_max_steps(
         // Keep exact 2-ply lookahead through a single 0-step action, then fall back to 1-ply
         // on a chained second 0-step action to bound cost.
         let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-        let n = filter_legal_actions_into(&next_state, spec, ctx, horizon_rem, false, &mut actions);
+        let n = filter_legal_actions_with_hs_constraint_into(
+            &next_state,
+            spec,
+            ctx,
+            horizon_rem,
+            false,
+            next_hs_constraint,
+            enable_jit_hs,
+            &mut actions,
+        );
         if n == 0 {
             return ValuePair {
                 v_craft: 0.0,
@@ -975,7 +1236,7 @@ pub fn eval_action_2ply_with_max_steps(
                 continue;
             }
             let vp = if zero_step_streak == 0 {
-                eval_action_2ply_with_max_steps(
+                eval_action_2ply_with_jit_hs(
                     model,
                     static_acc,
                     &next_state,
@@ -986,6 +1247,7 @@ pub fn eval_action_2ply_with_max_steps(
                     horizon_rem,
                     zero_step_streak + 1,
                     max_steps,
+                    enable_jit_hs,
                     leaf_evals,
                 )
             } else {
@@ -1000,6 +1262,7 @@ pub fn eval_action_2ply_with_max_steps(
                     horizon_rem,
                     zero_step_streak + 1,
                     max_steps,
+                    enable_jit_hs,
                     leaf_evals,
                 )
             };
@@ -1068,6 +1331,8 @@ pub fn eval_action_2ply_with_max_steps(
                         next_h,
                         0,
                         max_steps,
+                        JitHsFollowupConstraint::None,
+                        enable_jit_hs,
                         leaf_evals,
                     );
                     orb_v += c_prob * child_vp.v_craft;
@@ -1096,6 +1361,8 @@ fn eval_state_1ply_best_inner(
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
     max_steps: u16,
+    hs_constraint: JitHsFollowupConstraint,
+    enable_jit_hs: bool,
     leaf_evals: &mut u64,
 ) -> (Option<ExpertAction>, ValuePair) {
     if state.is_terminal(spec) {
@@ -1106,7 +1373,16 @@ fn eval_state_1ply_best_inner(
     }
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-    let n = filter_legal_actions_into(state, spec, ctx, horizon_rem, false, &mut actions);
+    let n = filter_legal_actions_with_hs_constraint_into(
+        state,
+        spec,
+        ctx,
+        horizon_rem,
+        false,
+        hs_constraint,
+        enable_jit_hs,
+        &mut actions,
+    );
     if n == 0 {
         return (None, TIMEOUT_TERMINAL_VALUE);
     }
@@ -1133,6 +1409,7 @@ fn eval_state_1ply_best_inner(
             horizon_rem,
             zero_step_streak,
             max_steps,
+            enable_jit_hs,
             leaf_evals,
         );
         let sc = vp.score(sec_cost);
@@ -1156,8 +1433,59 @@ struct HybridTreeCacheHeader {
     spec_fp: u64,
     cached_u_eff: f32,
     cached_max_steps: u16,
+    last_root_step: u16,
     has_tree: bool,
     time_bank_ms: f64,
+}
+
+/// Returns `true` iff `state` is a fresh step-1 craft start before any action (including 0-step
+/// buffs/charges) has been executed, preventing cross-craft tree reuse when restarting a craft.
+#[inline]
+fn is_fresh_craft_start(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.step > 1 {
+        return false;
+    }
+    let init = ExpertState::initial(spec);
+    state.progress == 0
+        && state.durability == spec.max_durability
+        && state.cp == spec.max_cp
+        && state.buffs.innovation == 0
+        && state.buffs.veneration == 0
+        && state.buffs.great_strides == 0
+        && state.buffs.manipulation == 0
+        && state.buffs.waste_not == 0
+        && state.buffs.muscle_memory == 0
+        && state.buffs.inner_quiet == 0
+        && state.buffs.final_appraisal == 0
+        && !state.buffs.heart_and_soul_active
+        && !state.buffs.trained_perfection_active
+        && state.steady_hand_left == 0
+        && state.material_miracle_left == 0
+        && state.buffs.heart_and_soul_available == init.buffs.heart_and_soul_available
+        && state.buffs.quick_innovation_available == init.buffs.quick_innovation_available
+        && state.buffs.careful_observation_charges == init.buffs.careful_observation_charges
+        && state.buffs.trained_perfection_available == init.buffs.trained_perfection_available
+        && state.steady_hand_charges == init.steady_hand_charges
+        && state.material_miracle_charges == init.material_miracle_charges
+}
+
+/// Returns `true` iff `state` is a valid same-craft progression from the cached root (including
+/// step-1 0-step continuations such as `QuickInnovation` / `HeartAndSoul` / `FinalAppraisal` /
+/// `CarefulObservation` / `MaterialMiracle`, while strictly rejecting fresh restarts).
+#[inline]
+fn is_same_craft_progression(
+    cache: &HybridTreeCacheHeader,
+    arena: &DeepArena,
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+) -> bool {
+    if state.step > 1 {
+        state.step >= cache.last_root_step
+    } else {
+        cache.last_root_step == 1
+            && !is_fresh_craft_start(state, spec)
+            && arena.decisions.first().is_some_and(|r| r.state != *state)
+    }
 }
 
 /// Stateful solver wrapping a shared [`AfterstateNnue`] and reusable bounded arena for B-Deep / HybridMcts.
@@ -1247,8 +1575,16 @@ impl AfterstateSolver {
 
         // ── Filter root actions (reqQ > 0 premature-finish pruning + finish-oracle safety mask) ──
         let mut root_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-        let root_n =
-            filter_legal_actions_into(state, spec, ctx, horizon_rem, true, &mut root_actions);
+        let root_n = filter_legal_actions_with_hs_constraint_into(
+            state,
+            spec,
+            ctx,
+            horizon_rem,
+            true,
+            JitHsFollowupConstraint::None,
+            self.config.enable_jit_hs,
+            &mut root_actions,
+        );
         if root_n == 0 {
             return AfterstateSolveOutput {
                 action: ExpertAction::BasicSynthesis,
@@ -1282,6 +1618,7 @@ impl AfterstateSolver {
                 horizon_rem,
                 0,
                 max_steps,
+                self.config.enable_jit_hs,
                 &mut leaf_evals,
             );
             return AfterstateSolveOutput {
@@ -1456,10 +1793,11 @@ impl AfterstateSolver {
             v_ctx,
             std::ptr::from_ref(value_model) as usize,
             std::ptr::from_ref(policy_model) as usize,
+            self.config.enable_jit_hs,
         );
         let same_craft = self.hybrid_cache.spec_fp == spec_fp
-            && state.step > 1
-            && self.hybrid_cache.spec_fp != 0;
+            && self.hybrid_cache.spec_fp != 0
+            && is_same_craft_progression(&self.hybrid_cache, &self.deep_arena, state, spec);
         if !same_craft {
             self.hybrid_cache.time_bank_ms = 0.0;
             self.hybrid_cache.has_tree = false;
@@ -1473,6 +1811,7 @@ impl AfterstateSolver {
             self.hybrid_cache.spec_fp = spec_fp;
             self.hybrid_cache.cached_u_eff = self.config.step_cost_u;
             self.hybrid_cache.cached_max_steps = self.config.max_steps.max(1);
+            self.hybrid_cache.last_root_step = state.step;
             self.hybrid_cache.has_tree = false;
             let elapsed_us = t0.elapsed().as_micros() as u64;
             if self.config.enable_adaptive_time && self.config.deep_max_iters.is_none() {
@@ -1537,6 +1876,7 @@ impl AfterstateSolver {
             self.hybrid_cache.spec_fp = spec_fp;
             self.hybrid_cache.cached_u_eff = self.config.step_cost_u;
             self.hybrid_cache.cached_max_steps = max_steps;
+            self.hybrid_cache.last_root_step = state.step;
             self.hybrid_cache.has_tree = false;
             let elapsed_us = t0.elapsed().as_micros() as u64;
             if self.config.enable_adaptive_time && self.config.deep_max_iters.is_none() {
@@ -1585,8 +1925,16 @@ impl AfterstateSolver {
 
         // ── Filter root actions (P0/P1 hazard + reqQ + ProgressFinishOracle safe mask) ──
         let mut root_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-        let root_n =
-            filter_legal_actions_into(state, spec, v_ctx, horizon_rem, true, &mut root_actions);
+        let root_n = filter_legal_actions_with_hs_constraint_into(
+            state,
+            spec,
+            v_ctx,
+            horizon_rem,
+            true,
+            JitHsFollowupConstraint::None,
+            self.config.enable_jit_hs,
+            &mut root_actions,
+        );
         if root_n == 0 {
             self.hybrid_cache.has_tree = false;
             let out = AfterstateSolveOutput {
@@ -1612,6 +1960,7 @@ impl AfterstateSolver {
             self.hybrid_cache.spec_fp = spec_fp;
             self.hybrid_cache.cached_u_eff = self.config.step_cost_u;
             self.hybrid_cache.cached_max_steps = self.config.max_steps.max(1);
+            self.hybrid_cache.last_root_step = state.step;
             self.hybrid_cache.has_tree = false;
             let a = root_actions[0];
             let max_steps = self.config.max_steps.max(1);
@@ -1626,6 +1975,7 @@ impl AfterstateSolver {
                 horizon_rem,
                 0,
                 max_steps,
+                self.config.enable_jit_hs,
                 &mut leaf_evals,
             );
             let sc = vp.score(sec_cost);
@@ -2123,6 +2473,7 @@ fn solve_expectimax(
     let k_orbs = count_active_orb_outcomes(spec);
     let width = cfg.width.clamp(4, EXPERT_ACTION_COUNT);
     let max_steps = cfg.max_steps.max(1);
+    let enable_jit_hs = cfg.enable_jit_hs;
 
     // Step 1: 1-ply ordering of all root legal actions (~10-20 us)
     let mut ordered: Vec<AfterstateActionEval> = root_actions
@@ -2139,6 +2490,7 @@ fn solve_expectimax(
                 cfg.horizon_rem,
                 0,
                 max_steps,
+                enable_jit_hs,
                 leaf_evals,
             );
             AfterstateActionEval {
@@ -2186,6 +2538,7 @@ fn solve_expectimax(
             cfg.horizon_rem,
             0,
             max_steps,
+            enable_jit_hs,
             deadline,
             &mut next_deadline_check,
             leaf_evals,
@@ -2222,6 +2575,7 @@ fn solve_expectimax(
                 cfg.horizon_rem,
                 0,
                 max_steps,
+                enable_jit_hs,
                 deadline,
                 &mut next_deadline_check,
                 leaf_evals,
@@ -2262,6 +2616,7 @@ fn expectimax_action(
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
     max_steps: u16,
+    enable_jit_hs: bool,
     deadline: Instant,
     next_deadline_check: &mut u64,
     leaf_evals: &mut u64,
@@ -2279,6 +2634,14 @@ fn expectimax_action(
         if zero_step_streak >= MAX_ZERO_STEP_STREAK {
             return Some(TIMEOUT_TERMINAL_VALUE);
         }
+        let next_hs_constraint = if enable_jit_hs && action == ExpertAction::HeartAndSoul {
+            match JitHsFollowupConstraint::after_expanding_heart_and_soul(state) {
+                Some(c) => c,
+                None => return Some(TIMEOUT_TERMINAL_VALUE),
+            }
+        } else {
+            JitHsFollowupConstraint::None
+        };
         let next_state = apply_zero_step_free_action(state, spec, action)?;
         if next_state.is_terminal(spec) {
             let mut tv = terminal_value_pair(&next_state, spec, ctx);
@@ -2303,6 +2666,8 @@ fn expectimax_action(
             horizon_rem,
             zero_step_streak + 1,
             max_steps,
+            next_hs_constraint,
+            enable_jit_hs,
             deadline,
             next_deadline_check,
             leaf_evals,
@@ -2376,6 +2741,8 @@ fn expectimax_action(
                             next_h,
                             0,
                             max_steps,
+                            JitHsFollowupConstraint::None,
+                            enable_jit_hs,
                             deadline,
                             next_deadline_check,
                             leaf_evals,
@@ -2409,6 +2776,8 @@ fn expectimax_state(
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
     max_steps: u16,
+    hs_constraint: JitHsFollowupConstraint,
+    enable_jit_hs: bool,
     deadline: Instant,
     next_deadline_check: &mut u64,
     leaf_evals: &mut u64,
@@ -2436,13 +2805,24 @@ fn expectimax_state(
             horizon_rem,
             zero_step_streak,
             max_steps,
+            hs_constraint,
+            enable_jit_hs,
             leaf_evals,
         );
         return Some(vp);
     }
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-    let n = filter_legal_actions_into(state, spec, ctx, horizon_rem, false, &mut actions);
+    let n = filter_legal_actions_with_hs_constraint_into(
+        state,
+        spec,
+        ctx,
+        horizon_rem,
+        false,
+        hs_constraint,
+        enable_jit_hs,
+        &mut actions,
+    );
     if n == 0 {
         return Some(TIMEOUT_TERMINAL_VALUE);
     }
@@ -2465,6 +2845,7 @@ fn expectimax_state(
             horizon_rem,
             zero_step_streak,
             max_steps,
+            enable_jit_hs,
             leaf_evals,
         );
         scored[m] = (a, vp.score(sec_cost));
@@ -2495,6 +2876,7 @@ fn expectimax_state(
             horizon_rem,
             zero_step_streak,
             max_steps,
+            enable_jit_hs,
             deadline,
             next_deadline_check,
             leaf_evals,
@@ -2724,6 +3106,7 @@ struct DeepDecisionNode {
     state: ExpertState,
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
+    hs_constraint: JitHsFollowupConstraint,
     visits: u32,
     val: ValuePair,
     edge_start: u32,
@@ -2817,6 +3200,7 @@ struct DeepOrbChild {
     state: ExpertState,
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
+    hs_constraint: JitHsFollowupConstraint,
     visits: u32,
     val: ValuePair,
     /// Initial orb prior `clip(V_as + ΔV(c), 0, 1)` used for empirical surprise `|V_curr - V_prior|`.
@@ -2845,9 +3229,17 @@ fn solve_afterstate_deep(
 ) -> (Vec<AfterstateActionEval>, u64) {
     arena.clear();
     let max_steps = cfg.max_steps.max(1);
+    let enable_jit_hs = cfg.enable_jit_hs;
 
     // 1. Build root decision node with exact 1-ply Afterstate initialization for EVERY legal action
-    let root_idx = push_decision_node(arena, *state, cfg.horizon_rem, 0, ValuePair::default());
+    let root_idx = push_decision_node(
+        arena,
+        *state,
+        cfg.horizon_rem,
+        0,
+        JitHsFollowupConstraint::None,
+        ValuePair::default(),
+    );
     let edge_start = arena.actions.len() as u32;
     for &a in root_actions {
         let vp = eval_action_1ply_inner(
@@ -2861,6 +3253,7 @@ fn solve_afterstate_deep(
             cfg.horizon_rem,
             0,
             max_steps,
+            enable_jit_hs,
             leaf_evals,
         );
         arena.actions.push(DeepActionEdge::new(a, 0.0, 1, vp));
@@ -2877,7 +3270,16 @@ fn solve_afterstate_deep(
     for e_off in 0..usize::from(edge_len) {
         let e_idx = edge_start as usize + e_off;
         build_action_orb_children(
-            arena, root_idx, e_idx, model, static_acc, spec, ctx, max_steps, leaf_evals,
+            arena,
+            root_idx,
+            e_idx,
+            model,
+            static_acc,
+            spec,
+            ctx,
+            max_steps,
+            enable_jit_hs,
+            leaf_evals,
         );
         let vp = arena.actions[e_idx].val;
         let sc = vp.score(sec_cost);
@@ -2902,8 +3304,19 @@ fn solve_afterstate_deep(
             break;
         }
         deep_drill(
-            arena, root_idx, 0, model, static_acc, spec, ctx, interior_w, c_ucb, sec_cost,
-            max_steps, leaf_evals,
+            arena,
+            root_idx,
+            0,
+            model,
+            static_acc,
+            spec,
+            ctx,
+            interior_w,
+            c_ucb,
+            sec_cost,
+            max_steps,
+            enable_jit_hs,
+            leaf_evals,
         );
         iter += 1;
     }
@@ -2930,6 +3343,7 @@ fn push_decision_node(
     state: ExpertState,
     horizon_rem: Option<u16>,
     zero_step_streak: u8,
+    hs_constraint: JitHsFollowupConstraint,
     val: ValuePair,
 ) -> usize {
     let idx = arena.decisions.len();
@@ -2942,6 +3356,7 @@ fn push_decision_node(
         state,
         horizon_rem,
         zero_step_streak,
+        hs_constraint,
         visits: 1,
         val,
         edge_start: 0,
@@ -2963,6 +3378,7 @@ fn build_action_orb_children(
     spec: &ExpertRecipeSpec,
     ctx: &AfterstateStaticContext,
     max_steps: u16,
+    enable_jit_hs: bool,
     leaf_evals: &mut u64,
 ) {
     if arena.actions[edge_idx].children_built() {
@@ -2983,7 +3399,13 @@ fn build_action_orb_children(
     let orb_start = arena.orbs.len() as u32;
 
     if is_zero_step_free_action(action) {
+        let next_hs_constraint = if enable_jit_hs && action == ExpertAction::HeartAndSoul {
+            JitHsFollowupConstraint::after_expanding_heart_and_soul(&state)
+        } else {
+            Some(JitHsFollowupConstraint::None)
+        };
         if zero_step_streak < MAX_ZERO_STEP_STREAK
+            && let Some(hs_c) = next_hs_constraint
             && let Some(next_st) = apply_zero_step_free_action(&state, spec, action)
         {
             if next_st.is_terminal(spec) {
@@ -3002,6 +3424,7 @@ fn build_action_orb_children(
                     state: next_st,
                     horizon_rem,
                     zero_step_streak: zero_step_streak + 1,
+                    hs_constraint: hs_c,
                     visits: 0,
                     val: ValuePair {
                         v_craft: init_val.v_craft,
@@ -3080,6 +3503,7 @@ fn build_action_orb_children(
                         state: afterstate.reveal_condition(cond),
                         horizon_rem: next_h,
                         zero_step_streak: 0,
+                        hs_constraint: JitHsFollowupConstraint::None,
                         visits: 0,
                         val: prior_vp,
                         prior_v: prior_vp.v_craft,
@@ -3131,11 +3555,13 @@ fn expand_interior_decision_node(
     interior_w: usize,
     sec_cost: f32,
     max_steps: u16,
+    enable_jit_hs: bool,
     leaf_evals: &mut u64,
 ) -> ValuePair {
     let state = arena.decisions[node_idx].state;
     let horizon_rem = arena.decisions[node_idx].horizon_rem;
     let zero_step_streak = arena.decisions[node_idx].zero_step_streak;
+    let hs_constraint = arena.decisions[node_idx].hs_constraint;
 
     if state.is_terminal(spec) {
         let tv = terminal_value_pair(&state, spec, ctx);
@@ -3150,7 +3576,16 @@ fn expand_interior_decision_node(
     }
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-    let n = filter_legal_actions_into(&state, spec, ctx, horizon_rem, false, &mut actions);
+    let n = filter_legal_actions_with_hs_constraint_into(
+        &state,
+        spec,
+        ctx,
+        horizon_rem,
+        false,
+        hs_constraint,
+        enable_jit_hs,
+        &mut actions,
+    );
     if n == 0 {
         arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
         arena.decisions[node_idx].expanded = true;
@@ -3178,6 +3613,7 @@ fn expand_interior_decision_node(
             horizon_rem,
             zero_step_streak,
             max_steps,
+            enable_jit_hs,
             leaf_evals,
         );
         scored[m] = (a, vp, vp.score(sec_cost));
@@ -3217,11 +3653,21 @@ fn deep_drill(
     c_ucb: f32,
     sec_cost: f32,
     max_steps: u16,
+    enable_jit_hs: bool,
     leaf_evals: &mut u64,
 ) -> ValuePair {
     if !arena.decisions[node_idx].expanded {
         return expand_interior_decision_node(
-            arena, node_idx, model, static_acc, spec, ctx, interior_w, sec_cost, max_steps,
+            arena,
+            node_idx,
+            model,
+            static_acc,
+            spec,
+            ctx,
+            interior_w,
+            sec_cost,
+            max_steps,
+            enable_jit_hs,
             leaf_evals,
         );
     }
@@ -3252,7 +3698,16 @@ fn deep_drill(
     // 2. Ensure orb children exist for selected action edge
     if !arena.actions[best_e].children_built() {
         build_action_orb_children(
-            arena, node_idx, best_e, model, static_acc, spec, ctx, max_steps, leaf_evals,
+            arena,
+            node_idx,
+            best_e,
+            model,
+            static_acc,
+            spec,
+            ctx,
+            max_steps,
+            enable_jit_hs,
+            leaf_evals,
         );
     }
     let orb_start = arena.actions[best_e].orb_start as usize;
@@ -3289,27 +3744,60 @@ fn deep_drill(
             let o_st = arena.orbs[chosen_orb].state;
             let o_h = arena.orbs[chosen_orb].horizon_rem;
             let o_z = arena.orbs[chosen_orb].zero_step_streak;
+            let o_hc = arena.orbs[chosen_orb].hs_constraint;
             let o_val = arena.orbs[chosen_orb].val;
-            let child_id = push_decision_node(arena, o_st, o_h, o_z, o_val);
+            let child_id = push_decision_node(arena, o_st, o_h, o_z, o_hc, o_val);
             arena.orbs[chosen_orb].child_node = child_id as u32;
             expand_interior_decision_node(
-                arena, child_id, model, static_acc, spec, ctx, interior_w, sec_cost, max_steps,
+                arena,
+                child_id,
+                model,
+                static_acc,
+                spec,
+                ctx,
+                interior_w,
+                sec_cost,
+                max_steps,
+                enable_jit_hs,
                 leaf_evals,
             )
         } else {
             let o_st = arena.orbs[chosen_orb].state;
             let o_h = arena.orbs[chosen_orb].horizon_rem;
             let o_z = arena.orbs[chosen_orb].zero_step_streak;
+            let o_hc = arena.orbs[chosen_orb].hs_constraint;
             let (_, vp) = eval_state_1ply_best_inner(
-                model, static_acc, &o_st, spec, ctx, sec_cost, o_h, o_z, max_steps, leaf_evals,
+                model,
+                static_acc,
+                &o_st,
+                spec,
+                ctx,
+                sec_cost,
+                o_h,
+                o_z,
+                max_steps,
+                o_hc,
+                enable_jit_hs,
+                leaf_evals,
             );
             vp
         }
     } else {
         let child_id = arena.orbs[chosen_orb].child_node as usize;
         deep_drill(
-            arena, child_id, next_depth, model, static_acc, spec, ctx, interior_w, c_ucb, sec_cost,
-            max_steps, leaf_evals,
+            arena,
+            child_id,
+            next_depth,
+            model,
+            static_acc,
+            spec,
+            ctx,
+            interior_w,
+            c_ucb,
+            sec_cost,
+            max_steps,
+            enable_jit_hs,
+            leaf_evals,
         )
     };
 
@@ -3361,6 +3849,7 @@ fn compute_hybrid_spec_fp(
     v_ctx: &AfterstateStaticContext,
     v_model_ptr: usize,
     pi_model_ptr: usize,
+    enable_jit_hs: bool,
 ) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     h = fnv1a_mix(h, u64::from(spec.recipe_level));
@@ -3377,6 +3866,7 @@ fn compute_hybrid_spec_fp(
         | (u64::from(spec.splendorous_good_bonus) << 2)
         | (u64::from(spec.is_expert) << 3)
         | (u64::from(spec.is_collectable) << 4)
+        | (u64::from(enable_jit_hs) << 5)
         | (u64::from(spec.stellar_steady_hand_charges) << 8)
         | (u64::from(spec.material_miracle_charges) << 16);
     h = fnv1a_mix(h, flags);
@@ -3768,6 +4258,7 @@ fn solve_hybrid_mcts(
     let enable_dag_tt = cfg.enable_dag_tt;
     let enable_cond_duel = cfg.enable_cond_duel;
     let enable_neyman_voi = cfg.enable_neyman_voi;
+    let enable_jit_hs = cfg.enable_jit_hs;
     let mut dag_tt_probes = 0u64;
     let mut dag_tt_hits = 0u64;
 
@@ -3779,7 +4270,7 @@ fn solve_hybrid_mcts(
     let cache_compatible = cfg.enable_tree_reuse
         && cache.has_tree
         && cache.spec_fp == spec_fp
-        && state.step > 1
+        && is_same_craft_progression(cache, arena, state, spec)
         && (cache.cached_u_eff - cfg.step_cost_u).abs() <= 0.03
         && cache.cached_max_steps.abs_diff(max_steps) <= 2;
 
@@ -3804,6 +4295,7 @@ fn solve_hybrid_mcts(
         arena.decisions[0].state = *state;
         arena.decisions[0].horizon_rem = cfg.horizon_rem;
         arena.decisions[0].zero_step_streak = 0;
+        arena.decisions[0].hs_constraint = JitHsFollowupConstraint::None;
 
         // Preserve surviving root edges matching root_actions (root-level ProgressFinishOracle safe mask)
         let old_e_start = arena.decisions[0].edge_start as usize;
@@ -3853,6 +4345,7 @@ fn solve_hybrid_mcts(
                     sec_cost,
                     max_steps,
                     enable_dag_tt,
+                    enable_jit_hs,
                     &mut dag_tt_probes,
                     &mut dag_tt_hits,
                     leaf_evals,
@@ -3895,7 +4388,14 @@ fn solve_hybrid_mcts(
         if enable_dag_tt {
             arena.ensure_dag_tt();
         }
-        let pushed = push_decision_node(arena, *state, cfg.horizon_rem, 0, ValuePair::default());
+        let pushed = push_decision_node(
+            arena,
+            *state,
+            cfg.horizon_rem,
+            0,
+            JitHsFollowupConstraint::None,
+            ValuePair::default(),
+        );
         debug_assert_eq!(pushed, 0);
 
         ensure_cap_bounded(&mut arena.actions, edge_len, MAX_HYBRID_EDGES);
@@ -3923,6 +4423,7 @@ fn solve_hybrid_mcts(
                 sec_cost,
                 max_steps,
                 enable_dag_tt,
+                enable_jit_hs,
                 &mut dag_tt_probes,
                 &mut dag_tt_hits,
                 leaf_evals,
@@ -4033,6 +4534,7 @@ fn solve_hybrid_mcts(
     cache.spec_fp = spec_fp;
     cache.cached_u_eff = cfg.step_cost_u;
     cache.cached_max_steps = max_steps;
+    cache.last_root_step = state.step;
     cache.has_tree = true;
 
     // 2. Hybrid MCTS PUCT + Lazy-Afterstate drilling loop with Zero-Debt ATM & cancel support
@@ -4088,6 +4590,7 @@ fn solve_hybrid_mcts(
             enable_dag_tt,
             enable_cond_duel,
             enable_neyman_voi,
+            enable_jit_hs,
             sec_cost,
             max_steps,
             &mut dag_tt_probes,
@@ -4153,12 +4656,14 @@ fn expand_hybrid_decision_node(
     spec: &ExpertRecipeSpec,
     v_ctx: &AfterstateStaticContext,
     enable_closeout_cert: bool,
+    enable_jit_hs: bool,
     sec_cost: f32,
     max_steps: u16,
 ) -> bool {
     let state = arena.decisions[node_idx].state;
     let horizon_rem = arena.decisions[node_idx].horizon_rem;
     let zero_step_streak = arena.decisions[node_idx].zero_step_streak;
+    let hs_constraint = arena.decisions[node_idx].hs_constraint;
 
     if state.is_terminal(spec) {
         arena.decisions[node_idx].val = terminal_value_pair(&state, spec, v_ctx);
@@ -4179,7 +4684,16 @@ fn expand_hybrid_decision_node(
     let _ = (enable_closeout_cert, sec_cost);
 
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-    let n = filter_legal_actions_into(&state, spec, v_ctx, horizon_rem, false, &mut actions);
+    let n = filter_legal_actions_with_hs_constraint_into(
+        &state,
+        spec,
+        v_ctx,
+        horizon_rem,
+        false,
+        hs_constraint,
+        enable_jit_hs,
+        &mut actions,
+    );
     if n == 0 {
         arena.decisions[node_idx].val = TIMEOUT_TERMINAL_VALUE;
         arena.decisions[node_idx].expanded = true;
@@ -4267,6 +4781,7 @@ fn lazy_eval_hybrid_edge(
     sec_cost: f32,
     max_steps: u16,
     enable_dag_tt: bool,
+    enable_jit_hs: bool,
     dag_tt_probes: &mut u64,
     dag_tt_hits: &mut u64,
     leaf_evals: &mut u64,
@@ -4291,6 +4806,26 @@ fn lazy_eval_hybrid_edge(
             };
             return arena.actions[edge_idx].val;
         }
+        let next_hs_constraint = if enable_jit_hs && action == ExpertAction::HeartAndSoul {
+            match JitHsFollowupConstraint::after_expanding_heart_and_soul(&state) {
+                Some(c) => c,
+                None => {
+                    arena.actions[edge_idx].terminal_prob = 1.0;
+                    arena.actions[edge_idx].terminal_v_sum = 0.0;
+                    arena.actions[edge_idx].terminal_s_sum = BROKEN_TERMINAL_PENALTY_SECONDS;
+                    arena.actions[edge_idx].set_children_built(true);
+                    arena.actions[edge_idx].set_saturated(true);
+                    arena.actions[edge_idx].visits = 1;
+                    arena.actions[edge_idx].val = ValuePair {
+                        v_craft: 0.0,
+                        seconds: dt + BROKEN_TERMINAL_PENALTY_SECONDS,
+                    };
+                    return arena.actions[edge_idx].val;
+                }
+            }
+        } else {
+            JitHsFollowupConstraint::None
+        };
         let Some(next_st) = apply_zero_step_free_action(&state, spec, action) else {
             arena.actions[edge_idx].terminal_prob = 1.0;
             arena.actions[edge_idx].terminal_v_sum = 0.0;
@@ -4332,8 +4867,8 @@ fn lazy_eval_hybrid_edge(
             return arena.actions[edge_idx].val;
         }
 
-        let child_vp = if is_root {
-            // Exact 1-ply V_as over all follow-up actions at root (at most 3 zero-step skills)
+        let child_vp = if is_root || next_hs_constraint.is_active() {
+            // Exact 1-ply V_as over all allowed follow-ups (at root, or the 1..=4 JIT-HS follow-ups)
             eval_state_1ply_best_inner(
                 value_model,
                 v_acc,
@@ -4344,18 +4879,22 @@ fn lazy_eval_hybrid_edge(
                 horizon_rem,
                 zero_step_streak + 1,
                 max_steps,
+                next_hs_constraint,
+                enable_jit_hs,
                 leaf_evals,
             )
             .1
         } else {
             // Fast 1-step PiTiny top-prior probe from the zero-step successor state
             let mut next_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-            let nn = filter_legal_actions_into(
+            let nn = filter_legal_actions_with_hs_constraint_into(
                 &next_st,
                 spec,
                 v_ctx,
                 horizon_rem,
                 false,
+                next_hs_constraint,
+                enable_jit_hs,
                 &mut next_actions,
             );
             let mut non_zero = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
@@ -4396,6 +4935,7 @@ fn lazy_eval_hybrid_edge(
                     horizon_rem,
                     zero_step_streak + 1,
                     max_steps,
+                    enable_jit_hs,
                     leaf_evals,
                 );
                 if let Some(b2) = best2 {
@@ -4410,6 +4950,7 @@ fn lazy_eval_hybrid_edge(
                         horizon_rem,
                         zero_step_streak + 1,
                         max_steps,
+                        enable_jit_hs,
                         leaf_evals,
                     );
                     if vp2.score(sec_cost) > vp1.score(sec_cost) {
@@ -4433,6 +4974,7 @@ fn lazy_eval_hybrid_edge(
                 state: next_st,
                 horizon_rem,
                 zero_step_streak: zero_step_streak + 1,
+                hs_constraint: next_hs_constraint,
                 visits: 0,
                 val: child_vp,
                 prior_v: child_vp.v_craft,
@@ -4750,6 +5292,7 @@ fn materialize_hybrid_orb_children_cached(
                     state: afterstate.reveal_condition(cond),
                     horizon_rem: next_h,
                     zero_step_streak: 0,
+                    hs_constraint: JitHsFollowupConstraint::None,
                     visits: 0,
                     val: ValuePair {
                         v_craft: init_v,
@@ -4859,6 +5402,7 @@ fn hybrid_drill(
     enable_dag_tt: bool,
     enable_cond_duel: bool,
     enable_neyman_voi: bool,
+    enable_jit_hs: bool,
     sec_cost: f32,
     max_steps: u16,
     dag_tt_probes: &mut u64,
@@ -4879,6 +5423,7 @@ fn hybrid_drill(
             spec,
             v_ctx,
             enable_closeout_cert,
+            enable_jit_hs,
             sec_cost,
             max_steps,
         )
@@ -4943,6 +5488,7 @@ fn hybrid_drill(
             sec_cost,
             max_steps,
             enable_dag_tt,
+            enable_jit_hs,
             dag_tt_probes,
             dag_tt_hits,
             leaf_evals,
@@ -5024,6 +5570,7 @@ fn hybrid_drill(
             let o_st = arena.orbs[chosen_orb].state;
             let o_h = arena.orbs[chosen_orb].horizon_rem;
             let o_z = arena.orbs[chosen_orb].zero_step_streak;
+            let o_hc = arena.orbs[chosen_orb].hs_constraint;
             let o_val = arena.orbs[chosen_orb].val;
             if next_depth >= MAX_HYBRID_DEPTH {
                 // Reached max search depth: keep cached V_as expectation and mark orb saturated
@@ -5032,7 +5579,7 @@ fn hybrid_drill(
                 && arena.actions.len().saturating_add(HYBRID_EDGE_HEADROOM) <= MAX_HYBRID_EDGES
                 && arena.orbs.len().saturating_add(HYBRID_ORB_HEADROOM) <= MAX_HYBRID_ORBS
             {
-                let child_id = push_decision_node(arena, o_st, o_h, o_z, o_val);
+                let child_id = push_decision_node(arena, o_st, o_h, o_z, o_hc, o_val);
                 arena.orbs[chosen_orb].child_node = child_id as u32;
                 let (vp, worked) = hybrid_drill(
                     arena,
@@ -5053,6 +5600,7 @@ fn hybrid_drill(
                     enable_dag_tt,
                     enable_cond_duel,
                     enable_neyman_voi,
+                    enable_jit_hs,
                     sec_cost,
                     max_steps,
                     dag_tt_probes,
@@ -5084,6 +5632,7 @@ fn hybrid_drill(
                 enable_dag_tt,
                 enable_cond_duel,
                 enable_neyman_voi,
+                enable_jit_hs,
                 sec_cost,
                 max_steps,
                 dag_tt_probes,
@@ -5209,6 +5758,7 @@ mod tests {
                 state: st,
                 horizon_rem: None,
                 zero_step_streak: 0,
+                hs_constraint: JitHsFollowupConstraint::None,
                 visits: sum_v,
                 val: ValuePair {
                     v_craft: 0.85,
@@ -5436,6 +5986,7 @@ mod tests {
             state: st,
             horizon_rem: Some(20),
             zero_step_streak: 0,
+            hs_constraint: JitHsFollowupConstraint::None,
             visits: 4,
             val: ValuePair {
                 v_craft: 0.75,
@@ -5451,6 +6002,7 @@ mod tests {
             as_v2.reveal_condition(CraftCondition::Normal),
             Some(19),
             0,
+            JitHsFollowupConstraint::None,
             ValuePair {
                 v_craft: 0.82,
                 seconds: 22.0,
@@ -5461,6 +6013,7 @@ mod tests {
             state: as_v2.reveal_condition(CraftCondition::Normal),
             horizon_rem: Some(19),
             zero_step_streak: 0,
+            hs_constraint: JitHsFollowupConstraint::None,
             visits: 3,
             val: ValuePair {
                 v_craft: 0.82,
@@ -5536,7 +6089,14 @@ mod tests {
 
         let st = ExpertState::initial(&spec);
         let mut arena = DeepArena::default();
-        let root_id = push_decision_node(&mut arena, st, None, 0, ValuePair::default());
+        let root_id = push_decision_node(
+            &mut arena,
+            st,
+            None,
+            0,
+            JitHsFollowupConstraint::None,
+            ValuePair::default(),
+        );
         let e_idx = arena.actions.len();
         arena.actions.push(DeepActionEdge::new(
             ExpertAction::MuscleMemory,
@@ -5562,6 +6122,7 @@ mod tests {
             0.002,
             85,
             false,
+            true,
             &mut probes,
             &mut hits,
             &mut leaves,
@@ -5613,7 +6174,14 @@ mod tests {
         assert!(!def_cfg.enable_neyman_voi);
 
         let mut arena_off = DeepArena::default();
-        let r_off = push_decision_node(&mut arena_off, st, None, 0, ValuePair::default());
+        let r_off = push_decision_node(
+            &mut arena_off,
+            st,
+            None,
+            0,
+            JitHsFollowupConstraint::None,
+            ValuePair::default(),
+        );
         let e_off = arena_off.actions.len();
         arena_off.actions.push(DeepActionEdge::new(
             ExpertAction::MuscleMemory,
@@ -5637,6 +6205,7 @@ mod tests {
             0.002,
             85,
             false,
+            true,
             &mut probes,
             &mut hits,
             &mut leaves_off,
@@ -5675,5 +6244,361 @@ mod tests {
             .expect("Normal orb present");
         assert!((g_off.val.v_craft - n_off.val.v_craft).abs() < 1e-6);
         assert_eq!(g_off.abs_dv, 0.0);
+    }
+
+    #[test]
+    fn jit_hs_pruning_constraints_and_toggle_work_in_hybrid_mcts() {
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile {
+            heart_and_soul: true,
+            quick_innovation: true,
+            ..CrafterProfile::default()
+        });
+        spec.material_miracle_charges = 0;
+        let mut st = ExpertState::initial(&spec);
+
+        // Normal orb without MaterialMiracle: HS allows only the 3 immediate consumers
+        st.condition = CraftCondition::Normal;
+        assert!(!is_dominated_rl_action_with_jit_hs(
+            &st,
+            &spec,
+            ExpertAction::HeartAndSoul,
+            true
+        ));
+        let c_norm = JitHsFollowupConstraint::after_expanding_heart_and_soul(&st)
+            .expect("normal orb allows consumers");
+        assert_eq!(c_norm, JitHsFollowupConstraint::ConsumersOnly);
+        assert!(c_norm.allows(ExpertAction::PreciseTouch));
+        assert!(c_norm.allows(ExpertAction::IntensiveSynthesis));
+        assert!(c_norm.allows(ExpertAction::TricksOfTheTrade));
+        assert!(!c_norm.allows(ExpertAction::Reflect));
+        assert!(!c_norm.allows(ExpertAction::MaterialMiracle));
+
+        // Good / Excellent orb without MaterialMiracle: HS is strictly dominated when enabled,
+        // and allowed when disabled (legacy v0.2.1 mode)
+        st.condition = CraftCondition::Good;
+        assert!(is_dominated_rl_action_with_jit_hs(
+            &st,
+            &spec,
+            ExpertAction::HeartAndSoul,
+            true
+        ));
+        assert!(!is_dominated_rl_action_with_jit_hs(
+            &st,
+            &spec,
+            ExpertAction::HeartAndSoul,
+            false
+        ));
+        assert!(JitHsFollowupConstraint::after_expanding_heart_and_soul(&st).is_none());
+
+        // With MaterialMiracle charges before 45s timer starts: Good allows MaterialMiracleOnly
+        st.material_miracle_charges = 1;
+        st.material_miracle_left = 0;
+        assert!(!is_dominated_rl_action_with_jit_hs(
+            &st,
+            &spec,
+            ExpertAction::HeartAndSoul,
+            true
+        ));
+        assert_eq!(
+            JitHsFollowupConstraint::after_expanding_heart_and_soul(&st),
+            Some(JitHsFollowupConstraint::MaterialMiracleOnly)
+        );
+        st.condition = CraftCondition::Normal;
+        assert_eq!(
+            JitHsFollowupConstraint::after_expanding_heart_and_soul(&st),
+            Some(JitHsFollowupConstraint::ConsumersOrMaterialMiracle)
+        );
+
+        // Verify HybridMcts HS child node receives ConsumersOnly under enable_jit_hs=true
+        // and expands Reflect under enable_jit_hs=false
+        let v_model = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            7777,
+        );
+        let pi_model = PiTiny::new_random(8888);
+        let v_ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+        let v_acc = v_model.prepare_static(&v_ctx);
+        let pi_ctx = StaticFeatureContextV2::from_spec(&spec, 0.5, false);
+        let pi_acc = pi_model.prepare_static(&pi_ctx);
+        let st_init = ExpertState::initial(&spec);
+
+        for enable_jit in [true, false] {
+            let mut arena = DeepArena::default();
+            let root_id = push_decision_node(
+                &mut arena,
+                st_init,
+                None,
+                0,
+                JitHsFollowupConstraint::None,
+                ValuePair::default(),
+            );
+            let e_idx = arena.actions.len();
+            arena.actions.push(DeepActionEdge::new(
+                ExpertAction::HeartAndSoul,
+                1.0,
+                0,
+                ValuePair::default(),
+            ));
+            let mut probes = 0u64;
+            let mut hits = 0u64;
+            let mut leaves = 0u64;
+            let _ = lazy_eval_hybrid_edge(
+                &mut arena,
+                root_id,
+                e_idx,
+                true,
+                &v_model,
+                &pi_model,
+                &v_acc,
+                &pi_ctx,
+                &pi_acc,
+                &spec,
+                &v_ctx,
+                0.002,
+                160,
+                false,
+                enable_jit,
+                &mut probes,
+                &mut hits,
+                &mut leaves,
+            );
+            let o_idx = arena.actions[e_idx].orb_start as usize;
+            let expected_c = if enable_jit {
+                JitHsFollowupConstraint::ConsumersOnly
+            } else {
+                JitHsFollowupConstraint::None
+            };
+            let orb = arena.orbs[o_idx];
+            assert_eq!(orb.hs_constraint, expected_c);
+            let child_id = push_decision_node(
+                &mut arena,
+                orb.state,
+                orb.horizon_rem,
+                orb.zero_step_streak,
+                orb.hs_constraint,
+                orb.val,
+            );
+            assert!(expand_hybrid_decision_node(
+                &mut arena, child_id, &pi_model, &pi_ctx, &pi_acc, &spec, &v_ctx, true, enable_jit,
+                0.002, 160,
+            ));
+            let ce_s = arena.decisions[child_id].edge_start as usize;
+            let ce_l = usize::from(arena.decisions[child_id].edge_len);
+            let child_acts: Vec<ExpertAction> = arena.actions[ce_s..ce_s + ce_l]
+                .iter()
+                .map(|e| e.action)
+                .collect();
+            if enable_jit {
+                assert!(
+                    child_acts
+                        .iter()
+                        .all(|&a| is_heart_and_soul_consumer_action(a)),
+                    "JIT-HS child must only contain consumers, got {:?}",
+                    child_acts
+                );
+            } else {
+                assert!(
+                    child_acts.contains(&ExpertAction::Reflect)
+                        || child_acts.contains(&ExpertAction::MuscleMemory),
+                    "legacy enable_jit_hs=false must allow non-consumer followups, got {:?}",
+                    child_acts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_with_heart_and_soul_already_active_expands_all_legal_actions_cold_and_reused() {
+        let v_model = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            7201,
+        );
+        let pi_model = PiTiny::new_random(7202);
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.specialist = true;
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let v_ctx = AfterstateStaticContext::new(&spec, tiers, weights, 0.5, false);
+        let v_acc = v_model.prepare_static(&v_ctx);
+        let pi_ctx = StaticFeatureContextV2::new(&spec, tiers, weights, 0.5, false);
+        let pi_acc = pi_model.prepare_static(&pi_ctx);
+
+        let st1 = ExpertState::initial(&spec);
+        let st_hs_active =
+            apply_zero_step_free_action(&st1, &spec, ExpertAction::HeartAndSoul).expect("HS legal");
+        assert!(st_hs_active.buffs.heart_and_soul_active);
+
+        // 1. Cold-start with heart_and_soul_active == true must expand ALL legal actions (not only 3 consumers)
+        let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+            mode: AfterstateSearchMode::HybridMcts,
+            budget_ms: 2_000,
+            deep_max_iters: Some(128),
+            enable_tree_reuse: true,
+            enable_adaptive_time: false,
+            step_cost_u: 0.5,
+            ..AfterstateSearchConfig::default()
+        });
+        let (out_cold, stats_cold) = solver.solve_hybrid_with_root_stats(
+            &v_model,
+            &pi_model,
+            &st_hs_active,
+            &spec,
+            &v_ctx,
+            &v_acc,
+            &pi_ctx,
+            &pi_acc,
+        );
+        assert!(out_cold.v_craft.is_finite() && out_cold.seconds.is_finite());
+        assert!(
+            stats_cold.iter().any(|s| s.action == ExpertAction::Reflect)
+                && stats_cold
+                    .iter()
+                    .any(|s| s.action == ExpertAction::Manipulation)
+                && stats_cold
+                    .iter()
+                    .any(|s| s.action == ExpertAction::PreciseTouch),
+            "cold-start root with HS_active=1 must expand all legal actions"
+        );
+
+        // 2. Tree-reuse promotion from a JIT HS edge must reset root hs_constraint to None and expand all legal actions
+        solver.reset_search_cache();
+        let _ = solver.solve_hybrid(
+            &v_model, &pi_model, &st1, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+        );
+        let (out_reused, stats_reused) = solver.solve_hybrid_with_root_stats(
+            &v_model,
+            &pi_model,
+            &st_hs_active,
+            &spec,
+            &v_ctx,
+            &v_acc,
+            &pi_ctx,
+            &pi_acc,
+        );
+        assert!(out_reused.v_craft.is_finite() && out_reused.seconds.is_finite());
+        assert_eq!(
+            solver.deep_arena.decisions[0].hs_constraint,
+            JitHsFollowupConstraint::None
+        );
+        assert!(
+            stats_reused
+                .iter()
+                .any(|s| s.action == ExpertAction::Reflect)
+                && stats_reused
+                    .iter()
+                    .any(|s| s.action == ExpertAction::Manipulation),
+            "reused root with HS_active=1 must never remain stuck on 3 JIT consumer actions"
+        );
+    }
+
+    #[test]
+    fn step1_zero_step_tree_reuse_hits_and_fresh_craft_restart_never_reuses() {
+        let v_model = AfterstateNnue::new_random_with_config(
+            AfterstateFeatureVersion::V2_1,
+            NNUE_H2_DIM_V21,
+            AfterstateActivation::LeakyRelu,
+            7401,
+        );
+        let pi_model = PiTiny::new_random(7402);
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.specialist = true;
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let v_ctx = AfterstateStaticContext::new(&spec, tiers, weights, 0.5, false);
+        let v_acc = v_model.prepare_static(&v_ctx);
+        let pi_ctx = StaticFeatureContextV2::new(&spec, tiers, weights, 0.5, false);
+        let pi_acc = pi_model.prepare_static(&pi_ctx);
+
+        let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+            mode: AfterstateSearchMode::HybridMcts,
+            budget_ms: 2_000,
+            deep_max_iters: Some(256),
+            enable_tree_reuse: true,
+            enable_adaptive_time: false,
+            step_cost_u: 0.5,
+            ..AfterstateSearchConfig::default()
+        });
+
+        let st1 = ExpertState::initial(&spec);
+        assert!(is_fresh_craft_start(&st1, &spec));
+
+        // 1. Solve step 1 and ensure QuickInnovation subtree gets expanded
+        let out1 = solver.solve_hybrid(
+            &v_model, &pi_model, &st1, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+        );
+        assert!(!out1.tree_reused);
+        // Ensure QuickInnovation orb child has an expanded decision node for deterministic hit testing
+        let r_start = solver.deep_arena.decisions[0].edge_start as usize;
+        let r_end = r_start + usize::from(solver.deep_arena.decisions[0].edge_len);
+        let qi_e = (r_start..r_end)
+            .find(|&i| solver.deep_arena.actions[i].action == ExpertAction::QuickInnovation)
+            .expect("QI root edge");
+        let qi_orb = solver.deep_arena.actions[qi_e].orb_start as usize;
+        if solver.deep_arena.orbs[qi_orb].child_node == u32::MAX {
+            let o = solver.deep_arena.orbs[qi_orb];
+            let cid = push_decision_node(
+                &mut solver.deep_arena,
+                o.state,
+                o.horizon_rem,
+                o.zero_step_streak,
+                o.hs_constraint,
+                o.val,
+            );
+            solver.deep_arena.orbs[qi_orb].child_node = cid as u32;
+            expand_hybrid_decision_node(
+                &mut solver.deep_arena,
+                cid,
+                &pi_model,
+                &pi_ctx,
+                &pi_acc,
+                &spec,
+                &v_ctx,
+                false,
+                true,
+                0.002,
+                160,
+            );
+            let ce = solver.deep_arena.decisions[cid].edge_start as usize;
+            solver.deep_arena.actions[ce].visits = 5;
+        }
+
+        // 2. Execute 0-step QuickInnovation (still step == 1!) -> MUST reuse tree!
+        let st_qi = apply_zero_step_free_action(&st1, &spec, ExpertAction::QuickInnovation)
+            .expect("QI legal on step 1");
+        assert_eq!(st_qi.step, 1);
+        assert!(!is_fresh_craft_start(&st_qi, &spec));
+        solver.set_time_bank_ms(12.0);
+        let out_qi = solver.solve_hybrid(
+            &v_model, &pi_model, &st_qi, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+        );
+        assert!(
+            out_qi.tree_reused,
+            "step-1 continuation after 0-step QuickInnovation must reuse search tree"
+        );
+        assert!(out_qi.reused_visits > 0);
+        assert!((solver.time_bank_ms() - 12.0).abs() < 1e-6);
+
+        // 3. Restart a brand-new craft back at fresh st1 -> MUST NOT reuse tree & MUST clear ATM bank!
+        let out_restart = solver.solve_hybrid(
+            &v_model, &pi_model, &st1, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+        );
+        assert!(
+            !out_restart.tree_reused,
+            "fresh new craft at step 1 must NEVER reuse previous craft's tree"
+        );
+        assert_eq!(out_restart.reused_visits, 0);
+        assert_eq!(solver.time_bank_ms(), 0.0);
+
+        // 4. Calling st1 twice in a row (aborted before taking any step-1 action) must also never reuse
+        solver.set_time_bank_ms(9.0);
+        let out_dup = solver.solve_hybrid(
+            &v_model, &pi_model, &st1, &spec, &v_ctx, &v_acc, &pi_ctx, &pi_acc,
+        );
+        assert!(!out_dup.tree_reused);
+        assert_eq!(solver.time_bank_ms(), 0.0);
     }
 }

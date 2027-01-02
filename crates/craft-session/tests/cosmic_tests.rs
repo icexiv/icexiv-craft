@@ -1283,10 +1283,18 @@ fn cosmic_duty_xy_diff_primary_monotonic_pool_remaining_and_fallback_scenarios()
     assert_eq!(cs.effective_remaining(), 2);
     assert!(cs.effective_usable());
 
-    // Spurious tracker increment while x/y is anchored at 4/4 must NOT override x/y diff!
-    assert!(!cs.sync_uses_this_craft(1));
+    // Tracker increment while x/y is still anchored at 4/4 (e.g. missed 3/4 OCR read)
+    // enforces lower bound `used = max(start - cur, tracker_used)` and clamps pool_remaining;
+    // rolling back a false-positive 0-CP tracker increment restores 0 uses cleanly!
+    assert!(cs.sync_uses_this_craft(1));
     assert_eq!(cs.tracker_used_this_craft, 1);
+    assert_eq!(cs.used_this_craft, 1);
+    assert_eq!(cs.pool_remaining(), 3);
+    assert_eq!(cs.effective_remaining(), 1);
+    assert!(cs.sync_uses_this_craft(0));
+    assert_eq!(cs.tracker_used_this_craft, 0);
     assert_eq!(cs.used_this_craft, 0);
+    assert_eq!(cs.pool_remaining(), 4);
     assert_eq!(cs.effective_remaining(), 2);
 
     // Real cast: x/y drops 4 -> 3 => used = 1, budget = 1, pool = 3, effective = 1
@@ -1437,4 +1445,32 @@ fn cosmic_duty_pool_display_reports_observed_unknown_exhausted_and_denominator_p
     assert_eq!(cs_denom.pool_display(), (Some(1), 3));
     // Solver gating still respects `recipe_max_charges` & `per_craft_limit`
     assert_eq!(cs_denom.effective_remaining(), 1);
+
+    // 7. Anchored at `2/2` with `limit = 1`, then `1/2` OCR misses while tracker confirms 1 use:
+    //    `used_this_craft == 1`, `effective_usable() == false`, and `pool_remaining()`/`pool_display()`
+    //    clamp stale `2/2` down to `1/2`; a next-frame tracker 0-CP false-positive rollback restores
+    //    `used_this_craft == 0`, `effective_usable() == true`, and `(Some(2), 2)` losslessly.
+    let mut cs_stale = CosmicDutyCraftState::for_spec(&spec2, true, 1);
+    assert!(cs_stale.sync_observed_pool_fraction(2, 2));
+    assert_eq!(cs_stale.used_this_craft, 0);
+    assert_eq!(cs_stale.pool_remaining(), 2);
+    assert_eq!(cs_stale.pool_display(), (Some(2), 2));
+    assert!(cs_stale.effective_usable());
+
+    assert!(cs_stale.sync_uses_this_craft(1));
+    assert_eq!(cs_stale.used_this_craft, 1);
+    assert_eq!(cs_stale.budget_remaining(), 0);
+    assert_eq!(cs_stale.pool_remaining(), 1);
+    assert_eq!(cs_stale.pool_display(), (Some(1), 2));
+    assert_eq!(cs_stale.effective_remaining(), 0);
+    assert!(!cs_stale.effective_usable());
+
+    // 0-CP false-positive rollback on next frame restores state cleanly
+    assert!(cs_stale.sync_uses_this_craft(0));
+    assert_eq!(cs_stale.used_this_craft, 0);
+    assert_eq!(cs_stale.budget_remaining(), 1);
+    assert_eq!(cs_stale.pool_remaining(), 2);
+    assert_eq!(cs_stale.pool_display(), (Some(2), 2));
+    assert_eq!(cs_stale.effective_remaining(), 1);
+    assert!(cs_stale.effective_usable());
 }

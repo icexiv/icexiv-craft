@@ -223,6 +223,16 @@ struct PendingTieBranch {
     alt_state: ExpertState,
 }
 
+/// 待 CP 结算的单步回滚快照：
+/// 覆盖 0-CP 推测动作（「绝技」/「宇宙稳手」）与 `P/Q/D` 未变时的 `fallback_advance_ticks(1)`，
+/// 若后续同工次内观测到 CP 补降（如崇敬/改革）或补升（如秘诀 +20 CP），自动回滚并重跑单步匹配。
+#[derive(Debug, Clone, Copy)]
+struct PendingCpRollbackSnapshot {
+    speculative_action: Option<ExpertAction>,
+    prev_state: ExpertState,
+    prev_ssh_uses: u8,
+}
+
 type SingleStepMatchResult = (InferredStep, ExpertState, Vec<(ExpertAction, ExpertState)>);
 
 /// 连续视觉观测的增量状态跟踪器
@@ -258,9 +268,9 @@ pub struct ExpertStateTracker {
     joined_mid_craft: bool,
     join_step: u16,
     efficiency_alert: Option<EfficiencyCalibrationAlert>,
-    /// 记录最近一次推测出 0-CP 技能（「绝技」或「宇宙稳手」）前的状态快照与稳手已用次数，
-    /// 若下一帧同工次内 CP 延迟下降（HUD 异步刷新）或 Buff 面板明确否定，可自动回滚误判并恢复充能与次数。
-    speculative_zero_cp_prev: Option<(ExpertAction, ExpertState, u8)>,
+    /// 记录最近一次待 CP 结算单步推进前的状态快照与稳手已用次数（含 0-CP 推测技与 P/Q/D 未变回退），
+    /// 若下一帧同工次内 CP 延迟刷新（下降或跃升）或 Buff 面板明确否定，可自动回滚并重匹配。
+    pending_cp_rollback: Option<PendingCpRollbackSnapshot>,
     /// 本炉内确认施放「宇宙稳手」的累计次数（不含已回滚的 0-CP 误判，单步与 Buff 面板不重复计数）
     steady_hand_uses_this_craft: u8,
     /// 本炉内确认施放「奇迹之材」的累计次数（同工次与 Buff 面板不重复计数）
@@ -296,7 +306,7 @@ impl ExpertStateTracker {
             joined_mid_craft: false,
             join_step: 1,
             efficiency_alert: None,
-            speculative_zero_cp_prev: None,
+            pending_cp_rollback: None,
             steady_hand_uses_this_craft: 0,
             material_miracle_uses_this_craft: 0,
             session_active_locked: false,
@@ -390,6 +400,16 @@ impl ExpertStateTracker {
             return false;
         }
         self.state.buffs.careful_observation_charges = target;
+        true
+    }
+
+    /// 清除「专心致志」激活标记（用于热键栏物理不变量证伪：例如「专心致志」图标亮起或非红/彩球下
+    /// 0 蓝条件技「秘诀」置暗不可用）。返回状态是否实际改变。
+    pub fn clear_heart_and_soul_active(&mut self) -> bool {
+        if !self.state.buffs.heart_and_soul_active {
+            return false;
+        }
+        self.state.buffs.heart_and_soul_active = false;
         true
     }
 
@@ -600,7 +620,7 @@ impl ExpertStateTracker {
             || (self.spec.max_durability > 0 && state.durability < self.spec.max_durability)
             || !state.active_buff_capsules().is_empty();
         self.efficiency_alert = efficiency_alert;
-        self.speculative_zero_cp_prev = None;
+        self.pending_cp_rollback = None;
         self.expected_action_hint = None;
         self.pending_tie_alternatives.clear();
         self.steady_hand_uses_this_craft = self
@@ -636,7 +656,7 @@ impl ExpertStateTracker {
         self.join_step = 1;
         self.quality_verified_non_good = false;
         self.efficiency_alert = None;
-        self.speculative_zero_cp_prev = None;
+        self.pending_cp_rollback = None;
         self.steady_hand_uses_this_craft = 0;
         self.material_miracle_uses_this_craft = 0;
         self.session_active_locked = false;
@@ -917,7 +937,7 @@ impl ExpertStateTracker {
         b.expedience = false;
         b.final_appraisal = 0;
         self.state.material_miracle_left = 0;
-        self.speculative_zero_cp_prev = None;
+        self.pending_cp_rollback = None;
         self.pending_tie_alternatives.clear();
     }
 
@@ -1115,7 +1135,7 @@ impl ExpertStateTracker {
         let mut consumed_ssh_this_ingest = false;
         let mut consumed_mm_this_ingest = false;
         if obs_step > self.state.step {
-            self.speculative_zero_cp_prev = None;
+            self.pending_cp_rollback = None;
             let step_diff = obs_step - self.state.step;
             if step_diff == 1 {
                 let normal_match = self.match_single_step_detailed(&self.state, obs);
@@ -1218,12 +1238,25 @@ impl ExpertStateTracker {
 
                 if let Some((best_step, next_state, new_tied_alts)) = primary_chosen {
                     let prev_ssh_uses = self.steady_hand_uses_this_craft;
+                    let pqd_unchanged = obs
+                        .progress
+                        .is_none_or(|p| p.current == effective_prev_state.progress)
+                        && obs
+                            .quality
+                            .is_none_or(|q| q.current == effective_prev_state.quality)
+                        && obs
+                            .durability
+                            .is_none_or(|d| d.current as u16 == effective_prev_state.durability);
                     if matches!(
                         best_step.action,
                         ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
-                    ) {
-                        self.speculative_zero_cp_prev =
-                            Some((best_step.action, effective_prev_state, prev_ssh_uses));
+                    ) || (pqd_unchanged && best_step.residual >= 100)
+                    {
+                        self.pending_cp_rollback = Some(PendingCpRollbackSnapshot {
+                            speculative_action: Some(best_step.action),
+                            prev_state: effective_prev_state,
+                            prev_ssh_uses,
+                        });
                     }
                     let act = best_step.action;
                     let conf = best_step.confidence;
@@ -1284,6 +1317,20 @@ impl ExpertStateTracker {
                     }
                 } else {
                     self.pending_tie_alternatives.clear();
+                    let pqd_unchanged = obs
+                        .progress
+                        .is_none_or(|p| p.current == prev_state.progress)
+                        && obs.quality.is_none_or(|q| q.current == prev_state.quality)
+                        && obs
+                            .durability
+                            .is_none_or(|d| d.current as u16 == prev_state.durability);
+                    if pqd_unchanged {
+                        self.pending_cp_rollback = Some(PendingCpRollbackSnapshot {
+                            speculative_action: None,
+                            prev_state,
+                            prev_ssh_uses: self.steady_hand_uses_this_craft,
+                        });
+                    }
                     self.fallback_advance_ticks(1);
                     self.reconcile_durability_buff_contradictions(&prev_state, obs);
                 }
@@ -1294,17 +1341,19 @@ impl ExpertStateTracker {
                 self.fallback_advance_ticks(step_diff);
             }
         } else if obs_step == self.state.step {
-            // 若上一帧工次递增时因 CP HUD 延迟刷新被误判为 0 蓝的「绝技」或「宇宙稳手」，而本帧同工次内 CP 补降，
-            // 自动回滚该误判并恢复充能，再按真实 CP 差值重匹配（例如「崇敬」「改革」「掌握」「阔步」）。
-            if let Some((spec_act, prev_before_zero_cp, prev_ssh_uses)) =
-                self.speculative_zero_cp_prev
+            // 若上一帧工次递增时因 CP HUD 延迟刷新被误判为 0 蓝的「绝技」/「宇宙稳手」，或因 P/Q/D 未变
+            // 落入 `fallback_advance_ticks(1)`，而本帧同工次内 CP 补降（如崇敬/改革/掌握/阔步）或补升
+            // （如秘诀 +20 CP），自动回滚并按真实 CP 差值重匹配（同时清除已消耗的 `heart_and_soul_active`）。
+            if let Some(snap) = self.pending_cp_rollback
                 && let Some(c) = obs.cp
-                && (c.current as u16) < prev_before_zero_cp.cp
+                && (c.current as u16) != snap.prev_state.cp
             {
-                self.speculative_zero_cp_prev = None;
-                self.state = prev_before_zero_cp;
-                self.steady_hand_uses_this_craft = prev_ssh_uses;
-                if self.history.last().is_some_and(|h| h.action == spec_act) {
+                self.pending_cp_rollback = None;
+                self.state = snap.prev_state;
+                self.steady_hand_uses_this_craft = snap.prev_ssh_uses;
+                if let Some(spec_act) = snap.speculative_action
+                    && self.history.last().is_some_and(|h| h.action == spec_act)
+                {
                     self.history.pop();
                 }
                 if let Some((revised_step, revised_state)) = self.match_single_step(obs) {
@@ -1321,7 +1370,7 @@ impl ExpertStateTracker {
                     self.last_transition_action = Some((act, conf));
                     self.last_transition_succeeded = Some(succ);
                     calibrated_this_step =
-                        self.check_and_calibrate_efficiency(&prev_before_zero_cp, act, succ, obs);
+                        self.check_and_calibrate_efficiency(&snap.prev_state, act, succ, obs);
                 } else {
                     self.fallback_advance_ticks(1);
                 }
@@ -1473,8 +1522,11 @@ impl ExpertStateTracker {
             }
             if obs_steady == 0 {
                 // 若上一帧仅靠 0-CP 猜了「宇宙稳手」，而本帧高置信 Buff 面板无此状态，撤销误扣的充能与次数
-                if let Some((ExpertAction::StellarSteadyHand, prev_st, prev_ssh_uses)) =
-                    self.speculative_zero_cp_prev
+                if let Some(PendingCpRollbackSnapshot {
+                    speculative_action: Some(ExpertAction::StellarSteadyHand),
+                    prev_state: prev_st,
+                    prev_ssh_uses,
+                }) = self.pending_cp_rollback
                 {
                     self.state.steady_hand_charges = prev_st.steady_hand_charges;
                     self.steady_hand_uses_this_craft = prev_ssh_uses;
@@ -1501,9 +1553,29 @@ impl ExpertStateTracker {
                 }
                 self.state.material_miracle_left = obs_miracle;
             }
-            self.speculative_zero_cp_prev = None;
+            if self
+                .pending_cp_rollback
+                .is_some_and(|s| s.speculative_action.is_some())
+            {
+                self.pending_cp_rollback = None;
+            }
             self.pending_tie_alternatives.clear();
             return;
+        }
+
+        // 面板槽位身份完整但部分数值槽暂缺数字时，仍以面板为真源对称同步布尔 Buff（存在即置 true，缺失即清 false），
+        // 彻底消除「只拉起、不清零」单向锁存；数值槽保持原值不误清。
+        if ob.has_complete_identities() {
+            let b = &mut self.state.buffs;
+            b.heart_and_soul_active = ob.heart_and_soul_active;
+            b.trained_perfection_active = ob.trained_perfection_active;
+            b.expedience = ob.expedience;
+            if ob.heart_and_soul_active {
+                b.heart_and_soul_available = false;
+            }
+            if ob.trained_perfection_active {
+                b.trained_perfection_available = false;
+            }
         }
 
         // 部分遮挡/单槽容错降级路径：
@@ -1844,7 +1916,7 @@ impl ExpertStateTracker {
                 else {
                     continue;
                 };
-                let res = score_observation_match(&out.next_state, obs);
+                let mut res = score_observation_match(&out.next_state, obs);
                 // 原则：绝不轻易臆造减耐/保命 Buff（俭约/长期俭约/掌握），防止低耐久动作看起来不致命！
                 // 推断此类 Buff 必须同时具备有效 CP 与耐久观测，且 CP 与耐久均完全零误差吻合。
                 // 对于 0 蓝 0 耗耐的「工匠的绝技」（TrainedPerfection），采用与「宇宙稳手」一致的
@@ -1857,7 +1929,7 @@ impl ExpertStateTracker {
                                 || ob.has_confident_slot(CraftingBuffKind::TrainedPerfection)
                         });
                         let buff_denied = obs.observed_buffs.as_ref().is_some_and(|ob| {
-                            ob.is_high_confidence() && !ob.trained_perfection_active
+                            ob.has_complete_identities() && !ob.trained_perfection_active
                         });
                         if buff_denied
                             || (!buff_confirmed
@@ -1900,17 +1972,46 @@ impl ExpertStateTracker {
                         continue;
                     }
                 }
-                // 纯 Buff/观察类（无耐久/进展/品质变化）：缺少 CP 观测时禁止凭空猜 Buff，有 CP 时要求 ±2 内
+                // 纯 Buff/观察类（无耐久/进展/品质变化）：缺少 CP 观测时禁止凭空猜 Buff，有 CP 时要求 ±2 内；
+                // 例外：非红/彩球且 `heart_and_soul_active` 处于激活态时，若完整身份 Buff 面板确认
+                // 「专心致志」已消失，即使 `obs.cp` 暂时缺失或滞后 1 帧仍允许「秘诀」参与打分并清除专心致志。
                 let no_numeric_delta = out.progress_gain == 0
                     && out.quality_gain == 0
                     && out.durability_cost == 0
                     && out.next_state.durability == from_state.durability;
+                let hs_consumed_by_tricks = action == ExpertAction::TricksOfTheTrade
+                    && from_state.buffs.heart_and_soul_active
+                    && !matches!(
+                        from_state.condition,
+                        CraftCondition::Good | CraftCondition::Excellent
+                    )
+                    && obs.observed_buffs.as_ref().is_some_and(|ob| {
+                        ob.has_complete_identities() && !ob.heart_and_soul_active
+                    });
                 if no_numeric_delta {
-                    let Some(c) = obs.cp else {
-                        continue;
-                    };
-                    if (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2 {
-                        continue;
+                    if hs_consumed_by_tricks {
+                        if let Some(c) = obs.cp {
+                            let cp_matches_next =
+                                (i64::from(out.next_state.cp) - i64::from(c.current)).abs() <= 2;
+                            let cp_lagged_at_prev =
+                                (i64::from(from_state.cp) - i64::from(c.current)).abs() <= 2;
+                            if !cp_matches_next && !cp_lagged_at_prev {
+                                continue;
+                            }
+                            if !cp_matches_next && cp_lagged_at_prev {
+                                let cp_penalty =
+                                    (i64::from(out.next_state.cp) - i64::from(c.current)).abs()
+                                        * 12;
+                                res = (res - cp_penalty).max(0) + 10;
+                            }
+                        }
+                    } else {
+                        let Some(c) = obs.cp else {
+                            continue;
+                        };
+                        if (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2 {
+                            continue;
+                        }
                     }
                 }
                 let rank = self.tie_break_rank_from(from_state, action);
@@ -2683,16 +2784,29 @@ fn score_observation_match(candidate: &ExpertState, obs: &SynthesisObservation) 
             if let Some(v) = ob.confident_slot_value(CraftingBuffKind::GreatStrides) {
                 err += (i64::from(b.great_strides) - i64::from(v)).abs() * 35;
             }
-            if ob.has_confident_slot(CraftingBuffKind::HeartAndSoul) && !b.heart_and_soul_active {
-                err += 40;
-            }
-            if ob.has_confident_slot(CraftingBuffKind::TrainedPerfection)
-                && !b.trained_perfection_active
-            {
-                err += 40;
-            }
-            if ob.has_confident_slot(CraftingBuffKind::Expedience) && !b.expedience {
-                err += 35;
+            if ob.has_complete_identities() {
+                if b.heart_and_soul_active != ob.heart_and_soul_active {
+                    err += 40;
+                }
+                if b.trained_perfection_active != ob.trained_perfection_active {
+                    err += 40;
+                }
+                if b.expedience != ob.expedience {
+                    err += 35;
+                }
+            } else {
+                if ob.has_confident_slot(CraftingBuffKind::HeartAndSoul) && !b.heart_and_soul_active
+                {
+                    err += 40;
+                }
+                if ob.has_confident_slot(CraftingBuffKind::TrainedPerfection)
+                    && !b.trained_perfection_active
+                {
+                    err += 40;
+                }
+                if ob.has_confident_slot(CraftingBuffKind::Expedience) && !b.expedience {
+                    err += 35;
+                }
             }
             if let Some(v) = ob.confident_slot_value(CraftingBuffKind::FinalAppraisal) {
                 err += (i64::from(b.final_appraisal) - i64::from(v.min(7))).abs() * 35;

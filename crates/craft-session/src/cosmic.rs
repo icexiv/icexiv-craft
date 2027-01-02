@@ -89,12 +89,15 @@ enum DimmedFallbackSnapshot {
 /// solver-boundary projection.
 ///
 /// Semantics:
-/// - Primary usage source is the 2-frame debounced `_ActionContents` `x/y` numerator delta:
-///   `used_this_craft = start_x.saturating_sub(cur_x)` (monotonically non-increasing `cur_x`).
+/// - Primary usage source combines the 2-frame debounced `_ActionContents` `x/y` numerator delta
+///   with [`crate::ExpertStateTracker`]: `used_this_craft = start_x.saturating_sub(cur_x).max(tracker_used_this_craft)`
+///   (monotonically non-increasing `cur_x`), so a missed `x/y` read after casting never lets a
+///   per-craft limit be exceeded, while a 0-CP tracker false positive still rolls back cleanly
+///   when `tracker_used_this_craft` reverts to `0`.
 /// - Pure fallback when `_ActionContents` is occluded (`start_charges_observed.is_none()`):
 ///   `used_this_craft = tracker_used_this_craft` driven by [`crate::ExpertStateTracker`].
-/// - `pool_remaining()` reflects live observed pool charges (or fallback `recipe_max - used`),
-///   forced to `0` when `action_contents_exhausted` is true.
+/// - `pool_remaining()` reflects live observed pool charges clamped to `start_x - used_this_craft`
+///   when anchored (or fallback `recipe_max - used`), forced to `0` when `action_contents_exhausted` is true.
 /// - `budget_remaining()` reflects the per-craft user cap (`per_craft_limit - used` when
 ///   `limit_enabled`, otherwise `recipe_max_charges - used`).
 /// - `effective_remaining()` is strictly `budget_remaining().min(pool_remaining())`.
@@ -112,10 +115,10 @@ pub struct CosmicDutyCraftState {
     pub observed_pool_remaining: Option<u8>,
     /// Latest 2-frame confirmed `_ActionContents` denominator (`max_y`), when observed.
     pub observed_pool_max: Option<u8>,
-    /// Pure fallback in-craft use counter from [`crate::ExpertStateTracker`], used ONLY when
-    /// `start_charges_observed.is_none()`.
+    /// In-craft use counter from [`crate::ExpertStateTracker`], used both when occluded
+    /// (`start_charges_observed.is_none()`) and as a lower bound against stale `_ActionContents` `x/y` reads.
     pub tracker_used_this_craft: u8,
-    /// Exposed read-only in-craft usage count (`start_x - cur_x` when anchored, else `tracker_used_this_craft`).
+    /// Exposed read-only in-craft usage count (`max(start_x - cur_x, tracker_used_this_craft)` when anchored, else `tracker_used_this_craft`).
     pub used_this_craft: u8,
     /// True when 2-frame dimmed `Disabled` or 2-frame `observed_pool_remaining == Some(0)` is confirmed.
     pub action_contents_exhausted: bool,
@@ -186,7 +189,7 @@ impl CosmicDutyCraftState {
             return;
         }
         self.used_this_craft = match (self.start_charges_observed, self.observed_pool_remaining) {
-            (Some(start), Some(cur)) => start.saturating_sub(cur),
+            (Some(start), Some(cur)) => start.saturating_sub(cur).max(self.tracker_used_this_craft),
             _ => self.tracker_used_this_craft,
         };
     }
@@ -310,10 +313,10 @@ impl CosmicDutyCraftState {
         *self != prev_state
     }
 
-    /// Sync fallback in-craft uses from [`crate::ExpertStateTracker`].
+    /// Sync in-craft uses from [`crate::ExpertStateTracker`].
     ///
-    /// Always updates `tracker_used_this_craft`, but only changes `used_this_craft` when
-    /// `_ActionContents` `x/y` has not been anchored yet (`start_charges_observed.is_none()`).
+    /// Always updates `tracker_used_this_craft` and recomputes `used_this_craft`
+    /// (`max(start_x - cur_x, tracker_used_this_craft)` when anchored, else `tracker_used_this_craft`).
     pub fn sync_uses_this_craft(&mut self, uses: u8) -> bool {
         if self.action_kind.is_none() {
             return false;
@@ -381,22 +384,34 @@ impl CosmicDutyCraftState {
 
     /// Real-time remaining charges in the in-game mission pool:
     /// - `0` when `action_kind.is_none()` or `action_contents_exhausted`;
-    /// - `cur.min(recipe_max_charges)` when `_ActionContents` `x/y` has been observed;
+    /// - `cur.min(start_x - used_this_craft).min(recipe_max_charges)` when anchored & observed,
+    ///   so stale `x/y` readings never exceed `start_x - used_this_craft`;
     /// - Fallback `recipe_max_charges.saturating_sub(used_this_craft)` when occluded.
     #[inline]
     pub const fn pool_remaining(self) -> u8 {
         if self.action_kind.is_none() || self.action_contents_exhausted {
             return 0;
         }
-        match self.observed_pool_remaining {
-            Some(cur) => {
-                if cur < self.recipe_max_charges {
-                    cur
+        let upper_cap = match self.start_charges_observed {
+            Some(start) => {
+                let by_start = start.saturating_sub(self.used_this_craft);
+                if by_start < self.recipe_max_charges {
+                    by_start
                 } else {
                     self.recipe_max_charges
                 }
             }
             None => self.recipe_max_charges.saturating_sub(self.used_this_craft),
+        };
+        match self.observed_pool_remaining {
+            Some(cur) => {
+                if cur < upper_cap {
+                    cur
+                } else {
+                    upper_cap
+                }
+            }
+            None => upper_cap,
         }
     }
 
@@ -440,8 +455,9 @@ impl CosmicDutyCraftState {
     /// - Returns `(None, 0)` when this recipe has no Cosmic duty action.
     /// - `max` prefers the observed `_ActionContents` denominator (`observed_pool_max`), falling
     ///   back to `recipe_max_charges`.
-    /// - `observed_remaining` is `Some(0)` when `action_contents_exhausted`, `Some(cur.min(max))`
-    ///   when `_ActionContents` has been observed, or `None` when occluded/unread (never fabricated).
+    /// - `observed_remaining` is `Some(0)` when `action_contents_exhausted`,
+    ///   `Some(cur.min(max).min(start_x - used_this_craft))` when `_ActionContents` has been
+    ///   observed (never contradicting `used_this_craft`), or `None` when occluded/unread.
     #[inline]
     pub const fn pool_display(self) -> (Option<u8>, u8) {
         if self.action_kind.is_none() {
@@ -456,7 +472,13 @@ impl CosmicDutyCraftState {
         }
         match self.observed_pool_remaining {
             Some(cur) => {
-                let clamped = if cur < max { cur } else { max };
+                let mut clamped = if cur < max { cur } else { max };
+                if let Some(start) = self.start_charges_observed {
+                    let by_start = start.saturating_sub(self.used_this_craft);
+                    if by_start < clamped {
+                        clamped = by_start;
+                    }
+                }
                 (Some(clamped), max)
             }
             None => (None, max),

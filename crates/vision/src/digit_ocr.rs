@@ -774,7 +774,7 @@ fn extract_panel_signal(
 
     // 分数模式（如耐久左浅青/亮黄、右灰白）：在活动文本跨度中点做 `/` 左右温和局部峰值均衡
     // （上限 1.25×，3px 过渡带），避免左侧高亮峰值在全局归一化中把右侧数字压暗发虚。
-    if allow_slash && w >= 24 {
+    if allow_slash && w >= 18 {
         let active_thr = peak * 0.25;
         let mut tx0 = w;
         let mut tx1 = 0usize;
@@ -787,9 +787,9 @@ fn extract_panel_signal(
                 }
             }
         }
-        if tx1 > tx0 + 16 {
+        if tx1 > tx0 + 10 {
             let split_x = (tx0 + tx1) / 2;
-            let margin = ((tx1 - tx0) / 16).max(2);
+            let margin = ((tx1 - tx0) / 16).max(1);
             let mut left_vals = Vec::with_capacity(len / 2);
             let mut right_vals = Vec::with_capacity(len / 2);
             for y in 0..h {
@@ -803,7 +803,7 @@ fn extract_panel_signal(
                     }
                 }
             }
-            if left_vals.len() >= 16 && right_vals.len() >= 16 {
+            if left_vals.len() >= 8 && right_vals.len() >= 8 {
                 let l_idx = (left_vals.len() * 98) / 100;
                 let r_idx = (right_vals.len() * 98) / 100;
                 let peak_l = *left_vals.select_nth_unstable_by(l_idx, f32::total_cmp).1;

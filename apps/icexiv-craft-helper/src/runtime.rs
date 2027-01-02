@@ -577,6 +577,7 @@ struct SpecialistAvailabilityDebouncer {
     hs_pending: Option<(IconAvailabilityState, u8)>,
     qi_pending: Option<(IconAvailabilityState, u8)>,
     tp_pending: Option<(IconAvailabilityState, u8)>,
+    tot_pending: Option<(IconAvailabilityState, u8)>,
     /// Whether `CarefulObservation` has ever been observed `Bright` during the current craft session.
     co_seen_bright_in_session: bool,
 }
@@ -587,6 +588,7 @@ impl SpecialistAvailabilityDebouncer {
         self.hs_pending = None;
         self.qi_pending = None;
         self.tp_pending = None;
+        self.tot_pending = None;
     }
 
     fn reset_session(&mut self) {
@@ -3159,6 +3161,8 @@ impl LiveCopilotPipeline {
                         } else {
                             pending_step_only_suppress = true;
                             step_only_badge_detail = Some("等待状态稳定…".to_string());
+                            duty_changed =
+                                self.update_duty_availability_debounced(duty_steady_hand, false);
                         }
                     } else {
                         // Subcase D: same-step divergence check.
@@ -3314,7 +3318,9 @@ impl LiveCopilotPipeline {
             && !gcd_active
             && !is_terminal_obs
             && !is_terminal_state
-            && (self.tracker.spec().specialist || self.tracker.spec().job_level >= 100);
+            && (self.tracker.spec().specialist
+                || self.tracker.spec().job_level >= 100
+                || self.tracker.state().buffs.heart_and_soul_active);
         if allow_specialist_sample {
             if self.update_specialist_availability_debounced(hotbar_specialist, &raw_obs, &obs) {
                 state_changed = true;
@@ -4270,7 +4276,10 @@ impl LiveCopilotPipeline {
         };
         let is_specialist = self.tracker.spec().specialist;
         let has_trained_perfection = self.tracker.spec().job_level >= 100;
-        if reading.gcd_suppressed || (!is_specialist && !has_trained_perfection) {
+        let check_tricks_hs_falsify = self.tracker.state().buffs.heart_and_soul_active;
+        if reading.gcd_suppressed
+            || (!is_specialist && !has_trained_perfection && !check_tricks_hs_falsify)
+        {
             self.specialist_debouncer.clear_streaks();
             return false;
         }
@@ -4318,7 +4327,7 @@ impl LiveCopilotPipeline {
                 }
             }
 
-            // 2. 专心致志（HeartAndSoul）：Disabled -> false；Bright（且 !heart_and_soul_active）-> true；Unknown 不动
+            // 2. 专心致志（HeartAndSoul）：Disabled -> false；Bright -> 物理上必未激活，先清 active 再置 available=true；Unknown 不动
             let hs_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
                 &mut self.specialist_debouncer.hs_pending,
                 reading.heart_and_soul.state,
@@ -4329,11 +4338,9 @@ impl LiveCopilotPipeline {
                         self.tracker.set_heart_and_soul_available(false)
                     }
                     IconAvailabilityState::Bright => {
-                        if !self.tracker.state().buffs.heart_and_soul_active {
-                            self.tracker.set_heart_and_soul_available(true)
-                        } else {
-                            false
-                        }
+                        let cleared_active = self.tracker.clear_heart_and_soul_active();
+                        let restored_avail = self.tracker.set_heart_and_soul_available(true);
+                        cleared_active || restored_avail
                     }
                     IconAvailabilityState::Unknown => false,
                 };
@@ -4449,6 +4456,47 @@ impl LiveCopilotPipeline {
             }
         } else {
             self.specialist_debouncer.tp_pending = None;
+        }
+
+        // 6. 0 蓝条件限定技「秘诀」（TricksOfTheTrade）：
+        //    在 Settled、非 GCD、非红/彩球且 `heart_and_soul_active == true` 时，
+        //    若连续 3 帧确认为 Disabled，物理证伪 `heart_and_soul_active`，立即清为 false 并重求解。
+        let is_good_or_exc = matches!(
+            self.tracker.state().condition,
+            CraftCondition::Good | CraftCondition::Excellent
+        ) || obs
+            .condition
+            .is_some_and(|c| matches!(c, CraftCondition::Good | CraftCondition::Excellent))
+            || raw_obs
+                .condition
+                .is_some_and(|c| matches!(c, CraftCondition::Good | CraftCondition::Excellent));
+        if self.turn_gate == TurnGatePhase::Settled
+            && !is_good_or_exc
+            && self.tracker.state().buffs.heart_and_soul_active
+        {
+            if let Some(IconAvailabilityState::Disabled) =
+                SpecialistAvailabilityDebouncer::advance_streak(
+                    &mut self.specialist_debouncer.tot_pending,
+                    reading.tricks_of_the_trade.state,
+                )
+                && self.tracker.clear_heart_and_soul_active()
+            {
+                tracing::debug!(
+                    action = "TricksOfTheTrade",
+                    state = ?reading.tricks_of_the_trade.state,
+                    g_hat = ?reading.tricks_of_the_trade.state_gain,
+                    alpha_hat = ?reading.tricks_of_the_trade.veil_alpha,
+                    v_ratio = ?reading.tricks_of_the_trade.v_ratio,
+                    chroma_ratio = ?reading.tricks_of_the_trade.chroma_ratio,
+                    visible_slots = reading.tricks_of_the_trade.visible_slots,
+                    learned_slots = reading.tricks_of_the_trade.learned_baseline_slots,
+                    "cleared sticky heart_and_soul_active via disabled TricksOfTheTrade on non-Good/Excellent condition"
+                );
+                self.specialist_debouncer.tot_pending = None;
+                changed = true;
+            }
+        } else {
+            self.specialist_debouncer.tot_pending = None;
         }
 
         if changed {
@@ -4641,15 +4689,31 @@ fn detect_settled_state_divergence(
                 .map(|s| s.value.unwrap_or(1).clamp(1, 5))
                 .unwrap_or(0);
             let slot_mm = b.has_confident_slot(CraftingBuffKind::MaterialMiracle);
+            let complete_ids = b.has_complete_identities();
+            let hs_changed = if complete_ids {
+                b.heart_and_soul_active != prev.buffs.heart_and_soul_active
+            } else {
+                slot_hs && !prev.buffs.heart_and_soul_active
+            };
+            let tp_changed = if complete_ids {
+                b.trained_perfection_active != prev.buffs.trained_perfection_active
+            } else {
+                slot_tp && !prev.buffs.trained_perfection_active
+            };
+            let exp_changed = if complete_ids {
+                b.expedience != prev.buffs.expedience
+            } else {
+                slot_exp && !prev.buffs.expedience
+            };
             let changed = (slot_inno > 0 && slot_inno != prev.buffs.innovation)
                 || (slot_ven > 0 && slot_ven != prev.buffs.veneration)
                 || (slot_wn > 0 && slot_wn != prev.buffs.waste_not)
                 || (slot_manip > 0 && slot_manip != prev.buffs.manipulation)
                 || (slot_gs > 0 && slot_gs != prev.buffs.great_strides)
                 || (slot_mm_open > 0 && slot_mm_open != prev.buffs.muscle_memory)
-                || (slot_hs && !prev.buffs.heart_and_soul_active)
-                || (slot_tp && !prev.buffs.trained_perfection_active)
-                || (slot_exp && !prev.buffs.expedience)
+                || hs_changed
+                || tp_changed
+                || exp_changed
                 || (slot_fa > 0 && slot_fa != prev.buffs.final_appraisal)
                 || (slot_ssh > 0 && slot_ssh != prev.steady_hand_left)
                 || (slot_mm && prev.material_miracle_left == 0);
@@ -4657,9 +4721,17 @@ fn detect_settled_state_divergence(
                 0
             } else {
                 let mut sig = 1u64 << 63;
-                sig |= u64::from(slot_hs) << 1;
-                sig |= u64::from(slot_tp) << 2;
-                sig |= u64::from(slot_exp) << 3;
+                sig |= u64::from(if complete_ids {
+                    b.heart_and_soul_active
+                } else {
+                    slot_hs
+                }) << 1;
+                sig |= u64::from(if complete_ids {
+                    b.trained_perfection_active
+                } else {
+                    slot_tp
+                }) << 2;
+                sig |= u64::from(if complete_ids { b.expedience } else { slot_exp }) << 3;
                 sig |= u64::from(slot_mm) << 4;
                 sig |= u64::from(slot_inno & 0xF) << 8;
                 sig |= u64::from(slot_ven & 0xF) << 12;
@@ -4719,8 +4791,15 @@ fn has_same_step_panel_change(prev: &ExpertState, obs: &SynthesisObservation) ->
                 .slots
                 .iter()
                 .any(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55);
+            let bool_buff_changed = if b.has_complete_identities() {
+                b.heart_and_soul_active != prev.buffs.heart_and_soul_active
+                    || b.trained_perfection_active != prev.buffs.trained_perfection_active
+                    || b.expedience != prev.buffs.expedience
+            } else {
+                slot_hs && !prev.buffs.heart_and_soul_active
+            };
             slot_inno > prev.buffs.innovation
-                || (slot_hs && !prev.buffs.heart_and_soul_active)
+                || bool_buff_changed
                 || slot_fa > prev.buffs.final_appraisal
                 || (slot_mm && prev.material_miracle_left == 0)
         }
@@ -10687,6 +10766,10 @@ mod publish_gating_tests {
                 ExpertAction::TrainedPerfection,
                 IconAvailabilityState::Unknown,
             ),
+            tricks_of_the_trade: mk_avail(
+                ExpertAction::TricksOfTheTrade,
+                IconAvailabilityState::Unknown,
+            ),
             gcd_suppressed: false,
             elapsed_ms: 0.3,
         };
@@ -10825,5 +10908,225 @@ mod publish_gating_tests {
         assert!(!pr2.casting_transition.is_casting_transition);
         assert!(!should_burst_poll(true, &pr2.casting_transition));
         assert_eq!(solves.get(), 1);
+    }
+
+    #[test]
+    fn heart_and_soul_hotbar_invariants_bright_and_tricks_disabled_heal_sticky_active() {
+        use vision::{
+            BuffSlotLayout, CraftingBuffKind, HotbarSpecialistReading, IconAvailabilityState,
+            ObservedBuffSlot, ObservedCraftingBuffs, SpecialistActionAvailability,
+        };
+
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.max_cp = 680;
+        spec.specialist = true;
+        spec.job_level = 100;
+        let cfg = mk_cfg(spec.clone(), true);
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+
+        let mk_avail =
+            |action: ExpertAction, state: IconAvailabilityState| SpecialistActionAvailability {
+                action,
+                state,
+                visible_slots: u8::from(state != IconAvailabilityState::Unknown),
+                occluded_slots: 0,
+                bright_slots: u8::from(state == IconAvailabilityState::Bright),
+                disabled_slots: u8::from(state == IconAvailabilityState::Disabled),
+                learned_baseline_slots: 0,
+                v_ratio: Some(if state == IconAvailabilityState::Bright {
+                    1.0
+                } else {
+                    0.5
+                }),
+                chroma_ratio: Some(if state == IconAvailabilityState::Bright {
+                    1.0
+                } else {
+                    0.5
+                }),
+                state_gain: Some(if state == IconAvailabilityState::Bright {
+                    1.0
+                } else {
+                    0.5
+                }),
+                veil_alpha: Some(0.0),
+                confidence: 0.95,
+            };
+        let mk_reading =
+            |hs: IconAvailabilityState, tot: IconAvailabilityState| HotbarSpecialistReading {
+                careful_observation: mk_avail(
+                    ExpertAction::CarefulObservation,
+                    IconAvailabilityState::Unknown,
+                ),
+                heart_and_soul: mk_avail(ExpertAction::HeartAndSoul, hs),
+                quick_innovation: mk_avail(
+                    ExpertAction::QuickInnovation,
+                    IconAvailabilityState::Unknown,
+                ),
+                trained_perfection: mk_avail(
+                    ExpertAction::TrainedPerfection,
+                    IconAvailabilityState::Unknown,
+                ),
+                tricks_of_the_trade: mk_avail(ExpertAction::TricksOfTheTrade, tot),
+                gcd_suppressed: false,
+                elapsed_ms: 0.2,
+            };
+
+        let mut s9 = ExpertState::initial(&spec);
+        s9.step = 9;
+        s9.progress = 3_200;
+        s9.quality = 1_276;
+        s9.durability = 55;
+        s9.cp = 496;
+        s9.condition = CraftCondition::Normal;
+        s9.buffs.inner_quiet = 3;
+        s9.buffs.heart_and_soul_active = true;
+        s9.buffs.heart_and_soul_available = false;
+
+        let obs_normal = SynthesisObservation {
+            window_open: true,
+            step: Some(9),
+            durability: Some(ValuePair::new(55, u32::from(spec.max_durability))),
+            progress: Some(ValuePair::new(3_200, spec.max_progress)),
+            quality: Some(ValuePair::new(1_276, spec.max_quality)),
+            cp: Some(ValuePair::new(496, u32::from(spec.max_cp))),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.95,
+        };
+
+        // Case A: HeartAndSoul == Bright for 3 frames clears sticky heart_and_soul_active and restores available=true
+        pl.tracker
+            .sync_from_snapshot(spec.clone(), s9, Vec::new(), true, None);
+        pl.turn_gate = TurnGatePhase::Settled;
+        let hs_bright = mk_reading(
+            IconAvailabilityState::Bright,
+            IconAvailabilityState::Unknown,
+        );
+        for i in 0..2u64 {
+            let p = feed(
+                &mut pl,
+                &cfg,
+                obs_normal.clone(),
+                Some(gcd(false)),
+                Some(hs_bright),
+                1_000 + i * 100,
+                None,
+            );
+            assert!(p.tracked_state.buffs.heart_and_soul_active);
+        }
+        let p3 = feed(
+            &mut pl,
+            &cfg,
+            obs_normal.clone(),
+            Some(gcd(false)),
+            Some(hs_bright),
+            1_200,
+            None,
+        );
+        assert!(
+            !p3.tracked_state.buffs.heart_and_soul_active,
+            "HeartAndSoul == Bright must clear sticky heart_and_soul_active"
+        );
+        assert!(
+            p3.tracked_state.buffs.heart_and_soul_available,
+            "HeartAndSoul == Bright must restore heart_and_soul_available"
+        );
+
+        // Case B: TricksOfTheTrade == Disabled on Normal orb for 3 Settled frames falsifies heart_and_soul_active
+        pl.tracker
+            .sync_from_snapshot(spec.clone(), s9, Vec::new(), true, None);
+        pl.turn_gate = TurnGatePhase::Settled;
+        let tot_disabled = mk_reading(
+            IconAvailabilityState::Unknown,
+            IconAvailabilityState::Disabled,
+        );
+        for i in 0..2u64 {
+            let p = feed(
+                &mut pl,
+                &cfg,
+                obs_normal.clone(),
+                Some(gcd(false)),
+                Some(tot_disabled),
+                2_000 + i * 100,
+                None,
+            );
+            assert!(p.tracked_state.buffs.heart_and_soul_active);
+        }
+        let p_tot3 = feed(
+            &mut pl,
+            &cfg,
+            obs_normal.clone(),
+            Some(gcd(false)),
+            Some(tot_disabled),
+            2_300,
+            None,
+        );
+        assert!(
+            !p_tot3.tracked_state.buffs.heart_and_soul_active,
+            "TricksOfTheTrade == Disabled on Normal orb must clear sticky heart_and_soul_active"
+        );
+        assert!(
+            !p_tot3.tracked_state.buffs.heart_and_soul_available,
+            "TricksOfTheTrade == Disabled must NOT restore heart_and_soul_available"
+        );
+
+        // Case C: TricksOfTheTrade == Disabled on Good orb must NOT clear heart_and_soul_active
+        let mut s9_good = s9;
+        s9_good.condition = CraftCondition::Good;
+        let obs_good = SynthesisObservation {
+            condition: Some(CraftCondition::Good),
+            ..obs_normal.clone()
+        };
+        pl.tracker
+            .sync_from_snapshot(spec.clone(), s9_good, Vec::new(), true, None);
+        pl.turn_gate = TurnGatePhase::Settled;
+        for i in 0..4u64 {
+            let p = feed(
+                &mut pl,
+                &cfg,
+                obs_good.clone(),
+                Some(gcd(false)),
+                Some(tot_disabled),
+                3_000 + i * 100,
+                None,
+            );
+            assert!(
+                p.tracked_state.buffs.heart_and_soul_active,
+                "Good orb must not allow TricksOfTheTrade == Disabled to clear heart_and_soul_active"
+            );
+        }
+
+        // Case D: detect_settled_state_divergence & has_same_step_panel_change detect true -> false
+        // when observed_buffs has complete identities (only InnerQuiet with value=None).
+        let mut iq_only = ObservedCraftingBuffs {
+            unrecognized_slots: 0,
+            confidence: 0.55,
+            ..Default::default()
+        };
+        iq_only.apply_slot(ObservedBuffSlot {
+            row: 0,
+            col: 0,
+            kind: CraftingBuffKind::InnerQuiet,
+            label_cn: "内静".to_string(),
+            value: None,
+            name_score: 0.85,
+            value_confidence: 0.0,
+            layout: BuffSlotLayout::default_at(0, 0),
+        });
+        assert!(!iq_only.is_high_confidence());
+        assert!(iq_only.has_complete_identities());
+        let obs_iq_only = SynthesisObservation {
+            observed_buffs: Some(iq_only),
+            ..obs_normal
+        };
+        assert!(
+            detect_settled_state_divergence(&s9, &obs_iq_only, &obs_iq_only).is_some(),
+            "detect_settled_state_divergence must detect heart_and_soul_active true -> false via has_complete_identities()"
+        );
+        assert!(
+            has_same_step_panel_change(&s9, &obs_iq_only),
+            "has_same_step_panel_change must detect heart_and_soul_active true -> false via has_complete_identities()"
+        );
     }
 }

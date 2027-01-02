@@ -23,8 +23,8 @@ pub const BUFF_GRID_ROWS: usize = 4;
 const PANEL_X0: f32 = 0.016;
 const PANEL_X1: f32 = 0.984;
 // Stay strictly below the Synthesis2 top bevel/divider (y ≈ 190..197 -> 0.501..0.520)
-// so colored/light/classic theme bevels never merge into Buff Row 0 (ROW_Y0 = 0.525).
-const PANEL_Y0: f32 = 0.521;
+// with ~3.5px safety margin so arched bevel wings never leak into Buff Row 0 (ROW_Y0 = 0.525).
+const PANEL_Y0: f32 = 0.524;
 const PANEL_Y1: f32 = 0.842;
 
 const COL_X0: f32 = 0.020;
@@ -363,9 +363,28 @@ impl ObservedCraftingBuffs {
             && self.slots.is_empty()
     }
 
-    /// 是否达到可直接覆写全量追踪器 Buff 的高置信度要求（无未识别占位槽且综合置信度 >= 0.58）
+    /// 是否达到可直接覆写全量追踪器 Buff 的高置信度要求（无未识别占位槽、所有槽位数值完整且综合置信度 >= 0.58）
     pub fn is_high_confidence(&self) -> bool {
-        self.unrecognized_slots == 0 && self.confidence >= 0.58
+        self.unrecognized_slots == 0
+            && self.confidence >= 0.58
+            && self.slots.iter().all(|s| {
+                s.kind.is_boolean_buff()
+                    || s.value.is_some()
+                    || (s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.72)
+            })
+    }
+
+    /// 面板所有非空槽位的 Buff 身份是否均已高置信识别（`unrecognized_slots == 0` 且所有已识别槽位
+    /// `name_score >= 0.55`；空面板则要求 `confidence >= 0.58`）。
+    /// 当此条件成立时，即便部分数值型槽位（如「内静」）本帧暂缺角标数字，未出现在面板上的布尔 Buff
+    /// 也物理上确定不存在。
+    pub fn has_complete_identities(&self) -> bool {
+        self.unrecognized_slots == 0
+            && if self.slots.is_empty() {
+                self.confidence >= 0.58
+            } else {
+                self.slots.iter().all(|s| s.name_score >= 0.55)
+            }
     }
 
     /// 返回指定 Buff 槽自身的单槽识别置信度（`name_score * 0.65 + value_confidence * 0.35`），
@@ -428,8 +447,6 @@ impl ObservedCraftingBuffs {
             CraftingBuffKind::InnerQuiet => {
                 if let Some(v) = slot.value {
                     self.inner_quiet = v.min(10);
-                } else if self.inner_quiet == 0 {
-                    self.inner_quiet = 1;
                 }
             }
             CraftingBuffKind::MuscleMemory => {
@@ -480,10 +497,16 @@ impl ObservedCraftingBuffs {
                 self.expedience = true;
             }
             CraftingBuffKind::CosmicSteadyHand => {
-                self.cosmic_steady_hand = slot.value.unwrap_or(1).max(1);
+                if let Some(v) = slot.value {
+                    self.cosmic_steady_hand = v.max(1);
+                }
             }
             CraftingBuffKind::MaterialMiracle => {
-                self.material_miracle = slot.value.unwrap_or(1).clamp(1, 45);
+                if let Some(v) = slot.value {
+                    self.material_miracle = v.clamp(1, 45);
+                } else if slot.name_score >= 0.72 && self.material_miracle == 0 {
+                    self.material_miracle = 1;
+                }
             }
         }
         self.slots.push(slot);
@@ -672,12 +695,15 @@ impl SynthesisBuffReader {
                     polarity,
                     iq_icon_stack,
                 );
-                if !value_ok {
-                    out.unrecognized_slots = out.unrecognized_slots.saturating_add(1);
-                    continue;
-                }
+                // 槽位身份已由 `classify_buff_slot_joint` 识别，仅数值读取失败时不累加 `unrecognized_slots`：
+                // 保留 `value: None` 以维持面板身份完整性（供布尔 Buff 对称清除），同时不在 `apply_slot` 覆写数值。
+                let (recorded_value, recorded_val_conf) = if value_ok {
+                    (value, val_conf)
+                } else {
+                    (None, 0.0)
+                };
 
-                let slot_conf = (name_score * 0.65 + val_conf * 0.35).clamp(0.0, 1.0);
+                let slot_conf = (name_score * 0.65 + recorded_val_conf * 0.35).clamp(0.0, 1.0);
                 slot_conf_sum += slot_conf;
                 slot_conf_cnt += 1.0;
 
@@ -686,9 +712,9 @@ impl SynthesisBuffReader {
                     col: col as u8,
                     kind,
                     label_cn: kind.label_cn().to_string(),
-                    value,
+                    value: recorded_value,
                     name_score,
-                    value_confidence: val_conf,
+                    value_confidence: recorded_val_conf,
                     layout,
                 });
             }
@@ -891,11 +917,13 @@ fn detect_active_row_ys_from_diff(
 
     let col_line_thr = (ds_h * 80) / 100;
     // Also reject full-width horizontal bevel/border lines (> 72% of panel width continuously active)
+    // and thin top-edge arched bevel wings (r <= 1 spanning > 45% of panel width with sharp drop below).
     let row_bevel_thr = ((ds_w * 72) / 100) as u32;
+    let top_wing_thr = ((ds_w * 45) / 100) as u32;
     let ds_step = diff.ds_step.max(1);
     let rows_len = ds_h * ds_step;
-    let mut row_active = vec![0u32; rows_len];
-    for r in 0..ds_h {
+    let mut raw_ds_counts = vec![0u32; ds_h];
+    for (r, count) in raw_ds_counts.iter_mut().enumerate() {
         let row_slice = &diff.diff_map[r * ds_w..(r + 1) * ds_w];
         let mut cnt = 0u32;
         for (&val, &hits) in row_slice.iter().zip(col_hits.iter()) {
@@ -903,7 +931,18 @@ fn detect_active_row_ys_from_diff(
                 cnt += 1;
             }
         }
-        let filtered_cnt = if cnt > row_bevel_thr { 0 } else { cnt };
+        *count = cnt;
+    }
+    let mut row_active = vec![0u32; rows_len];
+    for r in 0..ds_h {
+        let cnt = raw_ds_counts[r];
+        let is_top_bevel_wing =
+            r <= 1 && cnt > top_wing_thr && r + 2 < ds_h && raw_ds_counts[r + 2] * 2 < cnt;
+        let filtered_cnt = if cnt > row_bevel_thr || is_top_bevel_wing {
+            0
+        } else {
+            cnt
+        };
         let dy0 = r * ds_step;
         for k in 0..ds_step {
             if dy0 + k < rows_len {
@@ -1902,5 +1941,41 @@ mod tests {
             None
         );
         assert_eq!(buffs.confident_slots().count(), 1);
+    }
+
+    #[test]
+    fn has_complete_identities_allows_missing_numeric_value_without_overwriting_zero() {
+        assert!(!ObservedCraftingBuffs::default().has_complete_identities());
+        assert!(ObservedCraftingBuffs::confirmed_empty().has_complete_identities());
+
+        let mut buffs = ObservedCraftingBuffs {
+            unrecognized_slots: 0,
+            confidence: 0.55,
+            ..Default::default()
+        };
+        buffs.apply_slot(ObservedBuffSlot {
+            row: 0,
+            col: 0,
+            kind: CraftingBuffKind::InnerQuiet,
+            label_cn: "内静".to_string(),
+            value: None,
+            name_score: 0.85,
+            value_confidence: 0.0,
+            layout: BuffSlotLayout::default_at(0, 0),
+        });
+
+        assert_eq!(
+            buffs.inner_quiet, 0,
+            "missing numeric value must not fabricate inner_quiet = 1"
+        );
+        assert!(
+            !buffs.is_high_confidence(),
+            "missing numeric value must keep full-overwrite is_high_confidence() false"
+        );
+        assert!(
+            buffs.has_complete_identities(),
+            "all slot identities are known so absent boolean buffs are guaranteed false"
+        );
+        assert!(!buffs.heart_and_soul_active);
     }
 }

@@ -777,10 +777,10 @@ pub fn detect_duty_action_charges_for_candidates(
     };
 
     // 实机 CN 7.55 DX11 `_ActionContents` 左格右下角 `x/y` 角标底沿延伸至 `y ≈ 0.98`
-    // （旧主框止于 `0.93` 会截断 `2` 的底横导致 `2/2` 误读为 `7/2`），优先使用完整覆盖到底沿的窗口。
+    // （旧主框止于 `0.93` 会截断 `2` 的底横导致 `2/2` 误读为 `7/2`），优先使用完整覆盖到底沿与底/右描边的窗口。
     let badge_windows: &[(f32, f32, f32, f32)] = &[
-        (0.42, 0.68, 0.56, 0.32), // 主框 [0.42..0.98, 0.68..1.00]
-        (0.42, 0.65, 0.55, 0.33), // 略靠上兜底 [0.42..0.97, 0.65..0.98]
+        (0.42, 0.68, 0.58, 0.34), // 主框 [0.42..1.00, 0.68..1.02]（保留底/右暗描边）
+        (0.36, 0.65, 0.64, 0.35), // 略靠左/上兜底 [0.36..1.00, 0.65..1.00]（兼容低缩放与 ±2px 投影微偏）
     ];
     let mut best_ocr: Option<(u8, u8, f32)> = None;
     for &(xf, yf, wf, hf) in badge_windows {
@@ -792,8 +792,11 @@ pub fn detect_duty_action_charges_for_candidates(
             continue;
         }
         let crop = image::imageops::crop_imm(frame, cx, cy, cw, ch).to_image();
-        let try_read = |mode: DigitReadMode, family: DigitFontFamily| -> Option<(u8, u8, f32)> {
-            let res = read_fraction_with_family(&crop, mode, family)?;
+        let try_read = |img: &RgbaImage,
+                        mode: DigitReadMode,
+                        family: DigitFontFamily|
+         -> Option<(u8, u8, f32)> {
+            let res = read_fraction_with_family(img, mode, family)?;
             if res.confidence < 0.62 {
                 return None;
             }
@@ -829,15 +832,25 @@ pub fn detect_duty_action_charges_for_candidates(
             None
         };
 
-        // 先走常规字族单通道热路径（~0.08ms），未命中时再回退 `Auto`（兼容无 CJK 字体 SDF 与压缩字形）
-        let cand = try_read(DigitReadMode::HudOverlay, DigitFontFamily::Regular)
-            .or_else(|| try_read(DigitReadMode::HudOverlay, DigitFontFamily::Auto))
+        // 先走常规字族单通道热路径（~0.08ms），未命中时依次回退：
+        // 1) `HudOverlay + Auto`（兼容无 CJK 字体 SDF 与压缩字形）；
+        // 2) 白字黑描边相对峰值提取（挽救 1.0×~1.25× 抗锯齿发暗细笔画 `1`/`/`、半透 HUD 与亮色底纹图标）；
+        // 3) 暗底或置暗图标的 L1 LightOnDark 面板提取。
+        let cand = try_read(&crop, DigitReadMode::HudOverlay, DigitFontFamily::Regular)
+            .or_else(|| try_read(&crop, DigitReadMode::HudOverlay, DigitFontFamily::Auto))
+            .or_else(|| {
+                extract_duty_outlined_badge_image(&crop).and_then(|outlined| {
+                    let light_on_dark = DigitReadMode::Panel(TextPolarity::LightOnDark);
+                    try_read(&outlined, light_on_dark, DigitFontFamily::Regular)
+                        .or_else(|| try_read(&outlined, light_on_dark, DigitFontFamily::Auto))
+                })
+            })
             .or_else(|| {
                 // 仅在置暗或暗底图标上回退 L1 LightOnDark 面板提取，避免亮色背景误触发
                 if is_disabled || icon_stats.mean_v < 0.48 {
                     let light_on_dark = DigitReadMode::Panel(TextPolarity::LightOnDark);
-                    try_read(light_on_dark, DigitFontFamily::Regular)
-                        .or_else(|| try_read(light_on_dark, DigitFontFamily::Auto))
+                    try_read(&crop, light_on_dark, DigitFontFamily::Regular)
+                        .or_else(|| try_read(&crop, light_on_dark, DigitFontFamily::Auto))
                 } else {
                     None
                 }
@@ -900,6 +913,102 @@ pub fn detect_duty_action_charges_for_candidates(
         icon_kind_confidence,
         availability.state,
     )
+}
+
+/// 为 `_ActionContents` 右下角白字黑描边 `x/y` 充能角标提取连续灰度的暗底前景图：
+/// 相比通用 `HudOverlay`（`peak_white >= 188` 且 `luma_floor = (peak_white - 29).max(178)`），
+/// 采用相对峰值自适应阈值（保留 1.0×~1.25× 缩放下抗锯齿发暗的细笔画 `1`/`/` 及半透 HUD），
+/// 并要求像素周围紧致 `r = 2..3px` 内存在暗描边/暗底对比，避免亮色底纹图标或浅色主题背景误触发。
+fn extract_duty_outlined_badge_image(crop: &RgbaImage) -> Option<RgbaImage> {
+    let (w_u, h_u) = crop.dimensions();
+    let w = w_u as usize;
+    let h = h_u as usize;
+    if w < 10 || h < 8 {
+        return None;
+    }
+
+    let mut luma = vec![0.0f32; w * h];
+    let mut chroma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let p = crop.get_pixel(x as u32, y as u32);
+            let idx = y * w + x;
+            luma[idx] = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+            chroma[idx] = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+        }
+    }
+
+    let rad = ((h as f32 * 0.14).round() as i32).clamp(2, 3);
+    let min_in_dir = |x: usize, y: usize, dx: i32, dy: i32| -> f32 {
+        let mut m = 255.0f32;
+        for s in 1..=rad {
+            let nx = x as i32 + dx * s;
+            let ny = y as i32 + dy * s;
+            if nx < 0 || nx >= w as i32 || ny < 0 || ny >= h as i32 {
+                break;
+            }
+            let v = luma[ny as usize * w + nx as usize];
+            if v < m {
+                m = v;
+            }
+        }
+        m
+    };
+
+    let mut outlined_lumas = Vec::new();
+    let mut has_outline = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if chroma[idx] > 58 || luma[idx] < 95.0 {
+                continue;
+            }
+            let l = luma[idx];
+            let ml = min_in_dir(x, y, -1, 0);
+            let mr = min_in_dir(x, y, 1, 0);
+            let mu = min_in_dir(x, y, 0, -1);
+            let md = min_in_dir(x, y, 0, 1);
+            let min_nb = ml.min(mr).min(mu).min(md);
+            let ridge = (l - ml).min(l - mr).max((l - mu).min(l - md));
+            if min_nb <= 108.0 && (l - min_nb >= 32.0 || ridge >= 18.0) {
+                has_outline[idx] = true;
+                outlined_lumas.push(l);
+            }
+        }
+    }
+    if outlined_lumas.len() < 8 {
+        return None;
+    }
+
+    let p95_idx = (outlined_lumas.len() * 95) / 100;
+    let peak = *outlined_lumas
+        .select_nth_unstable_by(p95_idx, f32::total_cmp)
+        .1;
+    if peak < 125.0 {
+        return None;
+    }
+
+    let floor = (peak * 0.44).clamp(78.0, 118.0);
+    let denom = (peak - floor).max(20.0);
+    let mut out = RgbaImage::from_pixel(w_u, h_u, image::Rgba([22, 22, 24, 255]));
+    let mut fg_cnt = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !has_outline[idx] {
+                continue;
+            }
+            let l = luma[idx];
+            if l <= floor {
+                continue;
+            }
+            let t = ((l - floor) / denom).clamp(0.0, 1.0);
+            let v = (22.0 + 230.0 * t).round().clamp(22.0, 252.0) as u8;
+            out.put_pixel(x as u32, y as u32, image::Rgba([v, v, v, 255]));
+            fg_cnt += 1;
+        }
+    }
+    (fg_cnt >= 8).then_some(out)
 }
 
 /// 单个制作技能的外部执行通道

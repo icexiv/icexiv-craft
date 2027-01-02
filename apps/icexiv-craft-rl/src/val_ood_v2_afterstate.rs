@@ -223,6 +223,7 @@ fn eval_single_case(
             enable_dag_tt: cfg.enable_dag_tt,
             enable_cond_duel: cfg.enable_cond_duel,
             enable_neyman_voi: cfg.enable_neyman_voi,
+            enable_jit_hs: true,
             hybrid_root_noise_eps: 0.0,
             hybrid_root_noise_seed: 0,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),

@@ -26,11 +26,15 @@ pub mod solver;
 pub use afterstate_search::{
     AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
     AfterstateSolver, BROKEN_TERMINAL_PENALTY_SECONDS, DEFAULT_SEARCH_MAX_STEPS,
-    HARD_THRESHOLD_COMPLETION_EPS, HybridRootActionStats, ValuePair, eval_action_1ply,
-    eval_action_1ply_with_max_steps, eval_action_2ply_with_max_steps, eval_afterstate_nnue,
-    eval_state_1ply_best, eval_state_1ply_best_with_max_steps, filter_legal_actions_into,
-    hard_threshold_required_quality, has_safe_durability_recovery, is_dominated_rl_action,
-    is_instant_break, is_rng_lethal_gamble, is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
+    HARD_THRESHOLD_COMPLETION_EPS, HybridRootActionStats, JitHsFollowupConstraint, ValuePair,
+    allows_material_miracle_pre_hs, eval_action_1ply, eval_action_1ply_with_jit_hs,
+    eval_action_1ply_with_max_steps, eval_action_2ply_with_jit_hs, eval_action_2ply_with_max_steps,
+    eval_afterstate_nnue, eval_state_1ply_best, eval_state_1ply_best_with_jit_hs,
+    eval_state_1ply_best_with_max_steps, filter_legal_actions_into,
+    filter_legal_actions_with_hs_constraint_into, hard_threshold_required_quality,
+    has_safe_durability_recovery, is_dominated_rl_action, is_dominated_rl_action_with_jit_hs,
+    is_heart_and_soul_consumer_action, is_instant_break, is_rng_lethal_gamble,
+    is_under_req_q_early_finish, is_unsafe_low_dur_gamble,
 };
 pub use afterstate_v2::{
     AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,

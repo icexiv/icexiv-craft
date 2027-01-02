@@ -2995,3 +2995,190 @@ fn tracker_retroactively_self_heals_ambiguous_innovation_vs_veneration_on_next_d
         "backtracked Innovation must NOT falsely consume quick_innovation_available via folded fallback"
     );
 }
+
+#[test]
+fn complete_identities_with_missing_inner_quiet_value_clears_sticky_heart_and_soul_and_preserves_iq()
+ {
+    let mut prof = owner_wvr_profile();
+    prof.cp = 664;
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+
+    // Helper: buff panel with only InnerQuiet identity known (name_score=0.85) but unreadable stack digit (value=None)
+    let make_iq_identity_only_buffs = || {
+        let mut ob = ObservedCraftingBuffs {
+            unrecognized_slots: 0,
+            confidence: 0.55,
+            ..Default::default()
+        };
+        ob.apply_slot(ObservedBuffSlot {
+            row: 0,
+            col: 0,
+            kind: CraftingBuffKind::InnerQuiet,
+            label_cn: "内静".to_string(),
+            value: None,
+            name_score: 0.85,
+            value_confidence: 0.0,
+            layout: BuffSlotLayout::default_at(0, 0),
+        });
+        assert!(!ob.is_high_confidence());
+        assert!(ob.has_complete_identities());
+        ob
+    };
+
+    // Case 1: #9 -> #10 TricksOfTheTrade on Normal orb with lagged CP (496) and IQ-only (value=None) buff panel
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+    let mut s9 = ExpertState::initial(&spec);
+    s9.step = 9;
+    s9.progress = 3200;
+    s9.quality = 1276;
+    s9.durability = 55;
+    s9.cp = 496;
+    s9.condition = CraftCondition::Normal;
+    s9.buffs.inner_quiet = 3;
+    s9.buffs.heart_and_soul_active = true;
+    s9.buffs.heart_and_soul_available = false;
+    tracker.sync_from_snapshot(spec.clone(), s9, Vec::new(), true, None);
+
+    let obs_s10_lagged_cp = SynthesisObservation {
+        window_open: true,
+        step: Some(10),
+        durability: Some(ValuePair::new(55, u32::from(spec.max_durability))),
+        progress: Some(ValuePair::new(3200, spec.max_progress)),
+        quality: Some(ValuePair::new(1276, spec.max_quality)),
+        cp: Some(ValuePair::new(496, u32::from(spec.max_cp))),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(make_iq_identity_only_buffs()),
+        confidence: 0.95,
+    };
+    assert!(tracker.ingest_observation(&obs_s10_lagged_cp));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TricksOfTheTrade),
+        "TricksOfTheTrade must be matched via HeartAndSoul disappearance even when CP lags 1 frame"
+    );
+    assert!(
+        !tracker.state().buffs.heart_and_soul_active,
+        "heart_and_soul_active must be cleared after TricksOfTheTrade"
+    );
+    assert_eq!(
+        tracker.state().buffs.inner_quiet,
+        3,
+        "missing InnerQuiet digit must preserve tracked inner_quiet=3"
+    );
+
+    // Case 2: Same-step settled frame with sticky heart_and_soul_active=true and IQ-only (value=None) panel
+    let mut tracker2 = ExpertStateTracker::new(spec.clone());
+    let mut s10_sticky = s9;
+    s10_sticky.step = 10;
+    tracker2.sync_from_snapshot(spec.clone(), s10_sticky, Vec::new(), true, None);
+    assert!(tracker2.ingest_observation(&obs_s10_lagged_cp));
+    assert!(
+        !tracker2.state().buffs.heart_and_soul_active,
+        "has_complete_identities() must clear sticky heart_and_soul_active even when !is_high_confidence()"
+    );
+    assert_eq!(
+        tracker2.state().buffs.inner_quiet,
+        3,
+        "same-step identity-only sync must preserve inner_quiet=3"
+    );
+}
+
+#[test]
+fn tricks_of_the_trade_delayed_cp_rollback_from_fallback_clears_heart_and_soul() {
+    let mut prof = owner_wvr_profile();
+    prof.cp = 664;
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+
+    // Case 1: TrainedPerfection & StellarSteadyHand unavailable, CP lags/glitches -> fallback_advance_ticks(1),
+    // then same-step +20 CP arrival rolls back fallback and matches TricksOfTheTrade + clears heart_and_soul_active.
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+    let mut s9 = ExpertState::initial(&spec);
+    s9.step = 9;
+    s9.progress = 3200;
+    s9.quality = 1276;
+    s9.durability = 55;
+    s9.cp = 496;
+    s9.condition = CraftCondition::Normal;
+    s9.buffs.inner_quiet = 3;
+    s9.buffs.heart_and_soul_active = true;
+    s9.buffs.heart_and_soul_available = false;
+    s9.buffs.trained_perfection_available = false;
+    s9.steady_hand_charges = 0;
+    tracker.sync_from_snapshot(spec.clone(), s9, Vec::new(), true, None);
+
+    // Frame 1 (#9 -> #10): P/Q/D unchanged, CP=495 (1pt OCR jitter pushes RapidSynthesis(fail) > 140 -> pure fallback)
+    let obs_s10_fallback = SynthesisObservation {
+        window_open: true,
+        step: Some(10),
+        durability: Some(ValuePair::new(55, u32::from(spec.max_durability))),
+        progress: Some(ValuePair::new(3200, spec.max_progress)),
+        quality: Some(ValuePair::new(1276, spec.max_quality)),
+        cp: Some(ValuePair::new(495, u32::from(spec.max_cp))),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.95,
+    };
+    assert!(tracker.ingest_observation(&obs_s10_fallback));
+    assert_eq!(tracker.state().step, 10);
+    assert!(tracker.last_transition_action().is_none());
+    assert!(tracker.state().buffs.heart_and_soul_active);
+
+    // Frame 2 (same step #10): CP HUD catches up -> 516 (+20) -> rollback & rematch TricksOfTheTrade!
+    let obs_s10_cp_settled = SynthesisObservation {
+        cp: Some(ValuePair::new(516, u32::from(spec.max_cp))),
+        ..obs_s10_fallback.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_s10_cp_settled));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TricksOfTheTrade),
+        "delayed +20 CP settlement must roll back fallback and match TricksOfTheTrade"
+    );
+    assert_eq!(tracker.state().cp, 516);
+    assert!(
+        !tracker.state().buffs.heart_and_soul_active,
+        "rolled-back TricksOfTheTrade must clear heart_and_soul_active"
+    );
+    assert_eq!(tracker.state().buffs.inner_quiet, 3);
+
+    // Case 2: Exact lagged CP=496 with TrainedPerfection unavailable (high-residual RapidSynthesis(fail) guess)
+    // still rolls back cleanly when CP settles to 516!
+    let mut tracker_hi_res = ExpertStateTracker::new(spec.clone());
+    tracker_hi_res.sync_from_snapshot(spec.clone(), s9, Vec::new(), true, None);
+    let obs_s10_lag = SynthesisObservation {
+        cp: Some(ValuePair::new(496, u32::from(spec.max_cp))),
+        ..obs_s10_fallback
+    };
+    assert!(tracker_hi_res.ingest_observation(&obs_s10_lag));
+    assert!(tracker_hi_res.ingest_observation(&obs_s10_cp_settled));
+    assert_eq!(
+        tracker_hi_res.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TricksOfTheTrade)
+    );
+    assert!(!tracker_hi_res.state().buffs.heart_and_soul_active);
+
+    // Case 3: TrainedPerfection still available -> Frame 1 speculatively guesses TrainedPerfection,
+    // Frame 2 (+20 CP) rolls back TrainedPerfection (restoring available=true) and matches TricksOfTheTrade!
+    let mut tracker2 = ExpertStateTracker::new(spec.clone());
+    let mut s9_tp = s9;
+    s9_tp.buffs.trained_perfection_available = true;
+    tracker2.sync_from_snapshot(spec.clone(), s9_tp, Vec::new(), true, None);
+
+    assert!(tracker2.ingest_observation(&obs_s10_lag));
+    assert_eq!(
+        tracker2.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TrainedPerfection)
+    );
+    assert!(tracker2.ingest_observation(&obs_s10_cp_settled));
+    assert_eq!(
+        tracker2.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TricksOfTheTrade)
+    );
+    assert!(!tracker2.state().buffs.heart_and_soul_active);
+    assert!(!tracker2.state().buffs.trained_perfection_active);
+    assert!(tracker2.state().buffs.trained_perfection_available);
+}

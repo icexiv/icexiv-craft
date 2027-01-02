@@ -30,11 +30,12 @@ pub mod windows;
 
 pub use pipeline::{
     CapturePipeline, FramePostProcessor, MacosClientCropResult, OverlayCoordinator,
-    OverlayCoordinatorCore, OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState,
-    Win32VisibilityAction, compute_client_crop, is_browser_window, is_imgui_auxiliary_window,
-    is_windows_target_overlay_foreground, matches_window_selector, resolve_macos_client_crop,
-    resolve_windows_client_crop, score_window_candidate, select_best_window,
-    should_skip_window_pid, snapshot_matches_selector,
+    OverlayCoordinatorCore, OverlayCoordinatorInput, OverlayEventWatcher,
+    WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD, WgcStaleFrameDecision, Win32OverlayPresentHealth,
+    Win32OverlayZOrderState, Win32VisibilityAction, compute_client_crop, evaluate_wgc_stale_frame,
+    is_browser_window, is_imgui_auxiliary_window, is_windows_target_overlay_foreground,
+    matches_window_selector, resolve_macos_client_crop, resolve_windows_client_crop,
+    score_window_candidate, select_best_window, should_skip_window_pid, snapshot_matches_selector,
 };
 pub use primitives::{
     ClientSizeHint, CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus,

@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::pipeline::{Win32OverlayZOrderState, Win32VisibilityAction};
+use crate::pipeline::{Win32OverlayPresentHealth, Win32OverlayZOrderState, Win32VisibilityAction};
 use crate::primitives::{OverlaySurface, OverlaySurfaceStatus};
 use crate::{PlatformError, TargetWindowGeometry};
 
@@ -149,6 +149,7 @@ pub struct WindowsOverlaySurface {
     hwnd_raw: isize,
     backing: LayeredDibBacking,
     zorder: Win32OverlayZOrderState,
+    present_health: Win32OverlayPresentHealth,
     has_presented: bool,
     last_error: Option<String>,
 }
@@ -218,10 +219,16 @@ impl WindowsOverlaySurface {
                 hwnd_raw: hwnd.0 as isize,
                 backing: LayeredDibBacking::default(),
                 zorder: Win32OverlayZOrderState::new(),
+                present_health: Win32OverlayPresentHealth::default(),
                 has_presented: false,
                 last_error: None,
             })
         }
+    }
+
+    fn record_present_error(&mut self, msg: String) -> bool {
+        self.last_error = Some(msg);
+        self.present_health.record_failure()
     }
 
     fn hwnd(&self) -> Option<HWND> {
@@ -297,14 +304,32 @@ impl WindowsOverlaySurface {
             return Ok(());
         }
 
-        let (hdc_mem, hbm, bits_ptr, resized) = self.backing.ensure_size(w, h)?;
-        let need_full = force_full || resized || !self.has_presented;
+        let (hdc_mem, hbm, bits_ptr, resized) = match self.backing.ensure_size(w, h) {
+            Ok(v) => v,
+            Err(err) => {
+                let needs_recreate = self.record_present_error(err.to_string());
+                tracing::warn!(
+                    error = %err,
+                    width = w,
+                    height = h,
+                    consecutive_failures = self.present_health.consecutive_failures(),
+                    needs_recreate,
+                    "win32 overlay backing DIB allocation failed"
+                );
+                return Err(err);
+            }
+        };
+        let need_full = force_full
+            || resized
+            || !self.has_presented
+            || self.present_health.should_force_full_commit();
         let clamped_damage = if need_full {
             None
         } else {
             match damage.and_then(|r| r.clamp(w, h)) {
                 None => {
                     // Unchanged transparent frame after an existing full commit: skip DWM upload.
+                    self.present_health.record_success();
                     let post_action = self.zorder.on_post_present(w, h);
                     self.apply_zorder_action(hwnd, post_action, true);
                     self.last_error = None;
@@ -378,6 +403,7 @@ impl WindowsOverlaySurface {
             SelectObject(hdc_mem, old);
             if let Err(e) = res {
                 let msg = format!("UpdateLayeredWindow 失败: {e}");
+                let needs_recreate = self.record_present_error(msg.clone());
                 tracing::warn!(
                     error = %e,
                     width = w,
@@ -385,13 +411,15 @@ impl WindowsOverlaySurface {
                     x = dst_origin.x,
                     y = dst_origin.y,
                     incremental = clamped_damage.is_some(),
+                    consecutive_failures = self.present_health.consecutive_failures(),
+                    needs_recreate,
                     "win32 overlay UpdateLayeredWindow failed"
                 );
-                self.last_error = Some(msg.clone());
                 return Err(PlatformError::OverlayUnavailable(msg));
             }
         }
         self.has_presented = true;
+        self.present_health.record_success();
         let post_action = self.zorder.on_post_present(w, h);
         self.apply_zorder_action(hwnd, post_action, true);
         self.last_error = None;
@@ -465,14 +493,17 @@ impl OverlaySurface for WindowsOverlaySurface {
             self.hwnd_raw = 0;
         }
         self.zorder.reset();
+        self.present_health.reset();
         self.has_presented = false;
+        self.last_error = None;
     }
 
     fn status(&self) -> OverlaySurfaceStatus {
+        let connected = self.hwnd_raw != 0 && !self.present_health.needs_recreate();
         OverlaySurfaceStatus {
-            connected: self.hwnd_raw != 0,
-            surface_active: self.hwnd_raw != 0 && self.zorder.is_visible(),
-            visible: self.zorder.is_visible(),
+            connected,
+            surface_active: connected && self.zorder.is_visible(),
+            visible: connected && self.zorder.is_visible(),
             bound_output: None,
             canvas_size: self
                 .zorder

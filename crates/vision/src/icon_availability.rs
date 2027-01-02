@@ -15,12 +15,14 @@ use crate::actions::resolve_hotbar_action;
 /// 避免透出的 3D 场景底色造成误判。
 pub const MIN_OPAQUE_ALPHA_FOR_COLD_START: u8 = 220;
 
-/// 面向热键栏一次性/限次可用性视觉检测的目标技能集合（3 专家技 + Lv.100 通用技「工匠的绝技」）
-pub const SPECIALIST_AVAILABILITY_ACTIONS: [ExpertAction; 4] = [
+/// 面向热键栏一次性/限次/条件限定可用性视觉检测的目标技能集合
+/// （3 专家技 + Lv.100 通用技「工匠的绝技」 + 0 蓝条件限定技「秘诀」）
+pub const SPECIALIST_AVAILABILITY_ACTIONS: [ExpertAction; 5] = [
     ExpertAction::CarefulObservation,
     ExpertAction::HeartAndSoul,
     ExpertAction::QuickInnovation,
     ExpertAction::TrainedPerfection,
+    ExpertAction::TricksOfTheTrade,
 ];
 
 /// 图标内部干净采样区定义（归一化至槽位外框 `0.0..=1.0`），用于扣除边框、左上快捷键文字、
@@ -453,6 +455,7 @@ const RUNTIME_SPECIALIST_ICON_IDS: &[(ExpertAction, u32)] = &[
     (ExpertAction::HeartAndSoul, 1996),
     (ExpertAction::TrainedPerfection, 1998),
     (ExpertAction::QuickInnovation, 1999),
+    (ExpertAction::TricksOfTheTrade, 1990),
 ];
 
 const RUNTIME_JOB_INVARIANT_HOTBAR_ICON_IDS: &[(ExpertAction, u32)] = &[
@@ -1118,13 +1121,19 @@ impl SpecialistActionAvailability {
     }
 }
 
-/// 热键栏可用性联合观测结果（设计变动 / 专心致志 / 快速改革 / 工匠的绝技）
+fn default_tricks_of_the_trade_availability() -> SpecialistActionAvailability {
+    SpecialistActionAvailability::empty(ExpertAction::TricksOfTheTrade)
+}
+
+/// 热键栏可用性联合观测结果（设计变动 / 专心致志 / 快速改革 / 工匠的绝技 / 秘诀）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HotbarSpecialistReading {
     pub careful_observation: SpecialistActionAvailability,
     pub heart_and_soul: SpecialistActionAvailability,
     pub quick_innovation: SpecialistActionAvailability,
     pub trained_perfection: SpecialistActionAvailability,
+    #[serde(default = "default_tricks_of_the_trade_availability")]
+    pub tricks_of_the_trade: SpecialistActionAvailability,
     /// 是否因当前处于制作 GCD 全栏压暗期而抑制了可用性判定
     pub gcd_suppressed: bool,
     pub elapsed_ms: f32,
@@ -1137,6 +1146,7 @@ impl HotbarSpecialistReading {
             ExpertAction::HeartAndSoul => Some(&self.heart_and_soul),
             ExpertAction::QuickInnovation => Some(&self.quick_innovation),
             ExpertAction::TrainedPerfection => Some(&self.trained_perfection),
+            ExpertAction::TricksOfTheTrade => Some(&self.tricks_of_the_trade),
             _ => None,
         }
     }
@@ -1346,13 +1356,18 @@ impl HotbarSpecialistAvailabilityDetector {
                     ExpertAction::TrainedPerfection,
                     synthesis_window_rect,
                 ),
+                tricks_of_the_trade: self.empty_with_learned_counts(
+                    ExpertAction::TricksOfTheTrade,
+                    synthesis_window_rect,
+                ),
                 gcd_suppressed: true,
                 elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
             };
         }
 
         let cfg = self.config;
-        let mut per_action_samples: [(usize, usize, usize, Vec<IconAvailabilityAssessment>); 4] = [
+        let mut per_action_samples: [(usize, usize, usize, Vec<IconAvailabilityAssessment>); 5] = [
+            (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
@@ -1447,12 +1462,20 @@ impl HotbarSpecialistAvailabilityDetector {
             per_action_samples[3].2,
             &per_action_samples[3].3,
         );
+        let tricks_of_the_trade = aggregate_specialist_action(
+            ExpertAction::TricksOfTheTrade,
+            per_action_samples[4].0,
+            per_action_samples[4].1,
+            per_action_samples[4].2,
+            &per_action_samples[4].3,
+        );
 
         HotbarSpecialistReading {
             careful_observation,
             heart_and_soul,
             quick_innovation,
             trained_perfection,
+            tricks_of_the_trade,
             gcd_suppressed: false,
             elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
         }
@@ -1489,6 +1512,7 @@ fn specialist_action_index(action: ExpertAction) -> Option<usize> {
         ExpertAction::HeartAndSoul => Some(1),
         ExpertAction::QuickInnovation => Some(2),
         ExpertAction::TrainedPerfection => Some(3),
+        ExpertAction::TricksOfTheTrade => Some(4),
         _ => None,
     }
 }
@@ -2427,7 +2451,12 @@ mod tests {
             }
         };
 
-        for action in SPECIALIST_AVAILABILITY_ACTIONS {
+        for action in [
+            ExpertAction::CarefulObservation,
+            ExpertAction::HeartAndSoul,
+            ExpertAction::QuickInnovation,
+            ExpertAction::TrainedPerfection,
+        ] {
             let reference = shipped_icon_reference(action, IconSampleRegionKind::HotbarInner)
                 .expect("shipped ref");
 

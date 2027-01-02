@@ -37,7 +37,9 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{IInspectable, Interface};
 
 use crate::PlatformError;
-use crate::pipeline::resolve_windows_client_crop;
+use crate::pipeline::{
+    WgcStaleFrameDecision, evaluate_wgc_stale_frame, resolve_windows_client_crop,
+};
 use crate::primitives::{FrameSource, PixelFormat, RawFrame};
 use crate::windows::inspector::{
     parse_hwnd, query_client_rect_screen, query_extended_frame_bounds, query_window_rect,
@@ -48,6 +50,8 @@ const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const WGC_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const WGC_STEADY_FRAME_WAIT: Duration = Duration::from_millis(16);
 const WGC_WAIT_SLICE: Duration = Duration::from_millis(25);
+const WGC_RESIZE_STALE_TIMEOUT: Duration = Duration::from_secs(2);
+const WGC_FOREGROUND_STALE_TIMEOUT: Duration = Duration::from_secs(8);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 1. Primary: Windows.Graphics.Capture (WGC) + D3D11 staging texture
@@ -81,6 +85,14 @@ struct WgcLastFrameMeta {
     width: u32,
     height: u32,
     stride: u32,
+    client_size: (u32, u32),
+}
+
+enum WgcGrabError {
+    /// Unrecoverable on this tick (cancelled, minimized, invalid handle, first-frame timeout, permission denied).
+    Fatal(PlatformError),
+    /// Session appears wedged or GPU device was lost; `WgcFrameSource` should attempt one clean in-place reopen.
+    NeedsRebuild(PlatformError),
 }
 
 struct WgcSession {
@@ -98,6 +110,7 @@ struct WgcSession {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     cpu_buf: Vec<u8>,
     last_frame_meta: Option<WgcLastFrameMeta>,
+    last_new_frame_at: Instant,
 }
 
 // SAFETY: `WgcSession` is exclusively owned by a single capture thread at a time;
@@ -119,16 +132,24 @@ impl Drop for WgcSession {
 
 impl WgcSession {
     fn open(hwnd: HWND) -> Result<Self, PlatformError> {
-        let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
-        if !supported {
-            return Err(PlatformError::Unsupported(
-                "当前 Windows 版本不支持 Windows.Graphics.Capture".to_string(),
-            ));
+        unsafe {
+            // Initialize WinRT MTA before touching any WinRT factory (including `IsSupported()`).
+            // Ignore RPC_E_CHANGED_MODE / S_FALSE if COM/WinRT was already initialized on this thread.
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
 
-        unsafe {
-            // Ignore RPC_E_CHANGED_MODE if COM/WinRT was already initialized on this thread.
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        match GraphicsCaptureSession::IsSupported() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(PlatformError::Unsupported(
+                    "当前 Windows 版本不支持 Windows.Graphics.Capture".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(PlatformError::CaptureFailed(format!(
+                    "检测 Windows.Graphics.Capture 支持状态失败: {e}"
+                )));
+            }
         }
 
         let (device, context) = create_d3d11_device()?;
@@ -271,6 +292,7 @@ impl WgcSession {
             staging: None,
             cpu_buf: Vec::new(),
             last_frame_meta: None,
+            last_new_frame_at: Instant::now(),
         })
     }
 
@@ -278,7 +300,7 @@ impl WgcSession {
         &self,
         timeout: Duration,
         stop: Option<&AtomicBool>,
-    ) -> Result<Option<Direct3D11CaptureFrame>, PlatformError> {
+    ) -> Result<Option<Direct3D11CaptureFrame>, WgcGrabError> {
         let deadline = Instant::now() + timeout;
         let mut slot = self
             .shared
@@ -290,12 +312,14 @@ impl WgcSession {
                 return Ok(Some(frame));
             }
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
+                return Err(WgcGrabError::Fatal(PlatformError::CaptureFailed(
+                    "WGC 抓帧已取消".to_string(),
+                )));
             }
             if self.shared.closed.load(Ordering::Acquire) {
-                return Err(PlatformError::CaptureFailed(
+                return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
                     "WGC 捕获会话已关闭".to_string(),
-                ));
+                )));
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Ok(None);
@@ -373,22 +397,27 @@ impl WgcSession {
         )
     }
 
-    fn grab(&mut self, stop: Option<&AtomicBool>) -> Result<RawFrame, PlatformError> {
+    fn grab(&mut self, stop: Option<&AtomicBool>) -> Result<RawFrame, WgcGrabError> {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
-        }
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Err(PlatformError::CaptureFailed(
-                "WGC 捕获会话已关闭".to_string(),
-            ));
+            return Err(WgcGrabError::Fatal(PlatformError::CaptureFailed(
+                "WGC 抓帧已取消".to_string(),
+            )));
         }
         let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
-        let client_geo = query_client_rect_screen(hwnd)
-            .ok_or_else(|| PlatformError::CaptureFailed("目标窗口句柄已失效".to_string()))?;
+        let client_geo = query_client_rect_screen(hwnd).ok_or_else(|| {
+            WgcGrabError::Fatal(PlatformError::CaptureFailed(
+                "目标窗口句柄已失效".to_string(),
+            ))
+        })?;
         if !client_geo.visible || client_geo.width == 0 || client_geo.height == 0 {
-            return Err(PlatformError::CaptureFailed(
+            return Err(WgcGrabError::Fatal(PlatformError::CaptureFailed(
                 "目标窗口已最小化或不可见".to_string(),
-            ));
+            )));
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
+                "WGC 捕获会话已关闭".to_string(),
+            )));
         }
 
         let wait_timeout = if self.last_frame_meta.is_some() {
@@ -399,11 +428,34 @@ impl WgcSession {
 
         let maybe_frame = self.wait_for_latest_frame(wait_timeout, stop)?;
         let Some(frame) = maybe_frame else {
-            // Static/unchanged window while WGC session is still alive: reuse the last cached
-            // frame instead of returning CaptureFailed and tearing down WGC into PrintWindow.
+            // Static/unchanged window while WGC session is still alive: verify D3D11 device health
+            // and guard against silent `FrameArrived` stalls before reusing the cached frame.
             if let Some(meta) = self.last_frame_meta
                 && self.cpu_buf.len() == (meta.stride as usize).saturating_mul(meta.height as usize)
             {
+                if let Err(removed) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
+                        format!("WGC D3D11 设备已丢失，需重建会话: {removed}"),
+                    )));
+                }
+                let client_size_changed = (client_geo.width, client_geo.height) != meta.client_size;
+                let item_size_changed = self
+                    .item
+                    .Size()
+                    .ok()
+                    .is_some_and(|sz| sz.Width > 0 && sz.Height > 0 && sz != self.pool_size);
+                if let WgcStaleFrameDecision::RebuildSession(reason) = evaluate_wgc_stale_frame(
+                    self.last_new_frame_at.elapsed(),
+                    client_size_changed,
+                    item_size_changed,
+                    client_geo.is_foreground,
+                    WGC_RESIZE_STALE_TIMEOUT,
+                    WGC_FOREGROUND_STALE_TIMEOUT,
+                ) {
+                    return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
+                        reason.to_string(),
+                    )));
+                }
                 let client_crop =
                     Self::resolve_client_crop(hwnd, (meta.width, meta.height), client_geo);
                 return Ok(RawFrame {
@@ -416,33 +468,42 @@ impl WgcSession {
                     buffer_to_game_scale: 1.0,
                 });
             }
-            return Err(PlatformError::CaptureFailed(
+            return Err(WgcGrabError::Fatal(PlatformError::CaptureFailed(
                 "WGC 首帧等待超时（未收到窗口画面帧）".to_string(),
-            ));
+            )));
         };
 
         let content_size = frame.ContentSize().unwrap_or(self.pool_size);
         if content_size.Width > 0 && content_size.Height > 0 && content_size != self.pool_size {
-            let _ = self.frame_pool.Recreate(
+            if let Err(e) = self.frame_pool.Recreate(
                 &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 content_size,
-            );
+            ) {
+                let _ = frame.Close();
+                return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
+                    format!("WGC FramePool Recreate 失败: {e}"),
+                )));
+            }
             self.pool_size = content_size;
         }
 
-        let surface = frame
-            .Surface()
-            .map_err(|e| PlatformError::CaptureFailed(format!("读取 WGC Surface 失败: {e}")))?;
+        let surface = frame.Surface().map_err(|e| {
+            WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(format!(
+                "读取 WGC Surface 失败: {e}"
+            )))
+        })?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
-            PlatformError::CaptureFailed(format!("转换 IDirect3DDxgiInterfaceAccess 失败: {e}"))
+            WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(format!(
+                "转换 IDirect3DDxgiInterfaceAccess 失败: {e}"
+            )))
         })?;
         let src_tex: ID3D11Texture2D = unsafe {
             access.GetInterface().map_err(|e| {
-                PlatformError::CaptureFailed(format!(
+                WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(format!(
                     "从 WGC Surface 提取 ID3D11Texture2D 失败: {e}"
-                ))
+                )))
             })?
         };
 
@@ -457,7 +518,9 @@ impl WgcSession {
             .min(src_desc.Height)
             .max(1);
 
-        let staging = self.ensure_staging_texture(&src_desc)?;
+        let staging = self
+            .ensure_staging_texture(&src_desc)
+            .map_err(WgcGrabError::NeedsRebuild)?;
         let row_bytes = (width as usize) * 4;
         let needed = row_bytes.saturating_mul(height as usize);
         if self.cpu_buf.len() != needed {
@@ -473,8 +536,8 @@ impl WgcSession {
             {
                 let _ = frame.Close();
                 let removed = self.device.GetDeviceRemovedReason();
-                return Err(PlatformError::CaptureFailed(format!(
-                    "D3D11 staging texture Map 失败: {e} (device_reason={removed:?})"
+                return Err(WgcGrabError::NeedsRebuild(PlatformError::CaptureFailed(
+                    format!("D3D11 staging texture Map 失败: {e} (device_reason={removed:?})"),
                 )));
             }
 
@@ -493,10 +556,12 @@ impl WgcSession {
         let _ = frame.Close();
 
         let stride = width * 4;
+        self.last_new_frame_at = Instant::now();
         self.last_frame_meta = Some(WgcLastFrameMeta {
             width,
             height,
             stride,
+            client_size: (client_geo.width, client_geo.height),
         });
         let client_crop = Self::resolve_client_crop(hwnd, (width, height), client_geo);
 
@@ -544,6 +609,7 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Platform
 /// Primary Windows [`FrameSource`] based on `Windows.Graphics.Capture` + D3D11 staging texture.
 #[derive(Default)]
 pub struct WgcFrameSource {
+    hwnd_raw: Option<isize>,
     session: Option<WgcSession>,
     stop: Option<Arc<AtomicBool>>,
 }
@@ -551,6 +617,7 @@ pub struct WgcFrameSource {
 impl WgcFrameSource {
     pub fn new() -> Self {
         Self {
+            hwnd_raw: None,
             session: None,
             stop: None,
         }
@@ -570,20 +637,58 @@ impl FrameSource for WgcFrameSource {
         self.close();
         let hwnd = parse_hwnd(native_id)?;
         let session = WgcSession::open(hwnd)?;
+        self.hwnd_raw = Some(hwnd.0 as isize);
         self.session = Some(session);
         Ok(())
     }
 
     fn grab(&mut self) -> Result<RawFrame, PlatformError> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| PlatformError::WindowNotFound("WGC 尚未打开目标窗口".to_string()))?;
-        session.grab(self.stop.as_deref())
+        let Some(hwnd_raw) = self.hwnd_raw else {
+            return Err(PlatformError::WindowNotFound(
+                "WGC 尚未打开目标窗口".to_string(),
+            ));
+        };
+        let first_err = match self.session.as_mut() {
+            Some(session) => match session.grab(self.stop.as_deref()) {
+                Ok(frame) => return Ok(frame),
+                Err(WgcGrabError::Fatal(err)) => return Err(err),
+                Err(WgcGrabError::NeedsRebuild(err)) => err,
+            },
+            None => {
+                return Err(PlatformError::WindowNotFound(
+                    "WGC 尚未打开目标窗口".to_string(),
+                ));
+            }
+        };
+
+        if self
+            .stop
+            .as_deref()
+            .is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            self.session = None;
+            return Err(first_err);
+        }
+
+        tracing::warn!(
+            reason = %first_err,
+            "wgc session became unhealthy or stalled; rebuilding session in place"
+        );
+        self.session = None;
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let mut rebuilt = WgcSession::open(hwnd)?;
+        match rebuilt.grab(self.stop.as_deref()) {
+            Ok(frame) => {
+                self.session = Some(rebuilt);
+                Ok(frame)
+            }
+            Err(WgcGrabError::Fatal(err) | WgcGrabError::NeedsRebuild(err)) => Err(err),
+        }
     }
 
     fn close(&mut self) {
         self.session = None;
+        self.hwnd_raw = None;
     }
 
     fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {

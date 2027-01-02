@@ -9408,13 +9408,18 @@ mod tests {
         crate::theme::setup_fonts(&emb_click_ctx);
         crate::theme::apply_theme(&emb_click_ctx, modal_state.config.theme_mode);
         let modal_center = eframe::egui::pos2(w as f32 * 0.5, h as f32 * 0.5);
+        let left_list_pos = modal_texts
+            .iter()
+            .find(|t| t.text == format!("v{}", env!("CARGO_PKG_VERSION")))
+            .map(|t| t.rect.center())
+            .unwrap_or_else(|| eframe::egui::pos2(w as f32 * 0.22, h as f32 * 0.5));
         let mut saw_v010 = modal_texts.iter().any(|t| t.text == "v0.1.0");
         let mut visible_commit_pill: Option<(String, eframe::egui::Pos2)> = modal_texts
             .iter()
             .find(|t| changelog::is_commit_hash_label(&t.text))
             .map(|t| (t.text.clone(), t.rect.center()));
         let mut frame_idx = 0usize;
-        for _ in 0..16 {
+        for _ in 0..24 {
             frame_idx += 1;
             let all_sections_seen = expected_sections
                 .iter()
@@ -9427,10 +9432,18 @@ mod tests {
                 time: Some(frame_idx as f64 * 0.016),
                 ..Default::default()
             };
-            if frame_idx >= 3 && (!saw_v010 || visible_commit_pill.is_none() || !all_sections_seen)
-            {
+            if frame_idx >= 3 && (visible_commit_pill.is_none() || !all_sections_seen) {
                 raw.events
                     .push(eframe::egui::Event::PointerMoved(modal_center));
+                raw.events.push(eframe::egui::Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0.0, -140.0),
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+            } else if frame_idx >= 3 && !saw_v010 {
+                // Scroll the left version list when older releases (v0.1.0) sit below the fold
+                raw.events
+                    .push(eframe::egui::Event::PointerMoved(left_list_pos));
                 raw.events.push(eframe::egui::Event::MouseWheel {
                     unit: eframe::egui::MouseWheelUnit::Point,
                     delta: eframe::egui::vec2(0.0, -140.0),
@@ -15031,21 +15044,26 @@ mod tests {
                 .all(|t| !t.text.contains("本文件记录") && !t.text.contains("Keep a Changelog")),
             "modal must strictly ignore non-version preamble text"
         );
-        let left_v010 = modal_v011_texts
+        let embedded_versions = crate::changelog::embedded_changelog_versions();
+        let prev_release = embedded_versions
             .iter()
-            .find(|t| t.text == "v0.1.0" && t.rect.min.y < bar_top)
-            .expect("left version list must show v0.1.0");
-        let left_v011 = modal_v011_texts
+            .find(|v| !v.is_unreleased && v.id != expected_running_ver)
+            .expect("embedded changelog must contain at least one prior release");
+        let prev_release_label = format!("v{}", prev_release.id);
+        let running_release_label = format!("v{expected_running_ver}");
+        let left_prev = modal_v011_texts
             .iter()
-            .find(|t| t.text == "v0.1.1" && t.rect.min.y < bar_top)
-            .expect("left version list must show v0.1.1");
+            .find(|t| t.text == prev_release_label && t.rect.min.y < bar_top)
+            .unwrap_or_else(|| panic!("left version list must show {prev_release_label}"));
+        let left_running = modal_v011_texts
+            .iter()
+            .find(|t| t.text == running_release_label && t.rect.min.y < bar_top)
+            .unwrap_or_else(|| panic!("left version list must show {running_release_label}"));
         let right_current_badge = modal_v011_texts
             .iter()
             .find(|t| t.text == "当前版本")
             .expect("right detail pane must show 当前版本 badge for running version");
-        let has_embedded_unreleased = crate::changelog::embedded_changelog_versions()
-            .iter()
-            .any(|v| v.id == "unreleased");
+        let has_embedded_unreleased = embedded_versions.iter().any(|v| v.id == "unreleased");
         if has_embedded_unreleased {
             let left_unrel = modal_v011_texts
                 .iter()
@@ -15060,12 +15078,12 @@ mod tests {
             .iter()
             .find(|t| {
                 matches!(t.text.as_str(), "新增" | "优化" | "修复")
-                    && t.rect.min.x > left_v010.rect.max.x + 20.0
+                    && t.rect.min.x > left_prev.rect.max.x + 20.0
             })
             .expect("right detail pane must render current version section headings");
         assert!(
-            left_v010.rect.max.x + 20.0 < right_current_badge.rect.min.x
-                && left_v011.rect.max.x + 20.0 < right_current_section.rect.min.x,
+            left_prev.rect.max.x + 20.0 < right_current_badge.rect.min.x
+                && left_running.rect.max.x + 20.0 < right_current_section.rect.min.x,
             "left version list must stay strictly left of right detail pane"
         );
         // Status bar red dot must be extinguished immediately while modal is open
@@ -15080,7 +15098,7 @@ mod tests {
             "status bar red dot must extinguish immediately once modal opens"
         );
 
-        // 3. Click `v0.1.0` in left version list -> right pane switches to v0.1.0 with zero modal shift
+        // 3. Click prior release in left version list -> right pane switches with zero modal shift
         let find_modal_frame = |out: &eframe::egui::FullOutput, p: crate::theme::Palette| {
             let r_modal = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD + 2);
             render_audit::collect_rect_shapes(out)
@@ -15101,12 +15119,13 @@ mod tests {
                 &mut light_unread,
                 w,
                 h,
-                left_v010.rect.center(),
+                left_prev.rect.center(),
             );
         assert_eq!(
             light_unread.changelog_selected_version.as_deref(),
-            Some("0.1.0"),
-            "clicking v0.1.0 row in left list must switch selected version to 0.1.0"
+            Some(prev_release.id.as_str()),
+            "clicking {prev_release_label} row in left list must switch selected version to {}",
+            prev_release.id
         );
         let modal_rect_v010 = find_modal_frame(&out_light_modal_v010, light_unread.palette());
         assert!(
@@ -15117,11 +15136,32 @@ mod tests {
             "switching versions must cause zero modal layout jitter: v011={modal_rect_v011:?}, v010={modal_rect_v010:?}"
         );
         let modal_v010_texts = render_audit::collect_text_shapes(&out_light_modal_v010);
+        let expected_prev_snippet = prev_release
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                crate::changelog::ChangelogBlock::Bullet(spans)
+                | crate::changelog::ChangelogBlock::Paragraph(spans) => {
+                    spans.iter().find_map(|s| match s {
+                        crate::changelog::InlineSpan::Text(t)
+                        | crate::changelog::InlineSpan::Bold(t)
+                        | crate::changelog::InlineSpan::Code(t) => {
+                            let trimmed = t.trim();
+                            (!trimmed.is_empty())
+                                .then(|| trimmed.chars().take(10).collect::<String>())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
         assert!(
-            modal_v010_texts
-                .iter()
-                .any(|t| t.text.contains("首个正式版发布")),
-            "switching to v0.1.0 must display v0.1.0 release notes in right pane"
+            !expected_prev_snippet.is_empty()
+                && modal_v010_texts
+                    .iter()
+                    .any(|t| t.text.contains(&expected_prev_snippet)),
+            "switching to {prev_release_label} must display its release notes in right pane (expected snippet {expected_prev_snippet:?})"
         );
 
         // 4. Dark theme: Main UI with unread red dot, then open modal, then close modal (dot stays off)

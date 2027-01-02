@@ -12,11 +12,13 @@ use platform::{
     FrameSource, MacosClientCropResult, NoopOverlayBackend, OverlayBackend, OverlayCoordinator,
     OverlayCoordinatorCore, OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus,
     PixelFormat, PlatformError, PlatformHostConfig, RawFrame, TargetWindowGeometry,
+    WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD, WgcStaleFrameDecision, Win32OverlayPresentHealth,
     Win32OverlayZOrderState, Win32VisibilityAction, WindowCapturer, WindowInfo, WindowInspector,
     WindowSelector, WindowSnapshot, available_capture_backends, compute_client_crop,
-    default_overlay_backend_with_config, is_browser_window, is_windows_target_overlay_foreground,
-    matches_window_selector, resolve_macos_client_crop, resolve_windows_client_crop,
-    score_window_candidate, select_best_window, should_skip_window_pid, snapshot_matches_selector,
+    default_overlay_backend_with_config, evaluate_wgc_stale_frame, is_browser_window,
+    is_windows_target_overlay_foreground, matches_window_selector, resolve_macos_client_crop,
+    resolve_windows_client_crop, score_window_candidate, select_best_window,
+    should_skip_window_pid, snapshot_matches_selector,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -3346,4 +3348,333 @@ fn overlay_coordinator_core_passes_union_damage_rect_to_present_with_damage() {
     let dmg3 = surface.damages[2].expect("clearing scene must report previous rect as damage");
     assert!(dmg3.x <= 200 && dmg3.right() >= 240);
     assert!(dmg3.y <= 150 && dmg3.bottom() >= 190);
+}
+
+#[test]
+fn wgc_stale_frame_policy_rebuilds_only_when_wedged_not_on_background_static() {
+    let resize_timeout = Duration::from_secs(2);
+    let fg_timeout = Duration::from_secs(8);
+
+    // Normal brief static frame while foreground: reuse cached frame.
+    assert_eq!(
+        evaluate_wgc_stale_frame(
+            Duration::from_millis(500),
+            false,
+            false,
+            true,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::ReuseCachedFrame
+    );
+
+    // Background static window (even for minutes without resize): keep cached frame, never thrash.
+    assert_eq!(
+        evaluate_wgc_stale_frame(
+            Duration::from_secs(120),
+            false,
+            false,
+            false,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::ReuseCachedFrame
+    );
+
+    // Client size changed but still inside resize grace window: wait before rebuilding.
+    assert_eq!(
+        evaluate_wgc_stale_frame(
+            Duration::from_millis(1_500),
+            true,
+            false,
+            true,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::ReuseCachedFrame
+    );
+
+    // Client size changed (or WGC item size diverged) and stalled >= resize_timeout: rebuild!
+    assert!(matches!(
+        evaluate_wgc_stale_frame(
+            Duration::from_secs(2),
+            true,
+            false,
+            false,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::RebuildSession(_)
+    ));
+    assert!(matches!(
+        evaluate_wgc_stale_frame(
+            Duration::from_secs(2),
+            false,
+            true,
+            true,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::RebuildSession(_)
+    ));
+
+    // Foreground window with zero new frames for >= fg_timeout (e.g. external overlay stalled FrameArrived): rebuild!
+    assert!(matches!(
+        evaluate_wgc_stale_frame(
+            Duration::from_secs(8),
+            false,
+            false,
+            true,
+            resize_timeout,
+            fg_timeout,
+        ),
+        WgcStaleFrameDecision::RebuildSession(_)
+    ));
+}
+
+#[test]
+fn win32_overlay_present_health_tracks_failures_forces_full_retry_and_resets() {
+    let mut health = Win32OverlayPresentHealth::default();
+    assert_eq!(health.consecutive_failures(), 0);
+    assert!(!health.should_force_full_commit());
+    assert!(!health.needs_recreate());
+
+    // First two failures keep connected=true but force full commits on retry.
+    assert!(!health.record_failure());
+    assert_eq!(health.consecutive_failures(), 1);
+    assert!(health.should_force_full_commit());
+    assert!(!health.needs_recreate());
+
+    assert!(!health.record_failure());
+    assert_eq!(health.consecutive_failures(), 2);
+    assert!(health.should_force_full_commit());
+    assert!(!health.needs_recreate());
+
+    // A single success resets the failure streak back to zero.
+    health.record_success();
+    assert_eq!(health.consecutive_failures(), 0);
+    assert!(!health.should_force_full_commit());
+    assert!(!health.needs_recreate());
+
+    // Hitting the threshold (3 consecutive failures) signals surface recreation.
+    for expected in 1..WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD {
+        assert!(!health.record_failure());
+        assert_eq!(health.consecutive_failures(), expected);
+    }
+    assert!(health.record_failure());
+    assert!(health.needs_recreate());
+
+    // Shutdown/reset restores clean initial state.
+    health.reset();
+    assert_eq!(health.consecutive_failures(), 0);
+    assert!(!health.needs_recreate());
+    assert!(!health.should_force_full_commit());
+}
+
+#[test]
+fn overlay_coordinator_recreates_surface_after_consecutive_present_failures() {
+    struct FailFirstSurfaceState {
+        created: AtomicUsize,
+        shutdowns: AtomicUsize,
+        failed_presents: AtomicUsize,
+        succeeded_presents: AtomicUsize,
+        recreated_rect_calls: AtomicUsize,
+    }
+
+    struct FailingThenHealthySurface {
+        instance_id: usize,
+        state: Arc<FailFirstSurfaceState>,
+        health: Win32OverlayPresentHealth,
+        visible: bool,
+        last_error: Option<String>,
+    }
+
+    impl OverlaySurface for FailingThenHealthySurface {
+        fn backend_name(&self) -> &'static str {
+            "mock-win32-self-heal"
+        }
+
+        fn uses_physical_pixels(&self) -> bool {
+            true
+        }
+
+        fn set_rect(&mut self, _rect: TargetWindowGeometry) -> Result<(), PlatformError> {
+            if self.instance_id >= 2 {
+                self.state
+                    .recreated_rect_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<(), PlatformError> {
+            self.visible = visible;
+            Ok(())
+        }
+
+        fn present(&mut self, _frame: &RenderedFrame) -> Result<(), PlatformError> {
+            if self.instance_id == 1 {
+                self.state.failed_presents.fetch_add(1, Ordering::Relaxed);
+                let msg = "UpdateLayeredWindow 失败: simulated DWM surface error".to_string();
+                self.last_error = Some(msg.clone());
+                self.health.record_failure();
+                return Err(PlatformError::OverlayUnavailable(msg));
+            }
+            self.health.record_success();
+            self.last_error = None;
+            self.state
+                .succeeded_presents
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn poll_events(&mut self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {
+            self.state.shutdowns.fetch_add(1, Ordering::Relaxed);
+            self.visible = false;
+            self.health.reset();
+            self.last_error = None;
+        }
+
+        fn status(&self) -> OverlaySurfaceStatus {
+            let connected = !self.health.needs_recreate();
+            OverlaySurfaceStatus {
+                connected,
+                surface_active: connected && self.visible,
+                visible: connected && self.visible,
+                bound_output: None,
+                canvas_size: Some((400, 300)),
+                last_error: self.last_error.clone(),
+            }
+        }
+    }
+
+    let win = mk_window(
+        "0x4242",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        400,
+        300,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x4242".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let insp_state = Arc::new(Mutex::new((vec![win], vec![snap])));
+    let insp_state_fac = Arc::clone(&insp_state);
+
+    let surf_state = Arc::new(FailFirstSurfaceState {
+        created: AtomicUsize::new(0),
+        shutdowns: AtomicUsize::new(0),
+        failed_presents: AtomicUsize::new(0),
+        succeeded_presents: AtomicUsize::new(0),
+        recreated_rect_calls: AtomicUsize::new(0),
+    });
+    let surf_state_fac = Arc::clone(&surf_state);
+
+    let cfg = PlatformHostConfig {
+        app_name: "test-overlay".to_string(),
+        overlay_namespace: "test-overlay-self-heal".to_string(),
+        screen_capture_permission_hint: None,
+        initial_target: Some(WindowSelector::Class("FFXIVGAME".to_string())),
+    };
+    let coordinator = OverlayCoordinator::new(
+        "mock-win32-self-heal",
+        cfg,
+        Box::new(move || {
+            Box::new(MockInspector {
+                state: Arc::clone(&insp_state_fac),
+            })
+        }),
+        Box::new(move |_| {
+            let instance_id = surf_state_fac.created.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Box::new(FailingThenHealthySurface {
+                instance_id,
+                state: Arc::clone(&surf_state_fac),
+                health: Win32OverlayPresentHealth::default(),
+                visible: false,
+                last_error: None,
+            }))
+        }),
+    )
+    .with_tick_interval(Duration::from_millis(20))
+    .with_discovery_backoff(Duration::from_millis(50));
+
+    let mut scene = OverlayScene::new();
+    scene.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 16.0,
+            y: 16.0,
+            width: 80.0,
+            height: 40.0,
+            fill: Some(Color::GREEN),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    coordinator.update_scene(scene);
+    coordinator.set_enabled(true);
+
+    // Wait for instance #1 to hit 3 consecutive failures, shut down, and instance #2 to recover
+    // (includes the coordinator's 2s RECONNECT_BACKOFF after initial creation).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = coordinator.status();
+        if surf_state.created.load(Ordering::Relaxed) >= 2
+            && surf_state.succeeded_presents.load(Ordering::Relaxed) >= 1
+            && st.connected
+            && st.surface_active
+            && st.last_error.is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "coordinator did not recreate and heal surface in time: created={}, shutdowns={}, failed={}, succeeded={}, status={st:?}",
+            surf_state.created.load(Ordering::Relaxed),
+            surf_state.shutdowns.load(Ordering::Relaxed),
+            surf_state.failed_presents.load(Ordering::Relaxed),
+            surf_state.succeeded_presents.load(Ordering::Relaxed),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(
+        surf_state.failed_presents.load(Ordering::Relaxed),
+        WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD as usize,
+        "broken surface must fail exactly the threshold count before triggering teardown"
+    );
+    assert!(
+        surf_state.shutdowns.load(Ordering::Relaxed) >= 1,
+        "broken surface must be shut down before recreating"
+    );
+    assert!(
+        surf_state.recreated_rect_calls.load(Ordering::Relaxed) >= 1,
+        "recreated surface must receive fresh rect/z-order promotion"
+    );
+
+    coordinator.shutdown();
 }

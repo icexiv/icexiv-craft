@@ -2066,6 +2066,7 @@ impl OverlayCoordinatorCore {
                 .and_then(|()| surface.set_visible(true))
                 .and_then(|()| surface.present_with_damage(&self.frame_buf, damage))
             {
+                self.last_rendered_key = None;
                 last_error = Some(err.to_string());
             } else {
                 self.last_rendered_key = Some(render_key);
@@ -2920,6 +2921,100 @@ impl Win32OverlayZOrderState {
         self.topmost_asserted = false;
         self.needs_post_present_topmost = false;
     }
+}
+
+/// Default consecutive layered-window commit failures before `WindowsOverlaySurface` reports
+/// `connected = false` so [`OverlayCoordinator`] tears down and recreates a fresh `HWND`.
+pub const WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD: u32 = 3;
+
+/// Tracks consecutive layered-window commit failures (`UpdateLayeredWindow` /
+/// `UpdateLayeredWindowIndirect` / backing DIB allocation) for Win32 overlay self-healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32OverlayPresentHealth {
+    consecutive_failures: u32,
+    failure_threshold: u32,
+}
+
+impl Default for Win32OverlayPresentHealth {
+    fn default() -> Self {
+        Self::new(WIN32_OVERLAY_PRESENT_FAILURE_THRESHOLD)
+    }
+}
+
+impl Win32OverlayPresentHealth {
+    pub fn new(failure_threshold: u32) -> Self {
+        Self {
+            consecutive_failures: 0,
+            failure_threshold: failure_threshold.max(1),
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// Record a present failure and return `true` once the failure threshold is reached.
+    pub fn record_failure(&mut self) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.needs_recreate()
+    }
+
+    /// Force a full `UpdateLayeredWindow` commit after any prior commit error instead of an
+    /// incremental `prcDirty` upload (or skipping when damage is empty).
+    pub fn should_force_full_commit(&self) -> bool {
+        self.consecutive_failures > 0
+    }
+
+    /// Returns `true` when the surface should mark itself disconnected for coordinator recreation.
+    pub fn needs_recreate(&self) -> bool {
+        self.consecutive_failures >= self.failure_threshold
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
+/// Decision returned when a live `WgcSession` receives no `FrameArrived` on the current poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgcStaleFrameDecision {
+    /// Window is alive and healthy; reuse the cached CPU frame without tearing down WGC.
+    ReuseCachedFrame,
+    /// `FrameArrived` appears stalled; cleanly rebuild the WGC session.
+    RebuildSession(&'static str),
+}
+
+/// Evaluate whether a live `WgcSession` that saw no new `FrameArrived` on this poll should reuse
+/// its cached frame or trigger a clean session rebuild.
+///
+/// - If client dimensions changed or `GraphicsCaptureItem::Size()` diverged from the frame pool
+///   and no new frame arrived within `resize_stale_timeout`, rebuild promptly.
+/// - If the target window is foreground and no new frame arrived within `foreground_stale_timeout`,
+///   rebuild once so a silent `FrameArrived` stall (e.g. external overlay / DWM MPO transition)
+///   cannot freeze capture forever, while background static windows remain untouched.
+pub fn evaluate_wgc_stale_frame(
+    since_last_new_frame: Duration,
+    client_size_changed: bool,
+    item_size_changed: bool,
+    target_is_foreground: bool,
+    resize_stale_timeout: Duration,
+    foreground_stale_timeout: Duration,
+) -> WgcStaleFrameDecision {
+    if (client_size_changed || item_size_changed) && since_last_new_frame >= resize_stale_timeout {
+        return WgcStaleFrameDecision::RebuildSession(
+            "WGC 目标窗口尺寸变更后长期未收到新帧，触发会话重建",
+        );
+    }
+    if target_is_foreground && since_last_new_frame >= foreground_stale_timeout {
+        return WgcStaleFrameDecision::RebuildSession(
+            "WGC 前台窗口长期未收到新帧（疑似 FrameArrived 停发），触发会话重建",
+        );
+    }
+    WgcStaleFrameDecision::ReuseCachedFrame
 }
 
 /// Windows inspector self-window filter: skip invalid (`pid == 0`) handles and any `HWND`

@@ -3,6 +3,16 @@ name: Build Client
 on:
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "LICENSE"
+      - "THIRD_PARTY_LICENSES/**"
+      - "crates/**"
+      - "apps/icexiv-craft-helper/**"
+      - "scripts/release.py"
+      - "scripts/tests/**"
+      - ".github/workflows/build-client.yml"
   workflow_dispatch:
     inputs:
       publish_dev:

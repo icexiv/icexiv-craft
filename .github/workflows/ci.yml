@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [main, "feat/**"]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+      - "Notist.toml"
+      - "Notist.lock"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+      - "Notist.toml"
+      - "Notist.lock"
   workflow_dispatch:
 
 permissions:

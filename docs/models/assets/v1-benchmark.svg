@@ -19,9 +19,9 @@
 
   <!-- Legend -->
   <rect x="20" y="48" width="10" height="10" rx="2.5" fill="var(--fig-blue, #2563eb)"/>
-  <text x="35" y="56.5" class="t-leg" font-weight="600">model-v1-1231（当前默认）</text>
-  <rect x="196" y="48" width="10" height="10" rx="2.5" fill="var(--fig-slate-soft, #94a3b8)"/>
-  <text x="211" y="56.5" class="t-leg">model-v1（首版）</text>
+  <text x="35" y="56.5" class="t-leg" font-weight="600">model-v1-1231（v0.1.x 默认）</text>
+  <rect x="228" y="48" width="10" height="10" rx="2.5" fill="var(--fig-slate-soft, #94a3b8)"/>
+  <text x="243" y="56.5" class="t-leg">model-v1（首版）</text>
   <text x="704" y="56.5" text-anchor="end" class="t-sub">比例尺 75%–100% · craft-solver-bench @ 76fb7fa</text>
 
   <!-- Vertical Gridlines -->

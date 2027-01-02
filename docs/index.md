@@ -25,7 +25,7 @@
 icexiv-craft/
 ├── crates/
 │   ├── craft-sim/              # 纯 FF14 制作物理模拟、11球转移模型、预设与工匠档案（零 RL/GUI 依赖）
-│   ├── craft-rl/               # ICXV v1 128d/38a 特征编码、SIMD 推理、SH-Det/PUCT 搜索与 ModelManifest
+│   ├── craft-rl/               # ICXV abi=1/2（model-v1 & model-v2）推理、HybridMcts / SH-Det / PUCT 搜索、robust_macro 宏求解引擎与 ModelManifest
 │   ├── ffprofile/              # 跨平台 FF14 目录探测、.DAT/FFXIV.cfg 快照与 ADDON.DAT 几何投影（依赖 icexiv-data::dat）
 │   ├── overlay/                # 平台无关的 tiny-skia 预乘 RGBA8888 离屏渲染核（零 workspace 依赖）
 │   ├── platform/               # 跨平台只读窗口抓取与点击穿透 Overlay 宿主（仅依赖 overlay）
@@ -52,7 +52,7 @@ cargo build --release -p icexiv-craft-helper
 
 ### 离线调试模式（`--sim`）
 
-修改界面、主题、曲线或热键提示时不需要启动游戏，可以直接运行 `--sim`（复用真实的 `SH-Det` 求解器与状态球模拟器，使用内存 SQLite，且不写回 `config.json`）：
+修改界面、主题、曲线或热键提示时不需要启动游戏，可以直接运行 `--sim`（复用真实的在线求解器与状态球模拟器，使用内存 SQLite，且不写回 `config.json`）：
 
 ```sh
 # 默认打开高难制作中盘场景（live）

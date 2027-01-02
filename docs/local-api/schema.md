@@ -25,13 +25,13 @@
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `engine` | `string` | 当前求解引擎标识（`"RL-SH"`、`"RL-PUCT"`、`"Pure-RL"`、`"Heuristic"`） |
-| `format_version` | `u32` | `ICXV` ABI 版本号（当前为 `1`） |
-| `feature_dim` | `usize` | 输入特征维度（`128`） |
+| `engine` | `string` | 当前求解引擎标识（`"RL-SH"`、`"RL-PUCT"`、`"Pure-RL"`、`"Heuristic"`）；`ICXV abi=2` 经 `HybridMcts` 推理时对外仍映射为 `"RL-PUCT"` |
+| `format_version` | `u32` | `ICXV` ABI 版本号（`1` 或 `2`） |
+| `feature_dim` | `usize` | 输入特征维度（`abi=1` 为 `128`；`abi=2` 为 `V_as` 输入维度 `296`） |
 | `num_actions` | `usize` | 动作空间大小（`38`） |
-| `hidden_dim` | `usize` | 骨干网络隐藏层宽度（如 `192`） |
-| `num_res_blocks` | `usize` | 残差块层数（如 `3`） |
-| `file_name` | `string` | 权重文件名（如 `"craft-rl-v1.icxv"`） |
+| `hidden_dim` | `usize` | 主干隐藏层宽度（`abi=1` 为 `192`；`abi=2` 为 `V_as` 第一隐藏层 `256`） |
+| `num_res_blocks` | `usize` | 残差块层数（`abi=1` 为 `3`；`abi=2` 双小网为 `0`） |
+| `file_name` | `string` | 权重文件名（如 `"craft-rl-v2.icxv"`、`"craft-rl-v1-1231.icxv"`） |
 
 ## 2. 制作状态快照
 
@@ -144,7 +144,7 @@
 | `in_kill_zone` | `bool` | 是否进入确定性斩杀收尾 |
 | `win_prob` | `f32` | 综合达标/满品概率（`0.0..=1.0`） |
 | `predicted_completion_prob` | `f32` | 预计完工率（`0.0..=1.0`） |
-| `expected_steps` | `f32 \| null` | 预计剩余步数（`ICXV v1` `ESteps` 价值头或启发式估计） |
+| `expected_steps` | `f32 \| null` | 预计剩余步数（`ICXV abi=1` 来自 `ESteps` 价值头，`ICXV abi=2` 由 `V_as` `Seconds` 价值头折算，或为启发式估计） |
 | `effective_speed_pref` | `f32` | 当前生效的速度偏好 `u ∈ [0.0, 1.0]` |
 | `auto_stance_label` | `string` | 自动姿态标签（如 `"自动·均衡"`） |
 | `elapsed_us` | `u64` | 求解耗时（微秒） |
@@ -169,7 +169,7 @@
 | `expected_steps` | `f32 \| null` | 预期剩余步数 |
 | `delta_cp` | `i16` | 本步 CP 变化（消耗为负，恢复为正） |
 | `delta_durability` | `i16` | 本步耐久变化（消耗为负，恢复为正） |
-| `tag` | `string` | 简短原因标签（如 `"闲静起手"`） |
+| `tag` | `string` | 简短原因标签（如 `"Hybrid-v2"`、`"闲静起手"`、`"斩杀收尾"`） |
 
 ### `CraftEndedPayload`（WS `craft_ended.ended`）
 
@@ -219,6 +219,7 @@
 | `cancel` | `string \| null` | 取消键 |
 | `escape` | `string \| null` | 系统菜单 / Esc 键 |
 | `recipe_note` | `string \| null` | 制作笔记键 |
+| `duty_action_1` | `string \| null` | 任务指令 1（宇宙探索等场景） |
 | `duty_action_2` | `string \| null` | 任务指令 2（宇宙探索等场景） |
 
 ## 5. 枚举取值表
@@ -254,7 +255,7 @@
 
 ### 制作动作索引（`ExpertAction::ALL`，38 个）
 
-`action_id` 对应 `craft-sim`（`crates/craft-sim/src/sim.rs`）中的 `ExpertAction::ALL` 下标以及 `ICXV v1` 策略头输出顺序：
+`action_id` 对应 `craft-sim`（`crates/craft-sim/src/sim.rs`）中的 `ExpertAction::ALL` 下标，以及 `ICXV abi=1` / `ICXV abi=2`（`PiTiny`）策略头输出顺序：
 
 | `action_id` | `canonical_name` | 推进工次 | `action_id` | `canonical_name` | 推进工次 |
 | :---: | :--- | :---: | :---: | :--- | :---: |

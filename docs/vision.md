@@ -32,8 +32,8 @@
 
 相对早期面向 T0 深色主题、依赖系统 CJK 字体和 `_Exp` 经验条 OCR 的视觉栈，当前 `main` 已完成以下核心结构演进：
 
-- **彻底移除经验条 `_Exp` OCR**：删除 `vision/exp_bar.rs` 与待机态每帧 `_Exp` 识别；非制作态职业自动切换改由 `GEARSET.DAT` 套装变更边沿驱动（协同 `1.75×/1.50×` 主手倍率同步），等级（`N64` `1..=100`）与职业（`N65`）校准并入 `Character` 角色面板（运行于窗口仲裁之后）。
-- **彻底移除识别路径的系统 CJK 字体与 `ab_glyph`**：`crates/vision` 删除 `ab_glyph` 依赖，中文封闭词表匹配切换为本机 SqPack 原生 `ChnAXIS_180.fdt`（回退 `ChnAXIS_360.fdt`）+ `LazyFontAtlas` + `FontGenCache<T>`；无原生字库时严格 **fail-closed**，不再回退系统字体（彻底根治 macOS 缺 `PingFang.ttc` 导致的 Buff 失效与「改革」误判「崇敬」）。系统字体仅保留用于 GUI 与 `overlay` 文本渲染。
+- **彻底移除经验条 `_Exp` OCR**：删除 `vision/exp_bar.rs` 与待机态每帧 `_Exp` 识别；非制作态职业自动切换改由 `GEARSET.DAT` 套装变更边沿驱动（协同 `1.75×/1.50×` 主手倍率同步与专家之证自动判定），等级（`N64` `1..=100`）与职业（`N65`）校准并入 `Character` 角色面板（运行于窗口仲裁之后）。
+- **彻底移除识别路径的系统 CJK 字体与 `ab_glyph`**：`crates/vision` 删除 `ab_glyph` 依赖，中文封闭词表匹配切换为本机 SqPack 原生 `ChnAXIS_180.fdt`（回退 `ChnAXIS_360.fdt`）+ `LazyFontAtlas` + `FontGenCache<T>`；无原生字库时严格 **fail-closed**，不再回退系统字体（彻底根治 macOS 缺 `PingFang.ttc` 导致的 Buff 失效与「改革」误判「崇敬」）。GUI 与 `overlay` 文本渲染默认采用内置子集 `Sarasa UI SC`（`Regular + SemiBold`），并挂载系统 CJK 字体回退及设置页切换。
 - **建立统一本地资源入口与运行期现算图标资产**：`ffprofile` 新增 `FfxivGameFiles`（`SqPackResources` + `CharacterProfileStore`）与共享 `SqPackReader`；`vision::init_native_assets` 单入口激活全部 6 类视觉资产，热键栏/专精亮暗参考、任务技 30 维描述符与 23 张 Buff/内静官方图标模板改为从 `060000` 运行期现算；UI 物品图标改为本地 SqPack 优先，CDN 退为无游戏目录兜底。
 - **零主题分支 L1–L3 切换与 L3 竞争仲裁**：清除 20+ 处暗灰底板/金色角标/暖橙框硬编码启发式，引入 L1 原语（`P6`/`P1b`、`D4`、`B1`、`M6`、`P4+M4b`）与 L3 `WindowArbiter`（`{Synthesis} ⊥ {WksRecipeNotebook, RecipeNote, WksMission}`），打破单向互斥短路死锁。
 - **修复 macOS 客户区裁剪与新增 8 主题离线合成评测**：`platform` 新增 `ClientSizeHint` 与 `resolve_macos_client_crop` 消除窗口模式标题栏整体偏移；新增 `tools/ui-synth-lab` 基于本机 SqPack 合成 8 主题 × 4 压力背景 × 3 缩放共 416 帧评测集做量化回归。
@@ -66,7 +66,7 @@
 | **统一游戏文件入口（`FfxivGameFiles`）** | `crates/ffprofile/src/game.rs`（`FfxivGameFiles`、`SqPackResources`、`CharacterProfileStore`） | 统一封装游戏安装目录与同位置/覆盖角色配置目录，双向自动推导国服 `game/sqpack` 与 `game/My Games/...` | `icexiv-craft-helper` 后台单线程激活全链路、`tools/ui-synth-lab` | 本机游戏目录 `game/sqpack` + 角色配置目录 |
 | **同步定位 I/O SqPack 读取器与懒解码图集** | `crates/ffprofile/src/sqpack/mod.rs`（`resolve_sqpack_dir`、`SqPackReader`、`read_icon_rgba8`、`read_uld_tex_rgba8`、`resolve_themed_uld_tex_path`）、`sqpack/font_atlas.rs`（`LazyFontAtlas`、`FontAtlasLayout::{Standard, Chinese}`） | 32 MiB 索引缓存只读读取 `000000` 字体、`060000` 图标与 8 主题 ULD 贴图、`0a0000` EXD 色板/配方表；图标优先 `_hr1.tex` 回退 `.tex` | 被 `vision::init_native_assets`、`craft-session::RecipeDatabase`、`ItemIconCache` 与 `ui-synth-lab` 共享 | 本机 `game/sqpack` |
 | **跨平台目录定位、配置解析与热重载** | `crates/ffprofile/src/{locator,profile,control,watcher}.rs`（`config_dirs_from_game_dir`、`game_dir_from_process_path`、`resolve_config_dir_input`、`color_theme_type_from_cfg`、`ui_asset_type_from_cfg`） | 经 `icexiv-data`（rev `da0ce31f`）解析 `FFXIV.cfg`、`ADDON.DAT`、`HOTBAR.DAT`、`KEYBIND.DAT`、`COMMON.DAT`、`CONTROL0/1.DAT`、`GEARSET.DAT`；200 ms 尾沿防抖热重载；读取 `ColorThemeType`（`0..=7`）供 L1 极性推导 | 自动定位游戏与角色目录、热更新配置快照与主题极性 | 本机角色配置目录（第三方启动器 / Wine prefix 可选覆盖） |
-| **`GEARSET.DAT` 套装与主手解析** | `crates/ffprofile/src/gearset.rs`（封装 `icexiv_data::dat::gearset`） | 解析套装变更与主手道具，协同 `RecipeDatabase` 工具表识别 `1.75×/1.50×` 主手倍率 | **替代 `_Exp` OCR**：非制作态边沿自动切 8 大生产职业（`class_job_id 8..=15`，保留手动覆盖），并同步主手倍率与未保存套装提示 | 本机 `GEARSET.DAT` + `RecipeDatabase` 工具表 |
+| **`GEARSET.DAT` 套装、主手与专家之证解析** | `crates/ffprofile/src/gearset.rs`（封装 `icexiv_data::dat::gearset`，含 `doh_soul_crystal_item_id` / `gearset_is_doh_specialist`） | 解析套装变更、主手道具与 `SoulCrystal` 槽（`items[13]`），协同 `RecipeDatabase` 工具表识别 `1.75×/1.50×` 主手倍率，并按 8 生产职业精确匹配专家之证道具 ID（`10337..=10344`，排除战斗/采集水晶） | **替代 `_Exp` OCR**：非制作态边沿自动切 8 大生产职业（`class_job_id 8..=15`，保留手动覆盖），并同步主手倍率、专家之证状态（`specialist`）与未保存套装提示 | 本机 `GEARSET.DAT` + `RecipeDatabase` 工具表 |
 | **`ADDON.DAT` HUD 几何投影** | `crates/ffprofile/src/geometry.rs`（`AddonGeometryProjector`、`DutyActionLayoutMode`、`GeometryCalibration`） | 按 FF14 引擎真实分辨率门槛折算 `UiHighScale` 逐级回退；投影全部目标窗口、6 种热键栏网格、`_ActionContents` 单/双槽与 `_ParameterWidget`（底层通用 API 仍保留 `HudElement::ExpBar` / `project_exp_bar()`，但视觉生产路径不再调用） | 为所有视觉 Reader 提供像素先验框 `PixelRect` | 本机 `ADDON.DAT` / `FFXIV.cfg` + 源码硬编码 ULD 基准尺寸/边距 |
 
 ---
@@ -97,11 +97,11 @@
 
 ### 3.4 `crates/overlay`：平台无关纯 CPU 离屏渲染与视口映射
 
-零 workspace 依赖、纯安全 Rust，不创建额外 GPU 上下文，避免与游戏争抢显存与渲染队列。它是视觉相关基础 crate 中**唯一**仍使用 `ab_glyph` 与系统字体渲染文本的模块（仅用于绘制 UI/浮层文字，不参与任何图像识别）。
+零 workspace 依赖、纯安全 Rust，不创建额外 GPU 上下文，避免与游戏争抢显存与渲染队列。它是视觉相关基础 crate 中**唯一**使用 `ab_glyph` 渲染文本的模块（默认消费主程序传入的内置子集 `Sarasa UI SC`，并挂载系统 CJK 字体回退与设置页自选，仅用于绘制 UI/浮层文字，不参与任何图像识别）。
 
 | 能力 | 实现位置 | 读什么 | 用在哪 | 资源 |
 | :--- | :--- | :--- | :--- | :--- |
-| **2D 矢量/文本离屏渲染与脏矩形** | `crates/overlay/src/{scene,renderer}.rs`（`OverlayRenderer`、`DirtyRect`、`RenderedFrame`） | 消费声明式 `OverlayScene` 与 64-bit `LayerMask`，由 `tiny-skia`（SIMD 软光栅）+ `ab_glyph` 合成预乘 `RGBA8888` 缓冲与增量脏矩形 | `icexiv-craft-helper`（含 `--sim` 与无头渲染审计 `render_audit.rs`） | 系统字体（经 `fontdb` / `discover_system_font` 传入；无字体退化内置 5×7 位图字体） |
+| **2D 矢量/文本离屏渲染与脏矩形** | `crates/overlay/src/{scene,renderer}.rs`（`OverlayRenderer`、`DirtyRect`、`RenderedFrame`） | 消费声明式 `OverlayScene` 与 64-bit `LayerMask`，由 `tiny-skia`（SIMD 软光栅）+ `ab_glyph` 合成预乘 `RGBA8888` 缓冲与增量脏矩形 | `icexiv-craft-helper`（含 `--sim` 与无头渲染审计 `render_audit.rs`） | 内置子集 `Sarasa UI SC`（`Regular + SemiBold`）优先，挂载系统 CJK 字体回退（支持设置页切换）；无可用字体时退化内置 5×7 位图字体 |
 | **多屏/分数缩放视口变换** | `crates/overlay/src/viewport.rs`（`OverlayViewport`、`resolve_frame_size_with_lag_guard`） | 统一换算 `WindowFramePixel`、`WindowNormalized`、`OverlayLogical` 三套坐标空间，支持 Wayland 分数缩放、旋转显示器与 64px 改窗滞后保护 | 保证 Overlay 卡片、热键高亮与调试 ROI 框贴合游戏窗口 | 无外部资源（纯几何算法） |
 
 ---
@@ -136,7 +136,7 @@
    - **数字识别（`font_bank.rs`）**：`Condensed`（`TrumpGothic_{34,23,68}.fdt`）、`Geometric`（`Meidinger_{20,40,16}.fdt`）、`Regular`（`AXIS_{18,14,36}.fdt`），经 `LazyFontAtlas` 懒解码 `common/font/font{1..7}.tex` → 不可用时自动回退**零版权程序化三字族原型**（`OFFLINE_FONT_BANK`）。
 3. **图标、贴图与色板**：经共享 `Arc<SqPackReader>` 只读提取：图标优先 `ui/icon/{folder:06}/{id:06}_hr1.tex` 回退 `.tex`；色板读 `exd/uicolor_0.exd` 推导 8 主题 1-bit 文字极性（缺省回退 CN 7.55 常量表）；视觉识别在 `init_native_assets` 一次现算 12 项专精/任务技亮暗统计、11 项热键栏亮态基准、2 项任务技 30 维描述符与 23 张 Buff/内静 `M6` 图标模板。
 4. **UI 物品图标优先级（`icon_cache.rs`）**：**本地 SqPack `060000` 直读绝对优先**（零网络 I/O、零磁盘写入，热激活后清除失败缓存立即补拉）；仅无游戏目录（如 `--sim`）或本地解码失败时，依次回退本地磁盘 LRU 缓存（`~/.cache/icexiv-craft-helper/icons/{icon_id}.webp`，上限 2000 文件 / 50 MiB）→ 远程 CDN（`https://cdn.icexiv.top/assets/icons/{icon_id}.webp`）。
-5. **系统 CJK 字体仅用于界面与 Overlay 渲染**：`crates/vision` 识别路径已 100% 脱离系统字体；系统字体仅在 `apps/icexiv-craft-helper/src/theme.rs`（`fontdb`）、`crates/overlay/src/renderer.rs`（`ab_glyph` + 无字体退化 5×7 位图）与 `tools/slot-signal-lab/src/theme.rs` 中用于绘制 UI 与浮层文字。
+5. **UI / Overlay 字体与识别路径彻底解耦**：`crates/vision` 识别路径已 100% 脱离非原生字体；`apps/icexiv-craft-helper/src/theme.rs` 与 `crates/overlay/src/renderer.rs` 默认使用内置子集 `Sarasa UI SC`（`Regular + SemiBold`，SIL OFL 1.1，gzip `1.44 MiB`），挂载系统 CJK 字体作生僻字回退，并在设置页提供字体选择器（支持内置默认 / 跟随系统 / 指定系统字体；Overlay 无可用字体时退化 5×7 位图）；`tools/slot-signal-lab/src/theme.rs` 沿用系统字体，均仅用于绘制 UI 与浮层文字，不参与图像识别。
 
 ### 4.2 资源来源清单
 
@@ -144,16 +144,16 @@
 | :--- | :--- | :--- | :---: |
 | **本机国服游戏目录（`game/sqpack`）** | `000000`（`ChnAXIS_180/360`、`TrumpGothic`/`Meidinger`/`AXIS` 与图集）、`060000`（图标与 8 主题 ULD 贴图）、`0a0000`（EXD 配方表与 `exd/uicolor_0.exd` 色板） | 经 `FfxivGameFiles` / `SqPackReader` 只读定位读取（支持 `ICEXIV_FFXIV_SQPACK_DIR` 覆盖），32 MiB 索引缓存 | 否（运行期只读） |
 | **本机角色配置目录** | `FFXIV.cfg`（分辨率、`ScreenMode`、`ColorThemeType`、`UiAssetType`）、`ADDON.DAT`、`HOTBAR.DAT`、`KEYBIND.DAT`、`COMMON.DAT`、`CONTROL0/1.DAT`、`GEARSET.DAT` | 国服标准安装位于游戏目录内 `game/My Games/...`，由 `ffprofile` 双向自动推导（第三方启动器 / Wine prefix 可手动覆盖），200 ms 防抖热重载 | 否（运行期只读） |
-| **系统磁盘字体（仅 UI / Overlay）** | HarmonyOS Sans SC / Noto Sans CJK / Source Han Sans SC / `msyh.ttc` / `PingFang.ttc` 等 | `fontdb` 与环境变量 `ICEXIV_CRAFT_HELPER_FONT` / `ICEXIV_APP_FONT` 发现，仅用于 egui 界面与 `overlay` 渲染，**不参与识别** | 否 |
+| **UI / Overlay 字体（内置 + 系统回退）** | 内置默认子集 `Sarasa UI SC`（`Regular + SemiBold`，SIL OFL 1.1，gzip `1.44 MiB`）；系统回退涵盖 HarmonyOS Sans SC / Noto Sans CJK / Source Han Sans SC / `msyh.ttc` / `PingFang.ttc` 等 | 启动时单次解压内置子集并挂载系统 CJK 字体回退，支持设置页字体选择器与环境变量 `ICEXIV_CRAFT_HELPER_FONT` / `ICEXIV_APP_FONT` 覆盖，仅用于 egui 界面与 `overlay` 渲染，**不参与识别** | 内置子集：是；系统回退：否 |
 | **源码内校准常量与离线兜底原型** | 各窗口 ULD 坐标表与 6 种热键栏边距、CN 7.55 极性常量表、球色 HSV 区间、15 Buff / 8 职业 / 12 状态词表、专精/热键栏离线统计量与任务技 30 维描述符兜底、8 职业 38 技能 ID 表、零版权程序化三字族数字原型 | 编译期直接编入 Rust 二进制（不含任何游戏图像像素） | 是（纯代码常量） |
 | **随包离线 / CI 兜底数据与应用图标** | `crates/craft-session/data/recipes.icexiv.gz`（离线 / CI 兜底配方名词表、`ConditionsFlag`、宇宙任务与工具表）；应用图标 `icexiv-craft-helper.{png,svg,ico,icns}` | `include_bytes!` 内嵌或随构建产物打包 | 是 |
 | **远程物品图标 CDN（仅无游戏目录回退）** | `{icon_id}.webp` 物品图标（仅 UI 展示，不参与识别） | `ItemIconCache` 在无本地 SqPack 或本地解码失败时按需从 `https://cdn.icexiv.top/assets/icons/{icon_id}.webp` 拉取并磁盘 LRU 缓存 | 否（按需回退） |
 
-> **不要与非视觉资源混淆**：`models/manifest.json` 管理的 `craft-rl-v1*.icxv`（509.8 KiB FP16）属于**强化学习决策求解权重**，完全不参与图像识别；`scripts/verify_orb_calibration.py` 则消费本地导出的零 PII 轨迹 JSONL，用于验证球色状态转移参数。
+> **不要与非视觉资源混淆**：`models/manifest.json` 管理的 `craft-rl-v2.icxv`（250.5 KiB FP16）与 `craft-rl-v1*.icxv`（509.8 KiB FP16）属于**强化学习决策求解权重**，完全不参与图像识别；`scripts/verify_orb_calibration.py` 则消费本地导出的零 PII 轨迹 JSONL，用于验证球色状态转移参数。
 
 ### 4.3 核心外部依赖与许可证要点
 
-`icexiv-craft` 视觉栈主要依赖 `image 0.25.10`（`MIT OR Apache-2.0`）、`tiny-skia 0.11.4`（`BSD-3-Clause`）、`ab_glyph 0.2.33`（`Apache-2.0`，**仅剩 `crates/overlay`**）、`fontdb 0.23.0`（`MIT`，仅 GUI）、`notify 8.2.2`（`CC0-1.0`）、`windows 0.61.3`（只读子集，`MIT OR Apache-2.0`）、`wayland-client 0.31.15` / `wayland-protocols*`、`core-graphics 0.23.2` 与 `icexiv-data 0.1.0`（git rev `da0ce31f`）。需留意两项合规信息：
+`icexiv-craft` 视觉栈主要依赖 `image 0.25.10`（`MIT OR Apache-2.0`）、`tiny-skia 0.11.4`（`BSD-3-Clause`）、`ab_glyph 0.2.33`（`Apache-2.0`，仅用于 GUI 与 `overlay` 文本渲染，不参与识别）、`fontdb 0.23.0`（`MIT`，仅 GUI）、`notify 8.2.2`（`CC0-1.0`）、`windows 0.61.3`（只读子集，`MIT OR Apache-2.0`）、`wayland-client 0.31.15` / `wayland-protocols*`、`core-graphics 0.23.2` 与 `icexiv-data 0.1.0`（git rev `da0ce31f`）。需留意两项合规信息：
 
 - **`wayland-protocols-hyprland 1.2.0`**：许可证为 **`LGPL-3.0-only`**（Linux 打包分发时需留意合规要求）。
 - **`icexiv-data 0.1.0`（git rev `da0ce31f`）**：许可证**未确认**（见第 7 节）。
@@ -201,7 +201,7 @@
 
 | 平台 / 模块 | 未实现或在途能力 | 现状与备注 |
 | :--- | :--- | :--- |
-| **8 主题量化覆盖补齐（`ui-synth-lab`）** | `Synthesis` 整屏重定位、N47 配方标题消歧，以及非换皮固定 HUD（热键栏 GCD/专精、`_ActionContents`、`_ParameterWidget` CP 条） | 固定 HUD 贴图跨 8 主题不变，当前沿用原算法与 `slot-signal-lab` / T0 实机验证；半透明栏叠加高频 3D 场景与制作窗随机偏移重定位尚未纳入 8 主题合成评测矩阵。 |
+| **8 主题量化覆盖补齐（`ui-synth-lab`）** | `Synthesis` 整屏重定位、N47 配方标题消歧，以及非换皮固定 HUD（热键栏 GCD/专精、`_ActionContents`、`_ParameterWidget` CP 条） | 固定 HUD 贴图跨 8 主题不变，当前沿用原算法与 `slot-signal-lab` / T0 实机验证；半透明栏叠加高频 3D 场景与制作窗随机偏移重定位尚未纳入 8 主题合成评测集。 |
 | **状态球 RGB L2 模板（`O2_core42`）** | 状态球核心采样 RGB L2 模板分类 | 当前 `condition.rs` 采用四角 `bg_rgb` 背景扣除 + 不透明内芯 `r_c <= 0.44/0.46` HSV（合成 8 主题默认 99.3% / 盲 95.4%），尚未切换为实验报告中的 `O2_core42` 遮罩 RGB L2 模板。 |
 | **ULD 运行时动态解析与坐标表去硬编码** | `SqPackResources::uld_layout` 接入 `ffprofile` / `vision` | 零 leftover 二进制 `.uld` 解析器目前**仅在 `tools/ui-synth-lab/src/uld.rs` 中实现**；`ffprofile/src/geometry.rs` 与 `vision/src/{calibration,buff_reader,craft_log,cosmic_windows}.rs` 的逻辑坐标与锚点仍为源码硬编码常量。 |
 | **Reader 内部状态解耦（可选清理）** | 纯无状态 Reader 与统一 `FrameGeometryContext` | `SynthesisFrameReader` 与 `CharacterStatsReader` 仍内置 `Mutex` 重定位/节流态，尚未拆为纯无状态 Reader，也未抽象统一的每帧只读 `FrameGeometryContext`。 |

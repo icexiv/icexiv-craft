@@ -76,12 +76,12 @@
   "monitoring": true,
   "model_info": {
     "engine": "RL-PUCT",
-    "format_version": 1,
-    "feature_dim": 128,
+    "format_version": 2,
+    "feature_dim": 296,
     "num_actions": 38,
-    "hidden_dim": 192,
-    "num_res_blocks": 3,
-    "file_name": "craft-rl-v1.icxv"
+    "hidden_dim": 256,
+    "num_res_blocks": 0,
+    "file_name": "craft-rl-v2.icxv"
   },
   "connected_clients": 1
 }
@@ -219,6 +219,7 @@
     "cancel": "Num.",
     "escape": "Esc",
     "recipe_note": "N",
+    "duty_action_1": null,
     "duty_action_2": null
   }
 }

@@ -7,12 +7,12 @@
 ```text
 icexiv-craft/
 ├── crates/
-│   ├── craft-sim/              # 纯 FF14 制作物理模拟器、10球状态与转移模型、预设与工匠档案（零 RL/GUI 依赖）
-│   ├── craft-rl/               # ICXV v1 128d/38a 特征编码、SIMD 推理、SH-Det/PUCT 搜索与 ModelManifest 结构
+│   ├── craft-sim/              # 纯 FF14 制作物理模拟器、11球状态与转移模型、预设与工匠档案（零 RL/GUI 依赖）
+│   ├── craft-rl/               # ICXV abi=1/2（model-v1 & model-v2）推理、HybridMcts / SH-Det / PUCT 搜索、robust_macro 宏求解引擎与 ModelManifest
 │   ├── ffprofile/              # 跨平台 FF14 目录探测、.DAT/FFXIV.cfg 快照与 ADDON.DAT 几何投影（依赖 icexiv-data::dat）
 │   ├── overlay/                # 平台无关的 tiny-skia 离屏 2D 渲染核
 │   ├── platform/               # 跨平台只读窗口抓取与点击穿透浮层宿主（仅依赖 overlay）
-│   ├── vision/                 # 制作窗 OCR、10球/Buff/GCD 识别与热键映射（依赖 craft-sim, ffprofile）
+│   ├── vision/                 # 制作窗 OCR、11球/Buff/GCD 识别与热键映射（依赖 craft-sim, ffprofile）
 │   ├── craft-session/          # 实时状态追踪、防抖与基于 icexiv-data 的本地/离线配方库与反查
 │   ├── rl-models/              # 在线模型清单拉取、双镜像校验、ABI 门控与热切换（依赖 craft-rl）
 │   ├── telemetry/              # 本地 WAL SQLite 历史库、去隐私上报与离线回放（依赖 craft-sim, vision）
@@ -55,10 +55,10 @@ cargo run -p icexiv-craft-rl --bin icexiv-craft-rl -- export-recipes \
 
 | 发布流 | 触发条件 | GitHub Release Tag | 公开清单 | 1:1 下载路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| **桌面客户端**（`icexiv-craft-helper`） | 推送 `main` / 推送 `v*` Tag | `dev-build` / `v0.1.0` 等 | `https://icexiv.top/downloads/icexiv-craft-helper.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<tag>/<filename>` |
-| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v1`、`model-v1-1230`、`model-v1.1`、`model-v2` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
+| **桌面客户端**（`icexiv-craft-helper`） | 推送 `main` / 推送 `v*` Tag | `dev-build` / `v0.2.0` 等 | `https://icexiv.top/downloads/icexiv-craft-helper.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<tag>/<filename>` |
+| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v2`、`model-v1-1231`、`model-v1` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
 
-模型权重文件不提交进 Git（`artifacts/` 已写入 `.gitignore`），本地校验可将权重放到 `artifacts/v1/craft-rl-v1.icxv`。
+模型权重文件不提交进 Git（`artifacts/` 已写入 `.gitignore`），本地校验可将对应权重（如 `craft-rl-v2.icxv`、`craft-rl-v1-1231.icxv`）放到 `artifacts/` 目录下。
 
 ## 常用命令
 

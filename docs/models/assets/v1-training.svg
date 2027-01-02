@@ -71,7 +71,7 @@
   <text x="578" y="100" text-anchor="middle" class="t-pill-teal">12 Stable + 4 Cooldown</text>
   <text x="506" y="124" class="t-sub">• Playout Cap 256/64 + Reanalyze</text>
   <text x="506" y="143" class="t-sub">• 恒定 3.5e-4 + EMA 0.995</text>
-  <text x="506" y="162" class="t-sub">• 4 轮在线退火 + TailSWA 收口</text>
+  <text x="506" y="162" class="t-sub">• 4 轮在线退火 + 尾部权重平均收口</text>
 
   <!-- Connector from Hotfix Extension to Stage 2 -->
   <path d="M 336 244 L 352 244 L 352 197 L 570 197 L 570 186" class="conn-teal" marker-end="url(#v1t-arr-teal)"/>
@@ -96,6 +96,6 @@
   <rect x="598" y="217" width="96" height="19" rx="9.5" class="pill-amber"/>
   <text x="646" y="230" text-anchor="middle" class="t-pill-amber">71 ID · 63 规格</text>
   <text x="384" y="254" class="t-sub">• 评测配方 ID 与四元组黑名单全流程隔离，零重叠</text>
-  <text x="384" y="274" class="t-sub">• 4-Way Gate 以真实 20ms PUCT / 50ms SH-Det 选模</text>
+  <text x="384" y="274" class="t-sub">• 按真实 20ms PUCT / 50ms SH-Det 选模</text>
   <text x="384" y="294" class="t-sub">• 导出 FP16 .icxv（509.8 KiB）并做 PyTorch 数值对齐</text>
 </svg>

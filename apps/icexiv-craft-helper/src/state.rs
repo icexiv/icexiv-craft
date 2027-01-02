@@ -1,10 +1,9 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use craft_rl::{
@@ -32,7 +31,10 @@ use ffprofile::{
 };
 use local_api::LocalApiServer;
 use overlay::{OverlayHostStatus, OverlayScene};
-use platform::{CaptureBackendPreference, OverlayBackend, default_overlay_backend_with_config};
+use platform::{
+    CaptureBackendPreference, CaptureDegradedInfo, OverlayBackend,
+    default_overlay_backend_with_config,
+};
 use rl_models::{
     APP_MAX_ABI, ActiveModelStore, CompatibilityStatus, FetchedManifest, InstalledModel,
     MirrorSource as ModelMirror, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
@@ -80,7 +82,7 @@ use crate::overlay_builders::{
 };
 use crate::runtime::{
     CosmicWindowsDebugSnapshot, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate,
-    SharedWorkerConfig,
+    SharedWorkerConfig, WorkerOverlayConfig, WorkerOverlayTarget, coalesce_runtime_updates,
 };
 use crate::sim_sandbox::{
     SimFrameOutput, SimRecipeKind, SimSandbox, SimScene, populate_sim_history_db,
@@ -339,6 +341,7 @@ pub struct LiveCraftView {
     pub buffer_to_game_scale: f32,
     pub capture_ms: Option<f32>,
     pub capture_backend_label: String,
+    pub capture_degraded: Option<CaptureDegradedInfo>,
     pub session_phase: SessionPhase,
     pub is_crafting: bool,
     pub recipe_identified: bool,
@@ -399,6 +402,7 @@ impl LiveCraftView {
             buffer_to_game_scale: 1.0,
             capture_ms: None,
             capture_backend_label: backend_label.to_string(),
+            capture_degraded: None,
             session_phase: SessionPhase::Idle,
             is_crafting: false,
             recipe_identified: false,
@@ -457,6 +461,12 @@ impl LiveCraftView {
             "抓帧后端: {} · 缩放: {:.2}x",
             self.capture_backend_label, self.buffer_to_game_scale
         );
+        if let Some(ref deg) = self.capture_degraded {
+            tip.push_str(&format!(
+                "\n⚠ 已从 {} 临时降级（每 5 秒自动尝试恢复）：{}",
+                deg.primary_backend_name, deg.reason
+            ));
+        }
         if let Some((cw, ch)) = self.frame_size.filter(|(w, h)| *w > 0 && *h > 0) {
             if let Some(crop) = self.client_crop {
                 let (rw, rh) = self.raw_frame_size.unwrap_or((cw, ch));
@@ -1211,6 +1221,8 @@ pub struct AppState {
     pub hovered_replay_step: Option<usize>,
     // Local SQLite history (`history.db`) & Replay cache
     pub history_db: Arc<HistoryDb>,
+    history_persist_worker: HistoryPersistWorker,
+    async_history_persist: bool,
     pub history_stats: HistoryStorageStats,
     pub history_recent: Vec<HistorySessionSummary>,
     pub history_filter: HistoryFilter,
@@ -1220,9 +1232,9 @@ pub struct AppState {
     pub selected_replay_record: Option<HistorySessionRecord>,
     pub confirm_delete_replay_at: Option<Instant>,
     // Overlay & Local API
-    pub overlay_backend: Box<dyn OverlayBackend>,
+    pub overlay_backend: Arc<dyn OverlayBackend>,
     pub overlay_enabled: bool,
-    pub last_resolved_hud_dock_side: Cell<Option<ResolvedDockSide>>,
+    pub last_resolved_hud_dock_side: Arc<Mutex<Option<ResolvedDockSide>>>,
     pub local_api_server: Option<Arc<LocalApiServer>>,
     pub local_api_status: String,
     // Updater & Telemetry
@@ -1388,10 +1400,12 @@ impl AppState {
             updated_from.is_some(),
         );
 
-        let overlay_backend: Box<dyn OverlayBackend> = if isolated_mode {
-            Box::new(platform::NoopOverlayBackend::new())
+        let overlay_backend: Arc<dyn OverlayBackend> = if isolated_mode {
+            Arc::new(platform::NoopOverlayBackend::new())
         } else {
-            default_overlay_backend_with_config(app_platform_host_config())
+            Arc::from(default_overlay_backend_with_config(
+                app_platform_host_config(),
+            ))
         };
         overlay_backend.set_target(ffxiv_window_selector());
         overlay_backend.set_opacity(config.overlay_opacity);
@@ -1546,6 +1560,8 @@ impl AppState {
             replay_points: Vec::new(),
             hovered_replay_step: None,
             history_db,
+            history_persist_worker: HistoryPersistWorker::new(),
+            async_history_persist: !isolated_mode && !sim_mode,
             history_stats,
             history_recent,
             history_filter: HistoryFilter::All,
@@ -1556,7 +1572,7 @@ impl AppState {
             confirm_delete_replay_at: None,
             overlay_backend,
             overlay_enabled: initial_overlay_enabled,
-            last_resolved_hud_dock_side: Cell::new(None),
+            last_resolved_hud_dock_side: Arc::new(Mutex::new(None)),
             local_api_server: None,
             local_api_status: "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string(),
             updater_state: UpdaterUiState::Idle,
@@ -2113,6 +2129,41 @@ impl AppState {
             .expect("manual_stats_override initialized")
     }
 
+    pub fn get_last_resolved_hud_dock_side(&self) -> Option<ResolvedDockSide> {
+        self.last_resolved_hud_dock_side
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    pub fn set_last_resolved_hud_dock_side(&self, side: Option<ResolvedDockSide>) {
+        if let Ok(mut guard) = self.last_resolved_hud_dock_side.lock() {
+            *guard = side;
+        }
+    }
+
+    pub(crate) fn build_worker_overlay_config(&self) -> WorkerOverlayConfig {
+        WorkerOverlayConfig {
+            enabled: self.config.overlay_enabled,
+            overlay_layers: self.config.overlay_layers,
+            overlay_anchor: self.config.overlay_anchor,
+            overlay_margin_x: self.config.overlay_margin_x,
+            overlay_margin_y: self.config.overlay_margin_y,
+            overlay_hide_when_idle: self.config.overlay_hide_when_idle,
+            overlay_compact_mode: self.config.overlay_compact_mode,
+            overlay_show_sparkline: self.config.overlay_show_sparkline,
+            overlay_show_secondary_highlight: self.config.overlay_show_secondary_highlight,
+            hud_mode: self.config.hud_mode,
+            hud_dock_side: self.config.hud_dock_side,
+            hud_free_anchor: self.config.hud_free_anchor,
+            supports_step_penalty_slider: self
+                .active_model
+                .capabilities
+                .supports_step_penalty_slider(),
+            supports_expected_steps: self.active_model.capabilities.supports_expected_steps(),
+        }
+    }
+
     pub(crate) fn build_worker_config(&self) -> SharedWorkerConfig {
         SharedWorkerConfig {
             job: self.config.selected_job,
@@ -2132,6 +2183,11 @@ impl AppState {
             solver_rev: self.solver_rev,
             reset_seq: self.reset_seq,
             local_api: self.local_api_server.clone(),
+            overlay: Some(WorkerOverlayTarget {
+                backend: Arc::clone(&self.overlay_backend),
+                config: self.build_worker_overlay_config(),
+                last_resolved_hud_dock_side: Arc::clone(&self.last_resolved_hud_dock_side),
+            }),
         }
     }
 
@@ -2149,12 +2205,13 @@ impl AppState {
     /// `RuntimeUpdate` triggers an immediate event-driven UI repaint.
     pub fn set_egui_ctx(&mut self, ctx: egui::Context) {
         self.runtime.set_wake_ctx(ctx.clone());
+        self.history_persist_worker.set_wake_ctx(ctx.clone());
         self.egui_ctx = Some(ctx);
         self.wake_ctx_attached = true;
     }
 
     /// Flush pending config writes and send shutdown signals to all background subsystems
-    /// (`runtime`, `overlay_backend`, `local_api_server`) before process exit.
+    /// (`runtime`, `history_persist_worker`, `overlay_backend`, `local_api_server`) before process exit.
     ///
     /// Idempotent and bounded: safe to invoke both before relaunching the updated binary,
     /// when dispatching auto-update exit, and again from `eframe::App::on_exit`.
@@ -2172,6 +2229,8 @@ impl AppState {
             self.live.cosmic_duty_state = CosmicDutyCraftState::default();
             self.live.monitoring = false;
         }
+        self.history_persist_worker.shutdown();
+        self.poll_history_persist_results();
         self.overlay_backend.clear_target_foreground_hint();
         self.overlay_backend.shutdown();
         if let Some(srv) = self.local_api_server.take() {
@@ -2244,6 +2303,7 @@ impl AppState {
         self.live.terminal_outcome = None;
         self.live.low_winrate_warning = None;
         self.live.capture_ms = None;
+        self.live.capture_degraded = None;
         self.live.in_deterministic_kill_zone = false;
         self.live.expected_remaining_steps = None;
         self.live.recommendations.clear();
@@ -2768,13 +2828,15 @@ impl AppState {
         if self.sim_mode {
             return;
         }
-        let updates = self.runtime.drain_updates();
+        self.poll_history_persist_results();
+        let worker_drives_overlay = self.live.monitoring && self.runtime.is_running();
+        let updates = coalesce_runtime_updates(self.runtime.drain_updates());
         for upd in updates {
             if !self.live.monitoring {
                 // Only finalize late session disconnects from a worker unwinding off-thread;
                 // ignore stale samples/status emitted before the worker observed `stop = true`.
                 if let RuntimeUpdate::SessionDisconnected(tr) = upd {
-                    self.apply_session_disconnect(*tr);
+                    self.apply_session_disconnect_with_options(*tr, true, false);
                 }
                 continue;
             }
@@ -2791,13 +2853,16 @@ impl AppState {
                     self.live.capture_backend_label = backend;
                     if let Some(sz) = window_size {
                         self.live.frame_size = Some(sz);
-                        self.overlay_backend.set_frame_size_hint(Some(sz));
+                        if !worker_drives_overlay {
+                            self.overlay_backend.set_frame_size_hint(Some(sz));
+                        }
                     }
                     self.live.window_status_text = detail;
                     if let Some(proc_path) = process_path {
                         self.on_running_game_process_detected(proc_path);
                     }
                     if !connected {
+                        self.live.capture_degraded = None;
                         self.live.raw_frame_size = None;
                         self.live.client_crop = None;
                         self.live.session_phase = SessionPhase::Idle;
@@ -2805,7 +2870,9 @@ impl AppState {
                         self.live.is_settling = false;
                         self.live.terminal_outcome = None;
                         self.live.recommendations.clear();
-                        self.sync_live_overlay_if_enabled();
+                        if !worker_drives_overlay {
+                            self.sync_live_overlay_if_enabled();
+                        }
                     }
                 }
                 RuntimeUpdate::WindowVisibility { visible, detail } => {
@@ -2817,7 +2884,9 @@ impl AppState {
                 RuntimeUpdate::PendingSolve { step } => {
                     self.live.is_settling = true;
                     self.live.settling_detail = Some(format!("正在求解工次 #{step}…"));
-                    self.sync_live_overlay_if_enabled();
+                    if !worker_drives_overlay {
+                        self.sync_live_overlay_if_enabled();
+                    }
                 }
                 RuntimeUpdate::AutoSyncedCharacterStats { job, stats } => {
                     self.apply_auto_synced_character_stats(job, stats);
@@ -2826,10 +2895,10 @@ impl AppState {
                     self.apply_dat_reloaded(*snap);
                 }
                 RuntimeUpdate::Sampled(payload) => {
-                    self.apply_runtime_sample(*payload);
+                    self.apply_runtime_sample_inner(*payload, !worker_drives_overlay);
                 }
                 RuntimeUpdate::SessionDisconnected(tr) => {
-                    self.apply_session_disconnect(*tr);
+                    self.apply_session_disconnect_with_options(*tr, true, !worker_drives_overlay);
                 }
                 RuntimeUpdate::Error(err) => {
                     self.live.last_error = Some(err);
@@ -3003,34 +3072,12 @@ impl AppState {
 
     /// Apply a single real/test `RuntimeSamplePayload` to UI state, Overlay, Local API, and Telemetry.
     pub fn apply_runtime_sample(&mut self, payload: RuntimeSamplePayload) {
-        self.live.cosmic_mission = if self.config.experimental_cosmic_mission_mode {
-            payload.cosmic_mission_snapshot.clone()
-        } else {
-            CosmicMissionUiSnapshot::default()
-        };
-        self.live.cosmic_windows_debug = if self.config.experimental_cosmic_mission_mode {
-            payload.cosmic_windows_debug.clone()
-        } else {
-            None
-        };
+        self.apply_runtime_sample_inner(payload, true);
+    }
+
+    fn apply_runtime_sample_inner(&mut self, payload: RuntimeSamplePayload, sync_overlay: bool) {
         let prev_frame_size = self.live.frame_size;
-        self.live.window_connected = true;
-        self.live.window_temporarily_hidden = false;
-        self.live.capture_backend_label = payload.backend_name.clone();
-        self.live.capture_ms = Some(payload.capture_ms);
-        self.live.frame_size = Some(payload.frame_size);
-        self.live.raw_frame_size = payload.raw_frame_size;
-        self.live.client_crop = payload.client_crop;
-        self.live.buffer_to_game_scale = payload.buffer_to_game_scale;
-        self.live.last_error = None;
-        self.live.synthesis_window_rect = payload.synthesis_window_rect;
-        self.live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
-        self.live.synthesis_rois = payload.synthesis_rois;
-        self.live.character_panel_open = payload.character_panel_open;
-        self.live.last_character_stats = payload.character_stats_reading;
-        self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
-        self.live.last_observation = Some(payload.observation.clone());
-        if self.effective_overlay_active() {
+        if sync_overlay && self.effective_overlay_active() {
             self.overlay_backend
                 .set_frame_size_hint(Some(payload.frame_size));
             #[cfg(target_os = "windows")]
@@ -3045,7 +3092,7 @@ impl AppState {
 
         // Hot-reload `.DAT` snapshot back to UI if a legacy/test sample carried a reloaded snapshot.
         if payload.dat_reloaded
-            && let Some(reloaded) = payload.reloaded_snapshot
+            && let Some(reloaded) = payload.reloaded_snapshot.clone()
         {
             self.apply_dat_reloaded_with_craft_open(reloaded, payload.observation.window_open);
         } else if prev_frame_size != Some(payload.frame_size) && self.dat_snapshot.is_some() {
@@ -3087,250 +3134,26 @@ impl AppState {
             self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
         }
 
-        // Execute single-source-of-truth CraftSessionMachine persistence ops strictly in order.
-        self.execute_session_persist_ops(&payload.persist_ops);
-        self.live.session_phase = payload.session_snapshot.phase;
+        // Execute single-source-of-truth CraftSessionMachine persistence ops strictly in order
+        // (off the UI thread when async SQLite persistence is active).
+        self.enqueue_session_persist_ops(&payload.persist_ops, true);
 
-        if !payload.observation.window_open {
-            if let Some((outcome, final_st)) = payload.finished_session
-                && matches!(
-                    outcome,
-                    CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                )
-            {
-                let fallback_win = Some(if outcome == CraftSessionOutcome::Completed {
-                    100.0
-                } else {
-                    0.0
-                });
-                let pt = build_chart_point(&final_st, &payload.spec, None, None, fallback_win);
-                upsert_chart_point(&mut self.live_points, pt);
-            }
-
-            self.live.is_crafting = false;
-            self.live.is_settling = false;
-            self.live.settling_detail = None;
-            self.live.terminal_outcome = None;
-            self.live.in_deterministic_kill_zone = false;
-            self.live.expected_remaining_steps = None;
-            self.live.recommendations.clear();
-            self.live.low_winrate_warning = None;
-            if payload.session_snapshot.phase == SessionPhase::Suspended {
-                // Preserve the last valid craft snapshot in `self.live` during Suspended
-                // (hydrating from `payload.spec` + `payload.tracked_state` if identified so even
-                // an immediate transition never blanks the bottom-left live card).
-                if payload.recipe_identified && payload.spec.max_progress > 0 {
-                    self.live
-                        .apply_identified_craft_telemetry(&payload.spec, &payload.tracked_state);
-                    self.live.cosmic_duty_state = payload.cosmic_duty_state;
-                    self.live.recipe_identified = true;
-                }
-                self.live.window_status_text = format!(
-                    "制作挂起 · 等待制作窗恢复 (#{})",
-                    self.live
-                        .step
-                        .max(payload.session_snapshot.state.map_or(0, |s| s.step))
-                );
-            } else {
-                self.live.recipe_identified = false;
-                self.live.cosmic_duty_state = CosmicDutyCraftState::default();
-                self.live.window_status_text = format!(
-                    "已连接 FF14（{}×{}）· 准备就绪",
-                    payload.frame_size.0, payload.frame_size.1
-                );
-                self.last_chart_step_key = None;
-            }
-            self.sync_live_overlay_if_enabled();
-            return;
-        }
-
-        // Crafting window is open! Check whether recipe limits have been identified before showing spec/solver.
-        if !payload.recipe_identified {
-            let has_core_reading =
-                payload.observation.durability.is_some() || payload.observation.progress.is_some();
-            if !self.live.is_crafting && !has_core_reading {
-                // Entering from Idle with an unidentified observation lacking both durability and progress:
-                // keep the floating HUD quiet instead of popping up a ghost「等待求解…」card.
-                self.live.is_crafting = false;
-                self.live.recipe_identified = false;
-                self.live.is_settling = false;
-                self.live.settling_detail = None;
-                self.live.terminal_outcome = None;
-                self.live.in_deterministic_kill_zone = false;
-                self.live.expected_remaining_steps = None;
-                self.live.recommendations.clear();
-                self.live.low_winrate_warning = None;
-                self.live.window_status_text = format!(
-                    "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
-                    payload.frame_size.0, payload.frame_size.1, payload.capture_ms
-                );
-                self.sync_live_overlay_if_enabled();
-                return;
-            }
-            self.live.is_crafting = true;
-            self.live.recipe_identified = false;
-            self.live.is_settling = false;
-            self.live.settling_detail = None;
-            self.live.terminal_outcome = None;
-            self.live.in_deterministic_kill_zone = false;
-            self.live.window_status_text = format!(
-                "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
-                payload.frame_size.0, payload.frame_size.1, payload.capture_ms
-            );
-            self.live.recipe_id = None;
-            self.live.item_icon_id = None;
-            self.live.recipe_name = "正在识别配方…".to_string();
-            self.live.cosmic_steady_hand_charges = 0;
-            self.live.cosmic_steady_hand_max_charges = 0;
-            self.live.material_miracle_charges = 0;
-            self.live.material_miracle_max_charges = 0;
-            self.live.cosmic_duty_state = CosmicDutyCraftState::default();
-            self.live.step = payload.observation.step.unwrap_or(1);
-            self.live.condition = payload
-                .observation
-                .condition
-                .unwrap_or(CraftCondition::Normal);
-            self.live.progress = payload.observation.progress.unwrap_or(ValuePair::new(0, 0));
-            self.live.quality = payload.observation.quality.unwrap_or(ValuePair::new(0, 0));
-            self.live.target_quality = self.live.quality.max;
-            self.live.durability = payload
-                .observation
-                .durability
-                .unwrap_or(ValuePair::new(0, 0));
-            self.live.cp = payload.observation.cp.unwrap_or_else(|| {
-                let (_, _, cp) = self.effective_profile().effective_stats();
-                ValuePair::new(u32::from(cp), u32::from(cp))
-            });
-            self.live.active_buffs.clear();
-            self.live.solve_elapsed_ms = 0.0;
-            self.live.solve_elapsed_us = 0;
-            self.live.simulations = 0;
-            self.live.expected_remaining_steps = None;
-            self.live.recommendations.clear();
-            self.live.low_winrate_warning = None;
-            self.sync_live_overlay_if_enabled();
-            return;
-        }
-
-        let st = payload.tracked_state;
-        let spec = &payload.spec;
-        self.live.is_crafting = true;
-        self.live.recipe_identified = true;
-        self.live.is_settling = payload.casting_transition.is_casting_transition;
-        self.live.settling_detail = payload.casting_transition.badge_detail.clone();
-        self.live.terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
-        self.live.window_status_text = format!(
-            "已连接 FF14（{}×{} · {:.1}ms）",
-            payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+        let (_, _, eff_cp) = self.effective_profile().effective_stats();
+        apply_sample_to_live_view(
+            &mut self.live,
+            &mut self.live_points,
+            &mut self.last_chart_step_key,
+            &payload,
+            self.config.selected_job,
+            u32::from(eff_cp),
+            self.config.roi_calibration,
+            self.config.experimental_cosmic_mission_mode,
+            self.dat_snapshot.as_ref(),
         );
-        self.live.apply_identified_craft_telemetry(spec, &st);
-        self.live.cosmic_duty_state = payload.cosmic_duty_state;
 
-        // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects (with DPI scale).
-        let dat_loaded = self.dat_snapshot.is_some();
-        let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
-            SkillDispatchTable::build_with_scale_and_duty_mode(
-                self.config.selected_job,
-                snap,
-                payload.frame_size,
-                self.config.roi_calibration,
-                payload.buffer_to_game_scale,
-                self.live.duty_action_layout_mode,
-            )
-        });
-        if let Some(ref out) = payload.solve_output {
-            self.live.in_deterministic_kill_zone = out.in_deterministic_kill_zone;
-            self.live.engine_badge = if out.auto_stance_label.contains("Hybrid") {
-                "Hybrid-v2".to_string()
-            } else {
-                out.engine_used.short_badge().to_string()
-            };
-            self.live.solve_elapsed_us = out.elapsed_us;
-            self.live.solve_elapsed_ms = if out.elapsed_us > 0 {
-                out.elapsed_us as f32 / 1000.0
-            } else {
-                out.elapsed_ms as f32
-            };
-            self.live.simulations = out.simulations;
-            self.live.effective_speed_u = Some(out.effective_speed_pref);
-            self.live.auto_stance_label =
-                (!out.auto_stance_label.is_empty()).then(|| out.auto_stance_label.clone());
-            self.live.expected_remaining_steps = out.expected_remaining_steps;
-
-            self.live.recommendations = out
-                .recommendations
-                .iter()
-                .take(3)
-                .map(|r| {
-                    let (kb, rect) =
-                        resolve_action_keybind_and_rect(r.action, dispatch_table.as_ref());
-                    let missing_from_hotbar = dat_loaded && kb.is_none();
-                    RecommendationView {
-                        action: r.action,
-                        name_cn: r.name_cn.clone(),
-                        keybind: kb,
-                        hotbar_slot_rect: rect,
-                        missing_from_hotbar,
-                        reason_tag: r.strategy_tag.clone(),
-                        win_prob: r.max_quality_prob,
-                        expected_quality: r.expected_quality,
-                        completion_prob: r.completion_prob,
-                        visits: r.visits,
-                        policy_prior: r.policy_prior,
-                        delta_cp: r.delta_cp,
-                        delta_durability: r.delta_durability,
-                        expected_remaining_steps: r.expected_remaining_steps,
-                    }
-                })
-                .collect();
-
-            let top1_p_full = out
-                .recommendations
-                .first()
-                .map(|r| r.max_quality_prob.max(out.win_prob))
-                .unwrap_or(out.win_prob);
-            let top1_comp = out
-                .recommendations
-                .first()
-                .map(|r| r.completion_prob)
-                .unwrap_or(out.predicted_completion_prob);
-            self.live.low_winrate_warning = evaluate_low_winrate_alert(
-                st.step,
-                spec.max_quality > 0,
-                out.in_deterministic_kill_zone,
-                top1_p_full,
-                top1_comp,
-            )
-            .map(|a| a.message);
-        } else {
-            self.live.recommendations.clear();
-            self.live.low_winrate_warning = None;
-            self.live.in_deterministic_kill_zone = false;
-            self.live.expected_remaining_steps = None;
+        if sync_overlay {
+            self.sync_live_overlay_if_enabled();
         }
-
-        // Splice live Go-style telemetry chart directly from committed steps + in-memory `pending_state`
-        // (zero drift between history.db, pending_state, and live chart; frozen during settling/idle jitter).
-        if !self.live.is_settling {
-            let live_top1_win = self
-                .live
-                .top1()
-                .map(|r| r.win_prob)
-                .or_else(|| payload.solve_output.as_ref().map(|o| o.win_prob));
-            let live_top1_act = self.live.top1().map(|r| r.name_cn.as_str());
-            let spliced = chart_points_from_session_snapshot(
-                &payload.session_snapshot,
-                spec,
-                live_top1_win,
-                live_top1_act,
-            );
-            if !spliced.is_empty() {
-                self.live_points = spliced;
-                self.last_chart_step_key = Some((st.step, st.progress, st.quality));
-            }
-        }
-
-        self.sync_live_overlay_if_enabled();
     }
 
     pub fn apply_session_disconnect(&mut self, tr: SessionTransition) {
@@ -3343,7 +3166,7 @@ impl AppState {
         notify_telemetry: bool,
         sync_overlay: bool,
     ) {
-        self.execute_session_persist_ops_inner(&tr.persist_ops, notify_telemetry);
+        self.enqueue_session_persist_ops(&tr.persist_ops, notify_telemetry);
         self.live.session_phase = tr.snapshot.phase;
         self.live.is_crafting = false;
         self.live.recipe_identified = false;
@@ -4030,222 +3853,24 @@ impl AppState {
     /// 3. `FFXIV.cfg` `ScreenWidth × ScreenHeight`;
     /// 4. Fallback `(1920, 1080)`.
     pub fn effective_overlay_viewport_size(&self) -> (u32, u32) {
-        if let Some((w, h)) = self.live.frame_size.filter(|&(w, h)| w > 0 && h > 0) {
-            return (w, h);
-        }
-        if let Some(ref snap) = self.dat_snapshot {
-            let screen_mode = snap
-                .cfg
-                .get("ScreenMode")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(snap.cfg.screen_mode);
-            if screen_mode != 0 {
-                let fw = snap
-                    .cfg
-                    .get("FullScreenWidth")
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                let fh = snap
-                    .cfg
-                    .get("FullScreenHeight")
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                if fw > 0 && fh > 0 {
-                    return (fw, fh);
-                }
-            }
-            if snap.cfg.screen_width > 0 && snap.cfg.screen_height > 0 {
-                return (snap.cfg.screen_width, snap.cfg.screen_height);
-            }
-        }
-        (1920, 1080)
+        compute_overlay_viewport_size(self.live.frame_size, self.dat_snapshot.as_ref())
     }
 
     pub fn build_overlay_hud_snapshot(&self) -> ExpertHudSnapshot {
-        let recs: Vec<ExpertHudRecommendation> = self
-            .live
-            .recommendations
-            .iter()
-            .map(|r| ExpertHudRecommendation {
-                action: r.action,
-                name_cn: r.name_cn.clone(),
-                shortcut_label: r.keybind.clone(),
-                hotbar_slot_rect: if self.config.overlay_layers.hotbar_highlight {
-                    r.hotbar_slot_rect
-                } else {
-                    None
-                },
-                missing_from_hotbar: r.missing_from_hotbar,
-                expected_quality: r.expected_quality,
-                max_quality_prob: r.win_prob,
-                completion_prob: r.completion_prob,
-                visits: r.visits,
-                policy_prior: r.policy_prior,
-                delta_cp: r.delta_cp,
-                delta_durability: r.delta_durability,
-                strategy_tag: r.reason_tag.clone(),
-            })
-            .collect();
-
-        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
-        let sparkline = if crafting_identified {
-            let progress_series: Vec<f32> = self
-                .live_points
-                .iter()
-                .map(|p| p.progress_pct / 100.0)
-                .collect();
-            let quality_series: Vec<f32> = self
-                .live_points
-                .iter()
-                .map(|p| p.quality_pct / 100.0)
-                .collect();
-            let winrate_series: Vec<f32> = self
-                .live_points
-                .iter()
-                .map(|p| p.winrate_pct / 100.0)
-                .collect();
-            build_craft_sparkline(progress_series, quality_series, winrate_series)
-        } else {
-            None
+        let overlay_cfg = self.build_worker_overlay_config();
+        let ctx = LiveOverlayBuildContext {
+            live: &self.live,
+            live_points: &self.live_points,
+            dat_snapshot: self.dat_snapshot.as_ref(),
+            selected_job: self.config.selected_job,
+            speed_mode: self.config.speed_mode(),
+            roi_calibration: self.config.roi_calibration,
+            experimental_cosmic_mission_mode: self.config.experimental_cosmic_mission_mode,
+            sim_mode: self.sim_mode,
+            overlay_cfg: &overlay_cfg,
+            last_resolved_hud_dock_side: self.get_last_resolved_hud_dock_side(),
         };
-
-        let recipe_source_tag = if self.live.is_crafting {
-            if self.live.recipe_identified {
-                Some(format!("自动识别 · {}", self.live.recipe_category.label()))
-            } else {
-                Some("等待识别".to_string())
-            }
-        } else {
-            None
-        };
-
-        let viewport_size = self.effective_overlay_viewport_size();
-        let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
-            || self.live.cosmic_steady_hand_max_charges > 0
-            || self.live.material_miracle_charges > 0
-            || self.live.material_miracle_max_charges > 0
-            || self.live.recommendations.iter().any(|r| {
-                matches!(
-                    r.action,
-                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
-                )
-            });
-        let synthesis_rect = self.live.synthesis_window_rect.or_else(|| {
-            self.dat_snapshot.as_ref().and_then(|snap| {
-                ffprofile::AddonGeometryProjector::new(
-                    &snap.addon,
-                    &snap.cfg,
-                    viewport_size,
-                    self.config.roi_calibration,
-                )
-                .with_buffer_to_game_scale(self.live.buffer_to_game_scale)
-                .project_addon("Synthesis")
-            })
-        });
-        let obstacle_rects = self
-            .dat_snapshot
-            .as_ref()
-            .map(|snap| {
-                collect_addon_hud_obstacles(
-                    snap,
-                    viewport_size,
-                    &self.config.roi_calibration,
-                    self.live.buffer_to_game_scale,
-                    self.live.character_panel_open,
-                    action_contents_visible,
-                )
-            })
-            .unwrap_or_default();
-
-        let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
-        ExpertHudSnapshot {
-            recipe_name: if self.live.is_crafting {
-                if self.live.recipe_identified {
-                    self.live.recipe_name.clone()
-                } else {
-                    "正在识别配方…".to_string()
-                }
-            } else if !dat_loaded {
-                "未配置 FF14 目录".to_string()
-            } else {
-                "等待制作".to_string()
-            },
-            recipe_source_tag,
-            target_quality: (crafting_identified && self.live.target_quality > 0)
-                .then_some(self.live.target_quality),
-            warning_banner: crafting_identified
-                .then(|| self.live.low_winrate_warning.clone())
-                .flatten(),
-            info_hint: if !dat_loaded {
-                Some("未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定".to_string())
-            } else if self.live.is_crafting && !self.live.recipe_identified {
-                Some("已检测到制作窗口，等待参数稳定以锁定配方".to_string())
-            } else {
-                (!self.live.is_crafting).then(|| self.live.window_status_text.clone())
-            },
-            is_casting_transition: self.live.is_settling,
-            is_pending_solve: self.live.is_settling,
-            casting_transition_badge: self.live.settling_detail.clone(),
-            job: self.config.selected_job,
-            monitoring: self.live.monitoring,
-            is_crafting: self.live.is_crafting,
-            dat_loaded,
-            capture_latency_ms: self.live.capture_ms,
-            step: self.live.is_crafting.then_some(self.live.step),
-            durability: (self.live.is_crafting && self.live.durability.max > 0)
-                .then_some(self.live.durability),
-            progress: (self.live.is_crafting && self.live.progress.max > 0)
-                .then_some(self.live.progress),
-            quality: (self.live.is_crafting && self.live.quality.max > 0)
-                .then_some(self.live.quality),
-            cp: self.live.is_crafting.then_some(self.live.cp),
-            condition: self.live.is_crafting.then_some(self.live.condition),
-            buff_capsules: self.live.active_buffs.clone(),
-            recommendations: if self.live.is_settling || !crafting_identified {
-                Vec::new()
-            } else {
-                recs
-            },
-            simulations: self.live.simulations,
-            solve_elapsed_ms: self.live.solve_elapsed_ms.round() as u64,
-            solve_elapsed_us: self.live.solve_elapsed_us,
-            engine_badge: Some(self.live.engine_badge.clone()),
-            stance_badge: self
-                .active_model
-                .capabilities
-                .supports_step_penalty_slider()
-                .then(|| self.stance_label()),
-            expected_remaining_steps: self
-                .active_model
-                .capabilities
-                .supports_expected_steps()
-                .then_some(self.live.expected_remaining_steps)
-                .flatten(),
-            win_prob: self
-                .live
-                .terminal_outcome
-                .map(|t| t.win_prob)
-                .or_else(|| self.live.top1().map(|r| r.win_prob)),
-            in_deterministic_kill_zone: self.live.in_deterministic_kill_zone,
-            anchor: self.config.overlay_anchor.to_hud_anchor(),
-            margin: (self.config.overlay_margin_x, self.config.overlay_margin_y),
-            show_hud_card: self.config.overlay_layers.craft_hud
-                && self.config.hud_mode != HudMode::Hidden,
-            show_hotbar_highlight: self.config.overlay_layers.hotbar_highlight,
-            show_secondary_hotbar_highlight: self.config.overlay_show_secondary_highlight,
-            hide_when_idle: self.config.overlay_hide_when_idle,
-            compact_mode: self.config.overlay_compact_mode,
-            show_sparkline: self.config.overlay_show_sparkline,
-            sparkline,
-            hud_mode: self.config.hud_mode,
-            hud_dock_side: self.config.hud_dock_side,
-            hud_free_anchor: self.config.hud_free_anchor,
-            viewport_size,
-            buffer_to_game_scale: self.live.buffer_to_game_scale,
-            synthesis_rect,
-            obstacle_rects,
-            last_resolved_dock_side: self.last_resolved_hud_dock_side.get(),
-        }
+        build_overlay_hud_snapshot_shared(&ctx)
     }
 
     /// `FFXIV.cfg` `ScreenMode` mapping (note: NOT ordered like the in-game radio buttons):
@@ -4273,198 +3898,22 @@ impl AppState {
     }
 
     pub fn build_live_overlay_scene(&self) -> OverlayScene {
-        // Keep scene opacity at 1.0: global user opacity is applied exactly once by
-        // `overlay_backend.set_opacity(config.overlay_opacity)` to prevent `opacity²` darkening.
-        let mut scene = OverlayScene::new();
-        let layers = self.config.overlay_layers;
-        let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
-        let synthesis_open = self
-            .live
-            .last_observation
-            .as_ref()
-            .is_some_and(|o| o.window_open);
-        let action_contents_visible = self.live.cosmic_duty_state.action_kind.is_some()
-            || self.live.cosmic_steady_hand_charges > 0
-            || self.live.cosmic_steady_hand_max_charges > 0
-            || self.live.material_miracle_charges > 0
-            || self.live.material_miracle_max_charges > 0
-            || self.live.recommendations.iter().any(|r| {
-                matches!(
-                    r.action,
-                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
-                )
-            });
-        let duty_steady_hand_charges = if self.live.cosmic_duty_state.action_kind.is_some() {
-            if self.config.experimental_cosmic_mission_mode
-                && let Some(active_m) = self.live.cosmic_mission.state.active()
-            {
-                let max_charges = active_m
-                    .duty_charges_max_known
-                    .max(active_m.duty_initial_charges)
-                    .max(self.live.cosmic_duty_state.recipe_max_charges);
-                let rem = if self.live.cosmic_duty_state.action_contents_exhausted {
-                    0
-                } else {
-                    active_m.duty_charges_left
-                };
-                (max_charges > 0).then_some((rem, max_charges))
-            } else {
-                let max_charges = self.live.cosmic_duty_state.recipe_max_charges;
-                (max_charges > 0).then(|| {
-                    (
-                        self.live.cosmic_duty_state.effective_remaining(),
-                        max_charges,
-                    )
-                })
-            }
-        } else if self.live.cosmic_steady_hand_max_charges > 0 {
-            Some((
-                self.live.cosmic_steady_hand_charges,
-                self.live.cosmic_steady_hand_max_charges,
-            ))
-        } else if self.live.material_miracle_max_charges > 0 {
-            Some((
-                self.live.material_miracle_charges,
-                self.live.material_miracle_max_charges,
-            ))
-        } else {
-            None
+        let overlay_cfg = self.build_worker_overlay_config();
+        let ctx = LiveOverlayBuildContext {
+            live: &self.live,
+            live_points: &self.live_points,
+            dat_snapshot: self.dat_snapshot.as_ref(),
+            selected_job: self.config.selected_job,
+            speed_mode: self.config.speed_mode(),
+            roi_calibration: self.config.roi_calibration,
+            experimental_cosmic_mission_mode: self.config.experimental_cosmic_mission_mode,
+            sim_mode: self.sim_mode,
+            overlay_cfg: &overlay_cfg,
+            last_resolved_hud_dock_side: self.get_last_resolved_hud_dock_side(),
         };
-        let visibility = DebugOverlayWindowVisibility {
-            synthesis_open,
-            character_panel_open: self.live.character_panel_open,
-            action_contents_visible,
-            duty_action_layout_mode: self.live.duty_action_layout_mode,
-            duty_steady_hand_charges,
-        };
-        let cp_reading = self
-            .live
-            .last_observation
-            .as_ref()
-            .and_then(|o| o.cp)
-            .or_else(|| self.live.is_crafting.then_some(self.live.cp));
-        let locked_synthesis_cal =
-            if synthesis_open && let Some(locked_rect) = self.live.synthesis_window_rect {
-                let (base_width, base_height) = self
-                    .dat_snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.addon.get_by_name("Synthesis"))
-                    .map(|entry| {
-                        (
-                            f32::from(entry.width.max(1)),
-                            f32::from(entry.height.max(1)),
-                        )
-                    })
-                    .unwrap_or((476.0, 379.0));
-                Some(WindowCalibration {
-                    origin_x: locked_rect.x,
-                    origin_y: locked_rect.y,
-                    eff_scale: (locked_rect.width / base_width + locked_rect.height / base_height)
-                        * 0.5,
-                    base_width,
-                    base_height,
-                })
-            } else {
-                None
-            };
-
-        // 1. 调试层：严格遵循 `self.config.overlay_layers` 掩码按需构建；
-        //    简洁模式下完全跳过 `LAYER_ADDON_LAYOUT`（避免重复重建 `SkillDispatchTable` 与上百热键栏图元）
-        //    与 `LAYER_VISION_ROIS`（避免波动字段污染 `OverlayScene` 脏检查）。
-        if let Some(ref snap) = self.dat_snapshot {
-            if layers.addon_layout {
-                scene.extend_from(build_addon_layout_scene_with_visibility(
-                    snap,
-                    self.config.selected_job,
-                    frame_size,
-                    &self.config.roi_calibration,
-                    self.live.buffer_to_game_scale,
-                    synthesis_open
-                        .then_some(self.live.synthesis_window_rect)
-                        .flatten(),
-                    self.live.synthesis_relocation_offset,
-                    visibility,
-                ));
-            }
-            if layers.vision_roi {
-                scene.extend_from(build_auxiliary_vision_roi_scene(
-                    snap,
-                    frame_size,
-                    &self.config.roi_calibration,
-                    self.live.buffer_to_game_scale,
-                    synthesis_open,
-                    cp_reading,
-                    self.live.character_panel_open,
-                    self.live.last_character_stats.as_ref(),
-                ));
-            }
-        }
-
-        if layers.vision_roi
-            && let Some(ref locked_cal) = locked_synthesis_cal
-        {
-            scene.extend_from(build_vision_roi_scene(
-                locked_cal,
-                &self.live.synthesis_rois,
-                self.live.last_observation.as_ref(),
-            ));
-        }
-
-        // 1b. 实验性宇宙探索调试框（仅在调试模式且开启实验性宇宙任务模式、非制作中绘制，简洁模式绝不绘制）
-        if self.config.experimental_cosmic_mission_mode && layers.vision_roi && !synthesis_open {
-            scene.extend_from(build_cosmic_windows_debug_scene(
-                self.dat_snapshot.as_ref(),
-                frame_size,
-                &self.config.roi_calibration,
-                self.live.buffer_to_game_scale,
-                self.live.cosmic_windows_debug.as_ref(),
-            ));
-        }
-
-        // 2. 共享关键识别框与实时读数层（简洁模式默认开启，与调试模式完全共用，零重复实现）
-        if layers.key_readings {
-            let duty_rec_count = if self.config.overlay_show_secondary_highlight {
-                2
-            } else {
-                1
-            };
-            let duty_action_recommended = self
-                .live
-                .recommendations
-                .iter()
-                .take(duty_rec_count)
-                .any(|r| {
-                    matches!(
-                        r.action,
-                        ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
-                    )
-                });
-            scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
-                snapshot: self.dat_snapshot.as_ref(),
-                frame_size,
-                calibration: &self.config.roi_calibration,
-                buffer_to_game_scale: self.live.buffer_to_game_scale,
-                synthesis_calibration: locked_synthesis_cal.as_ref(),
-                synthesis_rois: &self.live.synthesis_rois,
-                observation: self.live.last_observation.as_ref(),
-                cp_reading,
-                action_contents_visible,
-                duty_action_recommended,
-                duty_action_layout_mode: self.live.duty_action_layout_mode,
-                duty_steady_hand_charges,
-                character_panel_open: self.live.character_panel_open,
-                character_stats: self.live.last_character_stats.as_ref(),
-            }));
-        }
-
-        // 3. 推荐决策 HUD 横条与下一步技能高亮层
-        if layers.craft_hud || layers.hotbar_highlight {
-            let (copilot_scene, resolved_side) =
-                build_expert_copilot_scene_with_placement(&self.build_overlay_hud_snapshot());
-            if let Some(side) = resolved_side {
-                self.last_resolved_hud_dock_side.set(Some(side));
-            }
-            scene.extend_from(copilot_scene);
+        let (scene, resolved_side) = build_live_overlay_scene_shared(&ctx);
+        if let Some(side) = resolved_side {
+            self.set_last_resolved_hud_dock_side(Some(side));
         }
         scene
     }
@@ -4604,6 +4053,7 @@ impl AppState {
                 self.overlay_backend
                     .set_enabled(self.config.overlay_enabled);
                 self.overlay_backend.set_paused(!self.live.monitoring);
+                self.push_worker_config();
                 if self.effective_overlay_active() {
                     self.sync_live_overlay_if_enabled();
                 }
@@ -4614,6 +4064,7 @@ impl AppState {
                 self.config.overlay_layers = crate::config::OverlayLayerFlags::from_preset(preset);
                 self.overlay_backend
                     .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4637,6 +4088,7 @@ impl AppState {
                 };
                 self.overlay_backend
                     .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4644,31 +4096,37 @@ impl AppState {
                 self.config.overlay_opacity = v.clamp(0.25, 1.0);
                 self.overlay_backend
                     .set_opacity(self.config.overlay_opacity);
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.mark_config_dirty();
             }
             Message::SetOverlayAnchor(anchor) => {
                 self.config.overlay_anchor = anchor;
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
             Message::SetOverlayHideWhenIdle(hide) => {
                 self.config.overlay_hide_when_idle = hide;
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
             Message::SetOverlayCompactMode(compact) => {
                 self.config.overlay_compact_mode = compact;
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
             Message::SetOverlayShowSparkline(show) => {
                 self.config.overlay_show_sparkline = show;
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
             Message::SetOverlayShowSecondaryHighlight(show) => {
                 self.config.overlay_show_secondary_highlight = show;
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4677,15 +4135,17 @@ impl AppState {
                 if mode != HudMode::Hidden {
                     self.config.overlay_layers.craft_hud = true;
                 }
-                self.last_resolved_hud_dock_side.set(None);
+                self.set_last_resolved_hud_dock_side(None);
                 self.overlay_backend
                     .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
             Message::SetHudDockSide(side) => {
                 self.config.hud_dock_side = side;
-                self.last_resolved_hud_dock_side.set(None);
+                self.set_last_resolved_hud_dock_side(None);
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4706,12 +4166,14 @@ impl AppState {
                     || (self.config.hud_free_anchor[1] - next[1]).abs() > 1e-4
                 {
                     self.config.hud_free_anchor = next;
+                    self.push_worker_config();
                     self.sync_live_overlay_if_enabled();
                     self.mark_config_dirty();
                 }
             }
             Message::ResetHudFreeAnchor => {
                 self.config.hud_free_anchor = default_hud_free_anchor();
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4720,6 +4182,7 @@ impl AppState {
                     (self.config.overlay_margin_x + dx).clamp(0.0, 240.0);
                 self.config.overlay_margin_y =
                     (self.config.overlay_margin_y + dy).clamp(0.0, 240.0);
+                self.push_worker_config();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -4730,6 +4193,7 @@ impl AppState {
                 self.overlay_backend.set_paused(!self.live.monitoring);
                 self.overlay_backend.set_enabled(true);
                 self.overlay_backend.request_surface_recreate();
+                self.push_worker_config();
                 if self.effective_overlay_active() {
                     self.sync_live_overlay_if_enabled();
                 }
@@ -5190,6 +4654,7 @@ impl AppState {
             }
             Message::DeleteReplaySession(id) => {
                 self.confirm_delete_replay_at = None;
+                self.flush_history_persist_worker();
                 match self.history_db.delete_session(&id) {
                     Ok(true) => {
                         self.replay_points.clear();
@@ -5504,6 +4969,7 @@ impl AppState {
             }
             Message::ClearHistoryDb => {
                 self.confirm_clear_history_at = None;
+                self.flush_history_persist_worker();
                 match self.history_db.clear_all() {
                     Ok(removed) => {
                         self.replay_points.clear();
@@ -5882,6 +5348,7 @@ impl AppState {
     }
 
     pub fn select_replay_session(&mut self, id: &str) {
+        self.flush_history_persist_worker();
         match self.history_db.load_session(id) {
             Ok(Some(rec)) => {
                 self.replay_points = chart_points_from_history_session(&rec);
@@ -6031,10 +5498,113 @@ impl AppState {
         }
     }
 
-    /// Execute ordered [`SessionPersistOp`] instructions produced by the single-source-of-truth
-    /// `CraftSessionMachine` against `self.history_db` (zero cross-timeout/cross-restart stitching).
+    /// Synchronously execute ordered [`SessionPersistOp`] instructions against `self.history_db`
+    /// (used by direct synchronous unit tests).
+    #[cfg(test)]
     pub fn execute_session_persist_ops(&mut self, ops: &[SessionPersistOp]) {
         self.execute_session_persist_ops_inner(ops, true);
+    }
+
+    fn build_history_persist_job(
+        &self,
+        ops: &[SessionPersistOp],
+        notify_telemetry: bool,
+    ) -> HistoryPersistJob {
+        let header = self.current_crafter_header();
+        let mut new_sessions = Vec::new();
+        for op in ops {
+            if let SessionPersistOp::Begin {
+                session_id,
+                started_at,
+                spec,
+                steps,
+                ..
+            } = op
+            {
+                let initial_quality = steps
+                    .first()
+                    .filter(|s| s.step == 1)
+                    .map_or(0, |s| s.quality);
+                new_sessions.push((
+                    session_id.clone(),
+                    self.build_new_history_session(
+                        session_id.clone(),
+                        *started_at,
+                        spec,
+                        initial_quality,
+                    ),
+                ));
+            }
+        }
+        HistoryPersistJob {
+            db: Arc::clone(&self.history_db),
+            header,
+            new_sessions,
+            ops: ops.to_vec(),
+            retention: self.config.history_retention_policy(),
+            display_limit: self.history_display_limit.max(30),
+            notify_telemetry,
+        }
+    }
+
+    fn enqueue_session_persist_ops(&mut self, ops: &[SessionPersistOp], notify_telemetry: bool) {
+        if ops.is_empty() || !self.config.history_enabled {
+            return;
+        }
+        if self.async_history_persist {
+            let job = self.build_history_persist_job(ops, notify_telemetry);
+            self.history_persist_worker.enqueue(job);
+        } else {
+            self.execute_session_persist_ops_inner(ops, notify_telemetry);
+        }
+    }
+
+    fn apply_history_persist_done(&mut self, done: HistoryPersistDone) {
+        if done.touched_db {
+            if let Some(stats) = done.stats {
+                self.history_stats = stats;
+            }
+            if let Some(recent) = done.recent {
+                self.history_recent = recent;
+                if let Some(ref sel_id) = self.selected_replay_id {
+                    self.selected_replay_summary = self
+                        .history_recent
+                        .iter()
+                        .find(|s| s.id == *sel_id)
+                        .cloned();
+                    if self.selected_replay_summary.is_none()
+                        && self
+                            .selected_replay_record
+                            .as_ref()
+                            .is_some_and(|r| r.outcome == HistoryOutcome::Aborted)
+                    {
+                        self.selected_replay_id = None;
+                        self.selected_replay_record = None;
+                        self.chart_mode = ChartSourceMode::Live;
+                    }
+                }
+            }
+            self.sync_telemetry_status_from_history_stats();
+        }
+        if done.finalized_any && done.notify_telemetry {
+            self.telemetry.notify_session_finalized();
+        }
+    }
+
+    pub(crate) fn poll_history_persist_results(&mut self) {
+        for done in self.history_persist_worker.drain_done() {
+            self.apply_history_persist_done(done);
+        }
+    }
+
+    pub(crate) fn flush_history_persist_worker(&mut self) {
+        self.history_persist_worker.flush();
+        self.poll_history_persist_results();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_async_history_persist_for_test(&mut self, enabled: bool) {
+        self.async_history_persist = enabled;
     }
 
     fn execute_session_persist_ops_inner(
@@ -6045,120 +5615,9 @@ impl AppState {
         if ops.is_empty() || !self.config.history_enabled {
             return;
         }
-        let mut touched_db = false;
-        let mut finalized_any = false;
-        let header = self.current_crafter_header();
-
-        for op in ops {
-            match op {
-                SessionPersistOp::Begin {
-                    session_id,
-                    started_at,
-                    spec,
-                    steps,
-                    final_progress,
-                    final_quality,
-                    total_steps,
-                } => {
-                    let converted = Self::convert_session_steps(steps);
-                    let initial_quality = steps
-                        .first()
-                        .filter(|s| s.step == 1)
-                        .map_or(0, |s| s.quality);
-                    let new_sess = self.build_new_history_session(
-                        session_id.clone(),
-                        *started_at,
-                        spec,
-                        initial_quality,
-                    );
-                    if self.history_db.begin_session(&new_sess).is_ok() {
-                        let _ = self.history_db.update_session_progress(
-                            session_id,
-                            &HistoryProgressUpdate {
-                                steps: &converted,
-                                final_progress: *final_progress,
-                                final_quality: *final_quality,
-                                total_steps: *total_steps,
-                            },
-                        );
-                        touched_db = true;
-                    }
-                }
-                SessionPersistOp::UpsertStep {
-                    session_id,
-                    steps,
-                    final_progress,
-                    final_quality,
-                    total_steps,
-                } => {
-                    let converted = Self::convert_session_steps(steps);
-                    let _ = self
-                        .history_db
-                        .update_session_crafter_header(session_id, &header);
-                    if self
-                        .history_db
-                        .update_session_progress(
-                            session_id,
-                            &HistoryProgressUpdate {
-                                steps: &converted,
-                                final_progress: *final_progress,
-                                final_quality: *final_quality,
-                                total_steps: *total_steps,
-                            },
-                        )
-                        .is_ok()
-                    {
-                        touched_db = true;
-                    }
-                }
-                SessionPersistOp::Finalize {
-                    session_id,
-                    outcome,
-                    ended_at,
-                    steps,
-                    final_progress,
-                    final_quality,
-                    total_steps,
-                    ..
-                } => {
-                    let converted = Self::convert_session_steps(steps);
-                    let _ = self
-                        .history_db
-                        .update_session_crafter_header(session_id, &header);
-                    let hist_outcome = match outcome {
-                        SessionTerminalKind::Completed => HistoryOutcome::Completed,
-                        SessionTerminalKind::Broken => HistoryOutcome::Broken,
-                        SessionTerminalKind::Aborted => HistoryOutcome::Aborted,
-                    };
-                    if self
-                        .history_db
-                        .finish_session(
-                            session_id,
-                            hist_outcome,
-                            *ended_at,
-                            &HistoryProgressUpdate {
-                                steps: &converted,
-                                final_progress: *final_progress,
-                                final_quality: *final_quality,
-                                total_steps: *total_steps,
-                            },
-                            &self.config.history_retention_policy(),
-                        )
-                        .is_ok()
-                    {
-                        touched_db = true;
-                        finalized_any = true;
-                    }
-                }
-            }
-        }
-
-        if touched_db {
-            self.refresh_history_cache();
-        }
-        if finalized_any && notify_telemetry {
-            self.telemetry.notify_session_finalized();
-        }
+        let job = self.build_history_persist_job(ops, notify_telemetry);
+        let done = execute_history_persist_job_sync(&job);
+        self.apply_history_persist_done(done);
     }
 
     fn build_model_manager(&self) -> Result<ModelManager, rl_models::ModelError> {
@@ -6233,6 +5692,7 @@ impl AppState {
     }
 
     fn apply_retention_days_now(&mut self, days: Option<u32>) {
+        self.flush_history_persist_worker();
         self.config.history_max_days = days;
         let _ = self
             .history_db
@@ -6242,6 +5702,7 @@ impl AppState {
     }
 
     fn apply_retention_mb_now(&mut self, mb: Option<u32>) {
+        self.flush_history_persist_worker();
         self.config.history_max_mb = mb;
         let _ = self
             .history_db
@@ -7293,6 +6754,7 @@ impl AppState {
             buffer_to_game_scale: 1.0,
             capture_ms: Some(11.4),
             capture_backend_label: "ext-image-copy-capture-v1".to_string(),
+            capture_degraded: None,
             session_phase: SessionPhase::Crafting,
             is_crafting: true,
             recipe_identified: true,
@@ -7885,6 +7347,980 @@ pub fn chart_points_from_craft_log(session: &CraftLogSession) -> Vec<ChartPoint>
     }
 
     pts
+}
+
+pub(crate) struct LiveOverlayBuildContext<'a> {
+    pub live: &'a LiveCraftView,
+    pub live_points: &'a [ChartPoint],
+    pub dat_snapshot: Option<&'a FfxivProfileSnapshot>,
+    pub selected_job: DoHJob,
+    pub speed_mode: craft_rl::SpeedPreferenceMode,
+    pub roi_calibration: CalibrationOffset,
+    pub experimental_cosmic_mission_mode: bool,
+    pub sim_mode: bool,
+    pub overlay_cfg: &'a WorkerOverlayConfig,
+    pub last_resolved_hud_dock_side: Option<ResolvedDockSide>,
+}
+
+pub(crate) fn compute_overlay_viewport_size(
+    frame_size: Option<(u32, u32)>,
+    dat_snapshot: Option<&FfxivProfileSnapshot>,
+) -> (u32, u32) {
+    if let Some((w, h)) = frame_size.filter(|&(w, h)| w > 0 && h > 0) {
+        return (w, h);
+    }
+    if let Some(snap) = dat_snapshot {
+        let screen_mode = snap
+            .cfg
+            .get("ScreenMode")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(snap.cfg.screen_mode);
+        if screen_mode != 0 {
+            let fw = snap
+                .cfg
+                .get("FullScreenWidth")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let fh = snap
+                .cfg
+                .get("FullScreenHeight")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if fw > 0 && fh > 0 {
+                return (fw, fh);
+            }
+        }
+        if snap.cfg.screen_width > 0 && snap.cfg.screen_height > 0 {
+            return (snap.cfg.screen_width, snap.cfg.screen_height);
+        }
+    }
+    (1920, 1080)
+}
+
+fn compute_stance_label_for_overlay(
+    speed_mode: craft_rl::SpeedPreferenceMode,
+    live: &LiveCraftView,
+) -> String {
+    match speed_mode {
+        craft_rl::SpeedPreferenceMode::Auto => {
+            if let Some(ref lbl) = live.auto_stance_label
+                && !lbl.is_empty()
+            {
+                return lbl.clone();
+            }
+            let u = live.effective_speed_u.unwrap_or_else(|| {
+                let win_prob = live
+                    .top1()
+                    .map(|r| r.win_prob)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                compute_auto_speed_pref(win_prob)
+            });
+            if u < 0.20 {
+                "自动·求稳".to_string()
+            } else if u < 0.65 {
+                "自动·均衡".to_string()
+            } else {
+                "自动·提速".to_string()
+            }
+        }
+        craft_rl::SpeedPreferenceMode::Manual(raw_u) => {
+            let u = raw_u.clamp(0.0, 1.0);
+            if u < 0.25 {
+                "手动·求稳".to_string()
+            } else if u < 0.70 {
+                "手动·均衡".to_string()
+            } else {
+                "手动·极速".to_string()
+            }
+        }
+    }
+}
+
+pub(crate) fn build_overlay_hud_snapshot_shared(
+    ctx: &LiveOverlayBuildContext<'_>,
+) -> ExpertHudSnapshot {
+    let live = ctx.live;
+    let cfg = ctx.overlay_cfg;
+    let recs: Vec<ExpertHudRecommendation> = live
+        .recommendations
+        .iter()
+        .map(|r| ExpertHudRecommendation {
+            action: r.action,
+            name_cn: r.name_cn.clone(),
+            shortcut_label: r.keybind.clone(),
+            hotbar_slot_rect: if cfg.overlay_layers.hotbar_highlight {
+                r.hotbar_slot_rect
+            } else {
+                None
+            },
+            missing_from_hotbar: r.missing_from_hotbar,
+            expected_quality: r.expected_quality,
+            max_quality_prob: r.win_prob,
+            completion_prob: r.completion_prob,
+            visits: r.visits,
+            policy_prior: r.policy_prior,
+            delta_cp: r.delta_cp,
+            delta_durability: r.delta_durability,
+            strategy_tag: r.reason_tag.clone(),
+        })
+        .collect();
+
+    let crafting_identified = live.is_crafting && live.recipe_identified;
+    let sparkline = if crafting_identified {
+        let progress_series: Vec<f32> = ctx
+            .live_points
+            .iter()
+            .map(|p| p.progress_pct / 100.0)
+            .collect();
+        let quality_series: Vec<f32> = ctx
+            .live_points
+            .iter()
+            .map(|p| p.quality_pct / 100.0)
+            .collect();
+        let winrate_series: Vec<f32> = ctx
+            .live_points
+            .iter()
+            .map(|p| p.winrate_pct / 100.0)
+            .collect();
+        build_craft_sparkline(progress_series, quality_series, winrate_series)
+    } else {
+        None
+    };
+
+    let recipe_source_tag = if live.is_crafting {
+        if live.recipe_identified {
+            Some(format!("自动识别 · {}", live.recipe_category.label()))
+        } else {
+            Some("等待识别".to_string())
+        }
+    } else {
+        None
+    };
+
+    let viewport_size = compute_overlay_viewport_size(live.frame_size, ctx.dat_snapshot);
+    let action_contents_visible = live.cosmic_steady_hand_charges > 0
+        || live.cosmic_steady_hand_max_charges > 0
+        || live.material_miracle_charges > 0
+        || live.material_miracle_max_charges > 0
+        || live.recommendations.iter().any(|r| {
+            matches!(
+                r.action,
+                ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+            )
+        });
+    let synthesis_rect = live.synthesis_window_rect.or_else(|| {
+        ctx.dat_snapshot.and_then(|snap| {
+            ffprofile::AddonGeometryProjector::new(
+                &snap.addon,
+                &snap.cfg,
+                viewport_size,
+                ctx.roi_calibration,
+            )
+            .with_buffer_to_game_scale(live.buffer_to_game_scale)
+            .project_addon("Synthesis")
+        })
+    });
+    let obstacle_rects = ctx
+        .dat_snapshot
+        .map(|snap| {
+            collect_addon_hud_obstacles(
+                snap,
+                viewport_size,
+                &ctx.roi_calibration,
+                live.buffer_to_game_scale,
+                live.character_panel_open,
+                action_contents_visible,
+            )
+        })
+        .unwrap_or_default();
+
+    let dat_loaded = ctx.dat_snapshot.is_some() || ctx.sim_mode;
+    ExpertHudSnapshot {
+        recipe_name: if live.is_crafting {
+            if live.recipe_identified {
+                live.recipe_name.clone()
+            } else {
+                "正在识别配方…".to_string()
+            }
+        } else if !dat_loaded {
+            "未配置 FF14 目录".to_string()
+        } else {
+            "等待制作".to_string()
+        },
+        recipe_source_tag,
+        target_quality: (crafting_identified && live.target_quality > 0)
+            .then_some(live.target_quality),
+        warning_banner: crafting_identified
+            .then(|| live.low_winrate_warning.clone())
+            .flatten(),
+        info_hint: if !dat_loaded {
+            Some("未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定".to_string())
+        } else if live.is_crafting && !live.recipe_identified {
+            Some("已检测到制作窗口，等待参数稳定以锁定配方".to_string())
+        } else {
+            (!live.is_crafting).then(|| live.window_status_text.clone())
+        },
+        is_casting_transition: live.is_settling,
+        is_pending_solve: live.is_settling,
+        casting_transition_badge: live.settling_detail.clone(),
+        job: ctx.selected_job,
+        monitoring: live.monitoring,
+        is_crafting: live.is_crafting,
+        dat_loaded,
+        capture_latency_ms: live.capture_ms,
+        step: live.is_crafting.then_some(live.step),
+        durability: (live.is_crafting && live.durability.max > 0).then_some(live.durability),
+        progress: (live.is_crafting && live.progress.max > 0).then_some(live.progress),
+        quality: (live.is_crafting && live.quality.max > 0).then_some(live.quality),
+        cp: live.is_crafting.then_some(live.cp),
+        condition: live.is_crafting.then_some(live.condition),
+        buff_capsules: live.active_buffs.clone(),
+        recommendations: if live.is_settling || !crafting_identified {
+            Vec::new()
+        } else {
+            recs
+        },
+        simulations: live.simulations,
+        solve_elapsed_ms: live.solve_elapsed_ms.round() as u64,
+        solve_elapsed_us: live.solve_elapsed_us,
+        engine_badge: Some(live.engine_badge.clone()),
+        stance_badge: cfg
+            .supports_step_penalty_slider
+            .then(|| compute_stance_label_for_overlay(ctx.speed_mode, live)),
+        expected_remaining_steps: cfg
+            .supports_expected_steps
+            .then_some(live.expected_remaining_steps)
+            .flatten(),
+        win_prob: live
+            .terminal_outcome
+            .map(|t| t.win_prob)
+            .or_else(|| live.top1().map(|r| r.win_prob)),
+        in_deterministic_kill_zone: live.in_deterministic_kill_zone,
+        anchor: cfg.overlay_anchor.to_hud_anchor(),
+        margin: (cfg.overlay_margin_x, cfg.overlay_margin_y),
+        show_hud_card: cfg.overlay_layers.craft_hud && cfg.hud_mode != HudMode::Hidden,
+        show_hotbar_highlight: cfg.overlay_layers.hotbar_highlight,
+        show_secondary_hotbar_highlight: cfg.overlay_show_secondary_highlight,
+        hide_when_idle: cfg.overlay_hide_when_idle,
+        compact_mode: cfg.overlay_compact_mode,
+        show_sparkline: cfg.overlay_show_sparkline,
+        sparkline,
+        hud_mode: cfg.hud_mode,
+        hud_dock_side: cfg.hud_dock_side,
+        hud_free_anchor: cfg.hud_free_anchor,
+        viewport_size,
+        buffer_to_game_scale: live.buffer_to_game_scale,
+        synthesis_rect,
+        obstacle_rects,
+        last_resolved_dock_side: ctx.last_resolved_hud_dock_side,
+    }
+}
+
+pub(crate) fn build_live_overlay_scene_shared(
+    ctx: &LiveOverlayBuildContext<'_>,
+) -> (OverlayScene, Option<ResolvedDockSide>) {
+    // Keep scene opacity at 1.0: global user opacity is applied exactly once by
+    // `overlay_backend.set_opacity(config.overlay_opacity)` to prevent `opacity²` darkening.
+    let mut scene = OverlayScene::new();
+    let live = ctx.live;
+    let cfg = ctx.overlay_cfg;
+    let layers = cfg.overlay_layers;
+    let frame_size = live.frame_size.unwrap_or((1920, 1080));
+    let synthesis_open = live
+        .last_observation
+        .as_ref()
+        .is_some_and(|o| o.window_open);
+    let action_contents_visible = live.cosmic_duty_state.action_kind.is_some()
+        || live.cosmic_steady_hand_charges > 0
+        || live.cosmic_steady_hand_max_charges > 0
+        || live.material_miracle_charges > 0
+        || live.material_miracle_max_charges > 0
+        || live.recommendations.iter().any(|r| {
+            matches!(
+                r.action,
+                ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+            )
+        });
+    let duty_steady_hand_charges = if live.cosmic_duty_state.action_kind.is_some() {
+        if ctx.experimental_cosmic_mission_mode
+            && let Some(active_m) = live.cosmic_mission.state.active()
+        {
+            let max_charges = active_m
+                .duty_charges_max_known
+                .max(active_m.duty_initial_charges)
+                .max(live.cosmic_duty_state.recipe_max_charges);
+            let rem = if live.cosmic_duty_state.action_contents_exhausted {
+                0
+            } else {
+                active_m.duty_charges_left
+            };
+            (max_charges > 0).then_some((rem, max_charges))
+        } else {
+            let max_charges = live.cosmic_duty_state.recipe_max_charges;
+            (max_charges > 0).then(|| (live.cosmic_duty_state.effective_remaining(), max_charges))
+        }
+    } else if live.cosmic_steady_hand_max_charges > 0 {
+        Some((
+            live.cosmic_steady_hand_charges,
+            live.cosmic_steady_hand_max_charges,
+        ))
+    } else if live.material_miracle_max_charges > 0 {
+        Some((
+            live.material_miracle_charges,
+            live.material_miracle_max_charges,
+        ))
+    } else {
+        None
+    };
+    let visibility = DebugOverlayWindowVisibility {
+        synthesis_open,
+        character_panel_open: live.character_panel_open,
+        action_contents_visible,
+        duty_action_layout_mode: live.duty_action_layout_mode,
+        duty_steady_hand_charges,
+    };
+    let cp_reading = live
+        .last_observation
+        .as_ref()
+        .and_then(|o| o.cp)
+        .or_else(|| live.is_crafting.then_some(live.cp));
+    let locked_synthesis_cal = if synthesis_open
+        && let Some(locked_rect) = live.synthesis_window_rect
+    {
+        let (base_width, base_height) = ctx
+            .dat_snapshot
+            .and_then(|snap| snap.addon.get_by_name("Synthesis"))
+            .map(|entry| {
+                (
+                    f32::from(entry.width.max(1)),
+                    f32::from(entry.height.max(1)),
+                )
+            })
+            .unwrap_or((476.0, 379.0));
+        Some(WindowCalibration {
+            origin_x: locked_rect.x,
+            origin_y: locked_rect.y,
+            eff_scale: (locked_rect.width / base_width + locked_rect.height / base_height) * 0.5,
+            base_width,
+            base_height,
+        })
+    } else {
+        None
+    };
+
+    // 1. 调试层：严格遵循 `cfg.overlay_layers` 掩码按需构建；
+    //    简洁模式下完全跳过 `LAYER_ADDON_LAYOUT` 与 `LAYER_VISION_ROIS`。
+    if let Some(snap) = ctx.dat_snapshot {
+        if layers.addon_layout {
+            scene.extend_from(build_addon_layout_scene_with_visibility(
+                snap,
+                ctx.selected_job,
+                frame_size,
+                &ctx.roi_calibration,
+                live.buffer_to_game_scale,
+                synthesis_open
+                    .then_some(live.synthesis_window_rect)
+                    .flatten(),
+                live.synthesis_relocation_offset,
+                visibility,
+            ));
+        }
+        if layers.vision_roi {
+            scene.extend_from(build_auxiliary_vision_roi_scene(
+                snap,
+                frame_size,
+                &ctx.roi_calibration,
+                live.buffer_to_game_scale,
+                synthesis_open,
+                cp_reading,
+                live.character_panel_open,
+                live.last_character_stats.as_ref(),
+            ));
+        }
+    }
+
+    if layers.vision_roi
+        && let Some(ref locked_cal) = locked_synthesis_cal
+    {
+        scene.extend_from(build_vision_roi_scene(
+            locked_cal,
+            &live.synthesis_rois,
+            live.last_observation.as_ref(),
+        ));
+    }
+
+    // 1b. 实验性宇宙探索调试框（仅在调试模式且开启实验性宇宙任务模式、非制作中绘制）
+    if ctx.experimental_cosmic_mission_mode && layers.vision_roi && !synthesis_open {
+        scene.extend_from(build_cosmic_windows_debug_scene(
+            ctx.dat_snapshot,
+            frame_size,
+            &ctx.roi_calibration,
+            live.buffer_to_game_scale,
+            live.cosmic_windows_debug.as_ref(),
+        ));
+    }
+
+    // 2. 共享关键识别框与实时读数层
+    if layers.key_readings {
+        let duty_rec_count = if cfg.overlay_show_secondary_highlight {
+            2
+        } else {
+            1
+        };
+        let duty_action_recommended = live.recommendations.iter().take(duty_rec_count).any(|r| {
+            matches!(
+                r.action,
+                ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+            )
+        });
+        scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
+            snapshot: ctx.dat_snapshot,
+            frame_size,
+            calibration: &ctx.roi_calibration,
+            buffer_to_game_scale: live.buffer_to_game_scale,
+            synthesis_calibration: locked_synthesis_cal.as_ref(),
+            synthesis_rois: &live.synthesis_rois,
+            observation: live.last_observation.as_ref(),
+            cp_reading,
+            action_contents_visible,
+            duty_action_recommended,
+            duty_action_layout_mode: live.duty_action_layout_mode,
+            duty_steady_hand_charges,
+            character_panel_open: live.character_panel_open,
+            character_stats: live.last_character_stats.as_ref(),
+        }));
+    }
+
+    // 3. 推荐决策 HUD 横条与下一步技能高亮层
+    let mut resolved_side_out = None;
+    if layers.craft_hud || layers.hotbar_highlight {
+        let (copilot_scene, resolved_side) =
+            build_expert_copilot_scene_with_placement(&build_overlay_hud_snapshot_shared(ctx));
+        resolved_side_out = resolved_side;
+        scene.extend_from(copilot_scene);
+    }
+    (scene, resolved_side_out)
+}
+
+/// Shared pure projection from [`RuntimeSamplePayload`] into [`LiveCraftView`] + chart points,
+/// used identically by both `icexiv-live-worker` (direct background overlay push) and `AppState`
+/// (main-window dashboard observer).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_sample_to_live_view(
+    live: &mut LiveCraftView,
+    live_points: &mut Vec<ChartPoint>,
+    last_chart_step_key: &mut Option<(u16, u32, u32)>,
+    payload: &RuntimeSamplePayload,
+    selected_job: DoHJob,
+    effective_max_cp: u32,
+    roi_calibration: CalibrationOffset,
+    experimental_cosmic_mission_mode: bool,
+    dat_snapshot: Option<&FfxivProfileSnapshot>,
+) {
+    live.cosmic_mission = if experimental_cosmic_mission_mode {
+        payload.cosmic_mission_snapshot.clone()
+    } else {
+        CosmicMissionUiSnapshot::default()
+    };
+    live.cosmic_windows_debug = if experimental_cosmic_mission_mode {
+        payload.cosmic_windows_debug.clone()
+    } else {
+        None
+    };
+    live.window_connected = true;
+    live.window_temporarily_hidden = false;
+    live.capture_backend_label = payload.backend_name.clone();
+    live.capture_degraded = payload.capture_degraded.clone();
+    live.capture_ms = Some(payload.capture_ms);
+    live.frame_size = Some(payload.frame_size);
+    live.raw_frame_size = payload.raw_frame_size;
+    live.client_crop = payload.client_crop;
+    live.buffer_to_game_scale = payload.buffer_to_game_scale;
+    live.last_error = None;
+    live.synthesis_window_rect = payload.synthesis_window_rect;
+    live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
+    live.synthesis_rois = payload.synthesis_rois;
+    live.character_panel_open = payload.character_panel_open;
+    live.last_character_stats = payload.character_stats_reading.clone();
+    live.duty_action_layout_mode = payload.duty_action_layout_mode;
+    live.last_observation = Some(payload.observation.clone());
+    live.session_phase = payload.session_snapshot.phase;
+
+    if !payload.observation.window_open {
+        if let Some((outcome, final_st)) = payload.finished_session
+            && matches!(
+                outcome,
+                CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+            )
+        {
+            let fallback_win = Some(if outcome == CraftSessionOutcome::Completed {
+                100.0
+            } else {
+                0.0
+            });
+            let pt = build_chart_point(&final_st, &payload.spec, None, None, fallback_win);
+            upsert_chart_point(live_points, pt);
+        }
+
+        live.is_crafting = false;
+        live.is_settling = false;
+        live.settling_detail = None;
+        live.terminal_outcome = None;
+        live.in_deterministic_kill_zone = false;
+        live.expected_remaining_steps = None;
+        live.recommendations.clear();
+        live.low_winrate_warning = None;
+        if payload.session_snapshot.phase == SessionPhase::Suspended {
+            if payload.recipe_identified && payload.spec.max_progress > 0 {
+                live.apply_identified_craft_telemetry(&payload.spec, &payload.tracked_state);
+                live.cosmic_duty_state = payload.cosmic_duty_state;
+                live.recipe_identified = true;
+            }
+            live.window_status_text = format!(
+                "制作挂起 · 等待制作窗恢复 (#{})",
+                live.step
+                    .max(payload.session_snapshot.state.map_or(0, |s| s.step))
+            );
+        } else {
+            live.recipe_identified = false;
+            live.cosmic_duty_state = CosmicDutyCraftState::default();
+            live.window_status_text = format!(
+                "已连接 FF14（{}×{}）· 准备就绪",
+                payload.frame_size.0, payload.frame_size.1
+            );
+            *last_chart_step_key = None;
+        }
+        return;
+    }
+
+    if !payload.recipe_identified {
+        let has_core_reading =
+            payload.observation.durability.is_some() || payload.observation.progress.is_some();
+        if !live.is_crafting && !has_core_reading {
+            live.is_crafting = false;
+            live.recipe_identified = false;
+            live.is_settling = false;
+            live.settling_detail = None;
+            live.terminal_outcome = None;
+            live.in_deterministic_kill_zone = false;
+            live.expected_remaining_steps = None;
+            live.recommendations.clear();
+            live.low_winrate_warning = None;
+            live.window_status_text = format!(
+                "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
+                payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+            );
+            return;
+        }
+        live.is_crafting = true;
+        live.recipe_identified = false;
+        live.is_settling = false;
+        live.settling_detail = None;
+        live.terminal_outcome = None;
+        live.in_deterministic_kill_zone = false;
+        live.window_status_text = format!(
+            "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
+            payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+        );
+        live.recipe_id = None;
+        live.item_icon_id = None;
+        live.recipe_name = "正在识别配方…".to_string();
+        live.cosmic_steady_hand_charges = 0;
+        live.cosmic_steady_hand_max_charges = 0;
+        live.material_miracle_charges = 0;
+        live.material_miracle_max_charges = 0;
+        live.cosmic_duty_state = CosmicDutyCraftState::default();
+        live.step = payload.observation.step.unwrap_or(1);
+        live.condition = payload
+            .observation
+            .condition
+            .unwrap_or(CraftCondition::Normal);
+        live.progress = payload.observation.progress.unwrap_or(ValuePair::new(0, 0));
+        live.quality = payload.observation.quality.unwrap_or(ValuePair::new(0, 0));
+        live.target_quality = live.quality.max;
+        live.durability = payload
+            .observation
+            .durability
+            .unwrap_or(ValuePair::new(0, 0));
+        live.cp = payload
+            .observation
+            .cp
+            .unwrap_or_else(|| ValuePair::new(effective_max_cp, effective_max_cp));
+        live.active_buffs.clear();
+        live.solve_elapsed_ms = 0.0;
+        live.solve_elapsed_us = 0;
+        live.simulations = 0;
+        live.expected_remaining_steps = None;
+        live.recommendations.clear();
+        live.low_winrate_warning = None;
+        return;
+    }
+
+    let st = payload.tracked_state;
+    let spec = &payload.spec;
+    live.is_crafting = true;
+    live.recipe_identified = true;
+    live.is_settling = payload.casting_transition.is_casting_transition;
+    live.settling_detail = payload.casting_transition.badge_detail.clone();
+    live.terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
+    live.window_status_text = format!(
+        "已连接 FF14（{}×{} · {:.1}ms）",
+        payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+    );
+    live.apply_identified_craft_telemetry(spec, &st);
+    live.cosmic_duty_state = payload.cosmic_duty_state;
+
+    let dat_loaded = dat_snapshot.is_some();
+    let dispatch_table = dat_snapshot.map(|snap| {
+        SkillDispatchTable::build_with_scale_and_duty_mode(
+            selected_job,
+            snap,
+            payload.frame_size,
+            roi_calibration,
+            payload.buffer_to_game_scale,
+            live.duty_action_layout_mode,
+        )
+    });
+    if let Some(ref out) = payload.solve_output {
+        live.in_deterministic_kill_zone = out.in_deterministic_kill_zone;
+        live.engine_badge = if out.auto_stance_label.contains("Hybrid") {
+            "Hybrid-v2".to_string()
+        } else {
+            out.engine_used.short_badge().to_string()
+        };
+        live.solve_elapsed_us = out.elapsed_us;
+        live.solve_elapsed_ms = if out.elapsed_us > 0 {
+            out.elapsed_us as f32 / 1000.0
+        } else {
+            out.elapsed_ms as f32
+        };
+        live.simulations = out.simulations;
+        live.effective_speed_u = Some(out.effective_speed_pref);
+        live.auto_stance_label =
+            (!out.auto_stance_label.is_empty()).then(|| out.auto_stance_label.clone());
+        live.expected_remaining_steps = out.expected_remaining_steps;
+
+        live.recommendations = out
+            .recommendations
+            .iter()
+            .take(3)
+            .map(|r| {
+                let (kb, rect) = resolve_action_keybind_and_rect(r.action, dispatch_table.as_ref());
+                let missing_from_hotbar = dat_loaded && kb.is_none();
+                RecommendationView {
+                    action: r.action,
+                    name_cn: r.name_cn.clone(),
+                    keybind: kb,
+                    hotbar_slot_rect: rect,
+                    missing_from_hotbar,
+                    reason_tag: r.strategy_tag.clone(),
+                    win_prob: r.max_quality_prob,
+                    expected_quality: r.expected_quality,
+                    completion_prob: r.completion_prob,
+                    visits: r.visits,
+                    policy_prior: r.policy_prior,
+                    delta_cp: r.delta_cp,
+                    delta_durability: r.delta_durability,
+                    expected_remaining_steps: r.expected_remaining_steps,
+                }
+            })
+            .collect();
+
+        let top1_p_full = out
+            .recommendations
+            .first()
+            .map(|r| r.max_quality_prob.max(out.win_prob))
+            .unwrap_or(out.win_prob);
+        let top1_comp = out
+            .recommendations
+            .first()
+            .map(|r| r.completion_prob)
+            .unwrap_or(out.predicted_completion_prob);
+        live.low_winrate_warning = evaluate_low_winrate_alert(
+            st.step,
+            spec.max_quality > 0,
+            out.in_deterministic_kill_zone,
+            top1_p_full,
+            top1_comp,
+        )
+        .map(|a| a.message);
+    } else {
+        live.recommendations.clear();
+        live.low_winrate_warning = None;
+        live.in_deterministic_kill_zone = false;
+        live.expected_remaining_steps = None;
+    }
+
+    if !live.is_settling {
+        let live_top1_win = live
+            .top1()
+            .map(|r| r.win_prob)
+            .or_else(|| payload.solve_output.as_ref().map(|o| o.win_prob));
+        let live_top1_act = live.top1().map(|r| r.name_cn.as_str());
+        let spliced = chart_points_from_session_snapshot(
+            &payload.session_snapshot,
+            spec,
+            live_top1_win,
+            live_top1_act,
+        );
+        if !spliced.is_empty() {
+            *live_points = spliced;
+            *last_chart_step_key = Some((st.step, st.progress, st.quality));
+        }
+    }
+}
+
+struct HistoryPersistJob {
+    db: Arc<HistoryDb>,
+    header: HistoryCrafterHeader,
+    new_sessions: Vec<(String, NewHistorySession)>,
+    ops: Vec<SessionPersistOp>,
+    retention: RetentionPolicy,
+    display_limit: usize,
+    notify_telemetry: bool,
+}
+
+struct HistoryPersistDone {
+    touched_db: bool,
+    finalized_any: bool,
+    notify_telemetry: bool,
+    stats: Option<HistoryStorageStats>,
+    recent: Option<Vec<HistorySessionSummary>>,
+}
+
+enum HistoryPersistCmd {
+    Persist(Box<HistoryPersistJob>),
+    Flush(Sender<()>),
+    Shutdown,
+}
+
+/// Lightweight lazy background SQLite writer thread keeping `history.db` disk I/O off the UI thread.
+struct HistoryPersistWorker {
+    cmd_tx: Option<Sender<HistoryPersistCmd>>,
+    done_rx: Option<Receiver<HistoryPersistDone>>,
+    handle: Option<JoinHandle<()>>,
+    wake_ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl Drop for HistoryPersistWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl HistoryPersistWorker {
+    fn new() -> Self {
+        Self {
+            cmd_tx: None,
+            done_rx: None,
+            handle: None,
+            wake_ctx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_wake_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.wake_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.cmd_tx.is_some() {
+            return;
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel::<HistoryPersistCmd>();
+        let (done_tx, done_rx) = mpsc::channel::<HistoryPersistDone>();
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+        if let Ok(handle) = thread::Builder::new()
+            .name("icexiv-history-writer".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        HistoryPersistCmd::Persist(job) => {
+                            let done = execute_history_persist_job_sync(&job);
+                            let _ = done_tx.send(done);
+                            if let Ok(guard) = wake_ctx.lock()
+                                && let Some(ref ctx) = *guard
+                            {
+                                ctx.request_repaint();
+                            }
+                        }
+                        HistoryPersistCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                        HistoryPersistCmd::Shutdown => break,
+                    }
+                }
+            })
+        {
+            self.cmd_tx = Some(cmd_tx);
+            self.done_rx = Some(done_rx);
+            self.handle = Some(handle);
+        }
+    }
+
+    fn enqueue(&mut self, job: HistoryPersistJob) {
+        self.ensure_started();
+        if let Some(ref tx) = self.cmd_tx
+            && tx.send(HistoryPersistCmd::Persist(Box::new(job))).is_err()
+        {
+            self.cmd_tx = None;
+        }
+    }
+
+    fn drain_done(&self) -> Vec<HistoryPersistDone> {
+        let mut out = Vec::new();
+        if let Some(ref rx) = self.done_rx {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn flush(&self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(HistoryPersistCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(HistoryPersistCmd::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn execute_history_persist_job_sync(job: &HistoryPersistJob) -> HistoryPersistDone {
+    let mut touched_db = false;
+    let mut finalized_any = false;
+
+    for op in &job.ops {
+        match op {
+            SessionPersistOp::Begin {
+                session_id,
+                steps,
+                final_progress,
+                final_quality,
+                total_steps,
+                ..
+            } => {
+                let converted = AppState::convert_session_steps(steps);
+                if let Some((_, new_sess)) =
+                    job.new_sessions.iter().find(|(id, _)| id == session_id)
+                    && job.db.begin_session(new_sess).is_ok()
+                {
+                    let _ = job.db.update_session_progress(
+                        session_id,
+                        &HistoryProgressUpdate {
+                            steps: &converted,
+                            final_progress: *final_progress,
+                            final_quality: *final_quality,
+                            total_steps: *total_steps,
+                        },
+                    );
+                    touched_db = true;
+                }
+            }
+            SessionPersistOp::UpsertStep {
+                session_id,
+                steps,
+                final_progress,
+                final_quality,
+                total_steps,
+            } => {
+                let converted = AppState::convert_session_steps(steps);
+                let _ = job
+                    .db
+                    .update_session_crafter_header(session_id, &job.header);
+                if job
+                    .db
+                    .update_session_progress(
+                        session_id,
+                        &HistoryProgressUpdate {
+                            steps: &converted,
+                            final_progress: *final_progress,
+                            final_quality: *final_quality,
+                            total_steps: *total_steps,
+                        },
+                    )
+                    .is_ok()
+                {
+                    touched_db = true;
+                }
+            }
+            SessionPersistOp::Finalize {
+                session_id,
+                outcome,
+                ended_at,
+                steps,
+                final_progress,
+                final_quality,
+                total_steps,
+                ..
+            } => {
+                let converted = AppState::convert_session_steps(steps);
+                let _ = job
+                    .db
+                    .update_session_crafter_header(session_id, &job.header);
+                let hist_outcome = match outcome {
+                    SessionTerminalKind::Completed => HistoryOutcome::Completed,
+                    SessionTerminalKind::Broken => HistoryOutcome::Broken,
+                    SessionTerminalKind::Aborted => HistoryOutcome::Aborted,
+                };
+                if job
+                    .db
+                    .finish_session(
+                        session_id,
+                        hist_outcome,
+                        *ended_at,
+                        &HistoryProgressUpdate {
+                            steps: &converted,
+                            final_progress: *final_progress,
+                            final_quality: *final_quality,
+                            total_steps: *total_steps,
+                        },
+                        &job.retention,
+                    )
+                    .is_ok()
+                {
+                    touched_db = true;
+                    finalized_any = true;
+                }
+            }
+        }
+    }
+
+    let (stats, recent) = if touched_db {
+        let _ = job
+            .db
+            .prune_expired_aborted(unix_now_secs(), telemetry::ABORTED_PRUNE_AGE_SECS);
+        (
+            Some(job.db.visible_storage_stats().unwrap_or_default()),
+            Some(
+                job.db
+                    .list_recent_visible_sessions(job.display_limit.max(30))
+                    .unwrap_or_default(),
+            ),
+        )
+    } else {
+        (None, None)
+    };
+
+    HistoryPersistDone {
+        touched_db,
+        finalized_any,
+        notify_telemetry: job.notify_telemetry,
+        stats,
+        recent,
+    }
 }
 
 pub(crate) fn resolve_action_keybind_and_rect(
@@ -9959,5 +10395,378 @@ mod dat_reload_tests {
         assert_eq!(state.config.selected_job, DoHJob::Alc);
         assert!(state.active_profile().is_specialist());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_overlay_pusher_updates_overlay_backend_directly_without_ui_loop() {
+        use crate::runtime::{
+            CastingTransitionDiag, WorkerOverlayConfig, WorkerOverlayPusher, WorkerOverlayTarget,
+        };
+        use craft_sim::damaged_waterway_component_preset;
+
+        #[derive(Default)]
+        struct RecordingOverlayBackend {
+            scenes: Mutex<Vec<OverlayScene>>,
+            frame_hints: Mutex<Vec<Option<(u32, u32)>>>,
+        }
+
+        impl OverlayBackend for RecordingOverlayBackend {
+            fn backend_name(&self) -> &'static str {
+                "recording-overlay"
+            }
+            fn set_enabled(&self, _enabled: bool) {}
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn set_target(&self, _selector: platform::WindowSelector) {}
+            fn update_scene(&self, scene: OverlayScene) {
+                self.scenes.lock().unwrap().push(scene);
+            }
+            fn set_opacity(&self, _opacity: f32) {}
+            fn set_layer_mask(&self, _mask: overlay::LayerMask) {}
+            fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>) {
+                self.frame_hints.lock().unwrap().push(frame_size);
+            }
+            fn set_font_bytes(&self, _bytes: Option<Arc<[u8]>>) {}
+            fn status(&self) -> OverlayHostStatus {
+                OverlayHostStatus::default()
+            }
+            fn shutdown(&self) {}
+        }
+
+        let recorder = Arc::new(RecordingOverlayBackend::default());
+        let profile = CrafterProfile::default();
+        let spec = damaged_waterway_component_preset(&profile);
+        let st = ExpertState::initial(&spec);
+
+        let cfg = SharedWorkerConfig {
+            job: DoHJob::Crp,
+            profile: profile.clone(),
+            pinned_spec: None,
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit_enabled: false,
+            cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
+            calibration: ffprofile::GeometryCalibration::default(),
+            capture_backend_preference: CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+            overlay: Some(WorkerOverlayTarget {
+                backend: Arc::clone(&recorder) as Arc<dyn OverlayBackend>,
+                config: WorkerOverlayConfig {
+                    enabled: true,
+                    overlay_hide_when_idle: false,
+                    ..WorkerOverlayConfig::default()
+                },
+                last_resolved_hud_dock_side: Arc::new(Mutex::new(None)),
+            }),
+        };
+
+        let mut pusher = WorkerOverlayPusher::new("windows-wgc", u32::from(profile.cp));
+
+        // 1. PendingSolve pushes immediately from background worker before solving completes.
+        pusher.on_pending_solve(&cfg, None, 2);
+        assert_eq!(recorder.scenes.lock().unwrap().len(), 1);
+
+        // 2. RuntimeSamplePayload pushes full crafting HUD + sets frame_size_hint directly.
+        let payload = RuntimeSamplePayload {
+            backend_name: "Windows.Graphics.Capture (WGC)".to_string(),
+            capture_degraded: None,
+            window_title: "最终幻想XIV".to_string(),
+            capture_ms: 2.1,
+            read_ms: 1.4,
+            frame_size: (1920, 1080),
+            raw_frame_size: Some((1920, 1080)),
+            client_crop: None,
+            buffer_to_game_scale: 1.0,
+            target_is_foreground: true,
+            observation: SynthesisObservation {
+                window_open: true,
+                step: Some(1),
+                progress: Some(ValuePair::new(0, spec.max_progress)),
+                quality: Some(ValuePair::new(0, spec.max_quality)),
+                durability: Some(ValuePair::new(
+                    u32::from(spec.max_durability),
+                    u32::from(spec.max_durability),
+                )),
+                cp: Some(ValuePair::new(
+                    u32::from(spec.max_cp),
+                    u32::from(spec.max_cp),
+                )),
+                condition: Some(CraftCondition::Normal),
+                ..SynthesisObservation::default()
+            },
+            condition_classification: None,
+            synthesis_window_rect: None,
+            synthesis_relocation_offset: (0.0, 0.0),
+            synthesis_rois: SynthesisWindowRois::default(),
+            character_panel_open: false,
+            character_stats_reading: None,
+            duty_action_layout_mode: DutyActionLayoutMode::Dual,
+            duty_steady_hand: None,
+            cosmic_duty_state: CosmicDutyCraftState::default(),
+            cosmic_mission_snapshot: CosmicMissionUiSnapshot::default(),
+            cosmic_windows_debug: None,
+            recipe_identified: true,
+            spec: spec.clone(),
+            tracked_state: st,
+            solve_output: None,
+            solve_step: Some(1),
+            casting_transition: CastingTransitionDiag::default(),
+            dat_reloaded: false,
+            reloaded_snapshot: None,
+            physics_residual_ok: true,
+            splendorous_good_detected: false,
+            efficiency_alert: None,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            finished_session: None,
+            session_snapshot: SessionSnapshot::default(),
+            persist_ops: Vec::new(),
+        };
+        pusher.on_sample(&cfg, None, &payload);
+        assert_eq!(recorder.scenes.lock().unwrap().len(), 2);
+        assert!(
+            !recorder.scenes.lock().unwrap()[1].items.is_empty(),
+            "sampled crafting scene pushed directly by worker must contain HUD primitives"
+        );
+        assert!(
+            recorder
+                .frame_hints
+                .lock()
+                .unwrap()
+                .contains(&Some((1920, 1080)))
+        );
+
+        // 3. WindowVisibility(false) clears overlay immediately with empty scene; true restores it.
+        pusher.on_window_visibility(&cfg, None, false, "窗口已最小化");
+        assert!(
+            recorder
+                .scenes
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        pusher.on_window_visibility(&cfg, None, true, "已恢复");
+        assert!(
+            !recorder
+                .scenes
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .items
+                .is_empty()
+        );
+
+        // 4. Disconnected pushes idle scene cleanly.
+        pusher.on_disconnected(&cfg, None, SessionPhase::Idle);
+        assert_eq!(recorder.scenes.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn coalesce_runtime_updates_merges_backlogged_samples_and_preserves_persist_ops() {
+        use crate::runtime::CastingTransitionDiag;
+        use craft_sim::damaged_waterway_component_preset;
+
+        let profile = CrafterProfile::default();
+        let spec = damaged_waterway_component_preset(&profile);
+        let st = ExpertState::initial(&spec);
+
+        let mk_sample =
+            |step: u16, splendorous: bool, ops: Vec<SessionPersistOp>| -> RuntimeUpdate {
+                let mut tracked = st;
+                tracked.step = step;
+                RuntimeUpdate::Sampled(Box::new(RuntimeSamplePayload {
+                    backend_name: "windows-wgc".to_string(),
+                    capture_degraded: None,
+                    window_title: "FFXIV".to_string(),
+                    capture_ms: 1.0,
+                    read_ms: 1.0,
+                    frame_size: (1920, 1080),
+                    raw_frame_size: None,
+                    client_crop: None,
+                    buffer_to_game_scale: 1.0,
+                    target_is_foreground: true,
+                    observation: SynthesisObservation {
+                        window_open: true,
+                        step: Some(step),
+                        ..SynthesisObservation::default()
+                    },
+                    condition_classification: None,
+                    synthesis_window_rect: None,
+                    synthesis_relocation_offset: (0.0, 0.0),
+                    synthesis_rois: SynthesisWindowRois::default(),
+                    character_panel_open: false,
+                    character_stats_reading: None,
+                    duty_action_layout_mode: DutyActionLayoutMode::Dual,
+                    duty_steady_hand: None,
+                    cosmic_duty_state: CosmicDutyCraftState::default(),
+                    cosmic_mission_snapshot: CosmicMissionUiSnapshot::default(),
+                    cosmic_windows_debug: None,
+                    recipe_identified: true,
+                    spec: spec.clone(),
+                    tracked_state: tracked,
+                    solve_output: None,
+                    solve_step: Some(step),
+                    casting_transition: CastingTransitionDiag::default(),
+                    dat_reloaded: false,
+                    reloaded_snapshot: None,
+                    physics_residual_ok: true,
+                    splendorous_good_detected: splendorous,
+                    efficiency_alert: None,
+                    inferred_action: None,
+                    inferred_action_confidence: None,
+                    finished_session: None,
+                    session_snapshot: SessionSnapshot::default(),
+                    persist_ops: ops,
+                }))
+            };
+
+        let op_begin = SessionPersistOp::Begin {
+            session_id: "sess-1".to_string(),
+            started_at: 1_700_000_000,
+            spec: spec.clone(),
+            steps: Vec::new(),
+            final_progress: 0,
+            final_quality: 0,
+            total_steps: 1,
+        };
+        let op_step2 = SessionPersistOp::UpsertStep {
+            session_id: "sess-1".to_string(),
+            steps: Vec::new(),
+            final_progress: 500,
+            final_quality: 0,
+            total_steps: 2,
+        };
+        let op_step3 = SessionPersistOp::UpsertStep {
+            session_id: "sess-1".to_string(),
+            steps: Vec::new(),
+            final_progress: 1000,
+            final_quality: 500,
+            total_steps: 3,
+        };
+
+        let coalesced = coalesce_runtime_updates(vec![
+            RuntimeUpdate::PendingSolve { step: 1 },
+            mk_sample(1, false, vec![op_begin]),
+            RuntimeUpdate::PendingSolve { step: 2 },
+            mk_sample(2, true, vec![op_step2]),
+            mk_sample(3, false, vec![op_step3]),
+        ]);
+
+        assert_eq!(
+            coalesced.len(),
+            1,
+            "consecutive PendingSolve + Sampled backlog must collapse into 1 Sampled update"
+        );
+        let RuntimeUpdate::Sampled(merged) = &coalesced[0] else {
+            panic!("expected merged Sampled");
+        };
+        assert_eq!(merged.tracked_state.step, 3);
+        assert!(
+            merged.splendorous_good_detected,
+            "OR of splendorous_good_detected across coalesced frames must be preserved"
+        );
+        assert_eq!(
+            merged.persist_ops.len(),
+            3,
+            "ALL ordered persist_ops from skipped intermediate frames must be preserved"
+        );
+        assert!(matches!(
+            merged.persist_ops[0],
+            SessionPersistOp::Begin { .. }
+        ));
+        assert!(matches!(
+            merged.persist_ops[1],
+            SessionPersistOp::UpsertStep { total_steps: 2, .. }
+        ));
+        assert!(matches!(
+            merged.persist_ops[2],
+            SessionPersistOp::UpsertStep { total_steps: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn async_history_persist_worker_writes_off_ui_thread_and_flushes_on_exit() {
+        use craft_sim::damaged_waterway_component_preset;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv-async-history-test-{}",
+            generate_session_id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_path = tmp_dir.join("history.db");
+
+        let mut state = AppState::new_isolated(None);
+        state.history_db = Arc::new(HistoryDb::open(&db_path).expect("open temp history db"));
+        state.set_async_history_persist_for_test(true);
+
+        let spec = damaged_waterway_component_preset(&state.effective_profile());
+        let final_state = ExpertState::initial(&spec);
+        let sid = "async-sess-001".to_string();
+        state.enqueue_session_persist_ops(
+            &[
+                SessionPersistOp::Begin {
+                    session_id: sid.clone(),
+                    started_at: 1_700_000_000,
+                    spec: spec.clone(),
+                    steps: Vec::new(),
+                    final_progress: 0,
+                    final_quality: 0,
+                    total_steps: 1,
+                },
+                SessionPersistOp::Finalize {
+                    session_id: sid.clone(),
+                    outcome: SessionTerminalKind::Completed,
+                    ended_at: 1_700_000_042,
+                    spec: spec.clone(),
+                    final_state,
+                    steps: Vec::new(),
+                    final_progress: spec.max_progress,
+                    final_quality: spec.max_quality,
+                    total_steps: 10,
+                },
+            ],
+            false,
+        );
+
+        // Graceful shutdown flushes all queued background SQLite writes cleanly.
+        state.prepare_for_exit();
+        let rec = state
+            .history_db
+            .load_session(&sid)
+            .expect("load session")
+            .expect("session must be flushed to SQLite before exit");
+        assert_eq!(rec.outcome, HistoryOutcome::Completed);
+        assert_eq!(rec.total_steps, 10);
+        assert_eq!(state.history_stats.total_sessions, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn capture_diagnostics_tooltip_reports_degraded_backend_clearly() {
+        let mut live = LiveCraftView::idle("PrintWindow (GDI)", 600);
+        live.frame_size = Some((1920, 1080));
+        live.capture_degraded = Some(CaptureDegradedInfo {
+            primary_backend_id: "windows-wgc",
+            primary_backend_name: "Windows.Graphics.Capture (WGC)",
+            reason: "WGC 捕获会话已关闭".to_string(),
+        });
+        let tip = live.capture_diagnostics_tooltip();
+        assert!(tip.contains("PrintWindow (GDI)"));
+        assert!(tip.contains("临时降级"));
+        assert!(tip.contains("Windows.Graphics.Capture (WGC)"));
+        assert!(tip.contains("WGC 捕获会话已关闭"));
     }
 }

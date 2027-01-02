@@ -19,8 +19,8 @@ use crate::primitives::{
     WindowSnapshot,
 };
 use crate::{
-    CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
-    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
+    CaptureBackendPreference, CaptureDegradedInfo, CapturedFrame, OverlayBackend, PlatformError,
+    PlatformHostConfig, TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -94,6 +94,14 @@ fn token_is_browser(raw: &str) -> bool {
 /// Returns `true` if the window class or process name belongs to a known web browser.
 pub fn is_browser_window(class: &str, process_name: Option<&str>) -> bool {
     token_is_browser(class) || process_name.is_some_and(token_is_browser)
+}
+
+/// Returns `true` if the window class belongs to an ImGui multi-viewport auxiliary window
+/// (such as Dalamud plugin popups hosted inside `ffxiv_dx11.exe`) that must never steal
+/// capture or overlay binding from the real game window.
+pub fn is_imgui_auxiliary_window(class: &str) -> bool {
+    let lower = class.trim().to_ascii_lowercase();
+    lower == "imgui platform" || lower.starts_with("imgui platform")
 }
 
 fn parse_hex_id(raw: &str) -> Option<u64> {
@@ -172,11 +180,6 @@ fn process_path_matches_needle(process_path: Option<&Path>, needle: &str) -> boo
     token_matches_exact_identity(filename, needle)
 }
 
-fn identity_matches_needle(needle: &str, class: &str, process_name: Option<&str>) -> bool {
-    token_matches_exact_identity(class, needle)
-        || process_name.is_some_and(|proc_name| token_matches_exact_identity(proc_name, needle))
-}
-
 fn guarded_identity_matches(
     pattern: &str,
     class: &str,
@@ -242,23 +245,29 @@ pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) ->
             native_id_matches(&window.native_id, id).then_some(10_000 + vis_bonus + area_bonus)
         }
         WindowSelector::Class(needle) => {
-            if !window.visible && !has_area {
+            if is_imgui_auxiliary_window(&window.class) || (!window.visible && !has_area) {
                 return None;
             }
             let path_hit = process_path_matches_needle(window.process_path.as_deref(), needle);
-            let class_hit =
-                identity_matches_needle(needle, &window.class, window.process_name.as_deref());
+            let direct_class_hit = token_matches_exact_identity(&window.class, needle);
+            let class_hit = direct_class_hit
+                || window
+                    .process_name
+                    .as_deref()
+                    .is_some_and(|proc_name| token_matches_exact_identity(proc_name, needle));
+            let direct_class_bonus = if direct_class_hit { 400 } else { 0 };
             if path_hit {
                 let class_bonus = if class_hit { 200 } else { 0 };
-                Some(2_000 + class_bonus + vis_bonus + area_bonus)
+                Some(2_000 + class_bonus + direct_class_bonus + vis_bonus + area_bonus)
             } else if class_hit {
-                Some(1_000 + vis_bonus + area_bonus)
+                Some(1_000 + direct_class_bonus + vis_bonus + area_bonus)
             } else {
                 None
             }
         }
         WindowSelector::Title(needle) => {
-            if browser || (!window.visible && !has_area) {
+            if browser || is_imgui_auxiliary_window(&window.class) || (!window.visible && !has_area)
+            {
                 return None;
             }
             title_match_tier(needle, &window.title).map(|base| base + vis_bonus + area_bonus)
@@ -268,15 +277,22 @@ pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) ->
             title_guarded_classes,
             titles,
         } => {
-            if !window.visible && !has_area {
+            if is_imgui_auxiliary_window(&window.class) || (!window.visible && !has_area) {
                 return None;
             }
             let path_hit = classes
                 .iter()
                 .any(|c| process_path_matches_needle(window.process_path.as_deref(), c));
-            let class_hit = classes
+            let direct_class_hit = classes
                 .iter()
-                .any(|c| identity_matches_needle(c, &window.class, window.process_name.as_deref()));
+                .any(|c| token_matches_exact_identity(&window.class, c));
+            let class_hit = direct_class_hit
+                || classes.iter().any(|c| {
+                    window
+                        .process_name
+                        .as_deref()
+                        .is_some_and(|proc_name| token_matches_exact_identity(proc_name, c))
+                });
             let exact_title_hit = titles.iter().any(|t| exact_title_matches(t, &window.title));
 
             if path_hit || class_hit {
@@ -286,8 +302,11 @@ pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) ->
                     (false, true) => 1_000,
                     (false, false) => unreachable!(),
                 };
+                // Reward explicit OS window class match (e.g. `FFXIVGAME`) over process-only
+                // auxiliary windows in the same PID even when a title-renaming plugin is active.
+                let direct_class_bonus = if direct_class_hit { 400 } else { 0 };
                 let title_bonus = if exact_title_hit { 200 } else { 0 };
-                return Some(base + title_bonus + vis_bonus + area_bonus);
+                return Some(base + direct_class_bonus + title_bonus + vis_bonus + area_bonus);
             }
 
             let guarded_hit = title_guarded_classes.iter().any(|pattern| {
@@ -830,27 +849,61 @@ impl FramePostProcessor {
         Ok((crop.width, crop.height, &self.scratch_rgba))
     }
 
-    /// Convert a [`RawFrame`] into an owned [`RgbaImage`].
+    /// Convert a [`RawFrame`] into an owned [`RgbaImage`] with zero redundant full-frame allocations.
     ///
-    /// Fast path moves `raw.bytes` directly without copying when the frame is already tightly
-    /// packed `Rgba8` without cropping.
-    pub fn process(&mut self, raw: RawFrame) -> Result<RgbaImage, PlatformError> {
-        let tight_stride = raw.width.saturating_mul(4);
-        let exact_len = (tight_stride as usize).saturating_mul(raw.height as usize);
-        if raw.format == PixelFormat::Rgba8
-            && raw.client_crop.is_none()
-            && raw.width > 0
-            && raw.height > 0
-            && raw.stride == tight_stride
-            && raw.bytes.len() == exact_len
-        {
-            return RgbaImage::from_raw(raw.width, raw.height, raw.bytes).ok_or_else(|| {
+    /// - Tightly packed `Rgba8` without crop moves `raw.bytes` directly without touching pixels.
+    /// - `Bgra8` (and cropped `Rgba8`/`Bgra8`) compacts and swizzles `raw.bytes` in-place before
+    ///   moving it directly into [`RgbaImage::from_raw`], avoiding a scratch copy + `to_vec()`.
+    pub fn process(&mut self, mut raw: RawFrame) -> Result<RgbaImage, PlatformError> {
+        let crop = Self::resolve_crop(&raw)?;
+        let out_row_bytes = (crop.width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| PlatformError::CaptureFailed("输出行宽溢出".to_string()))?;
+        let out_len = out_row_bytes
+            .checked_mul(crop.height as usize)
+            .ok_or_else(|| PlatformError::CaptureFailed("输出缓冲大小溢出".to_string()))?;
+        let stride = raw.stride as usize;
+        let x_off = (crop.x as usize) * 4;
+        let tight_no_crop = crop.x == 0
+            && crop.y == 0
+            && crop.width == raw.width
+            && crop.height == raw.height
+            && stride == out_row_bytes;
+
+        if tight_no_crop {
+            if raw.format == PixelFormat::Bgra8 {
+                let (pixels, _) = raw.bytes[..out_len].as_chunks_mut::<4>();
+                for px in pixels {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+            raw.bytes.truncate(out_len);
+            return RgbaImage::from_raw(crop.width, crop.height, raw.bytes).ok_or_else(|| {
                 PlatformError::CaptureFailed("RGBA 图像缓冲尺寸不匹配".to_string())
             });
         }
 
-        let (w, h, slice) = self.process_into_scratch(&raw)?;
-        RgbaImage::from_raw(w, h, slice.to_vec())
+        // In-place compaction: for every `row >= 0`, destination offset `row * out_row_bytes`
+        // is guaranteed `<= (crop.y + row) * stride + x_off` because `out_row_bytes <= stride`.
+        for row in 0..(crop.height as usize) {
+            let src_start = (crop.y as usize + row) * stride + x_off;
+            let dst_start = row * out_row_bytes;
+            if src_start != dst_start {
+                raw.bytes
+                    .copy_within(src_start..src_start + out_row_bytes, dst_start);
+            }
+            if raw.format == PixelFormat::Bgra8 {
+                let (pixels, _) =
+                    raw.bytes[dst_start..dst_start + out_row_bytes].as_chunks_mut::<4>();
+                for px in pixels {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+        }
+        raw.bytes.truncate(out_len);
+        RgbaImage::from_raw(crop.width, crop.height, raw.bytes)
             .ok_or_else(|| PlatformError::CaptureFailed("RGBA 图像缓冲尺寸不匹配".to_string()))
     }
 }
@@ -860,11 +913,13 @@ impl FramePostProcessor {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 const DEFAULT_GEOMETRY_CACHE_TTL: Duration = Duration::from_millis(100);
+const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Pluggable read-only window capture pipeline shared across all operating systems.
 pub struct CapturePipeline<I: WindowInspector> {
     inspector: I,
     sources: Vec<Box<dyn FrameSource>>,
+    unsupported_sources: Vec<bool>,
     pipeline_name: &'static str,
     preference: CaptureBackendPreference,
     active_source_idx: Option<usize>,
@@ -878,6 +933,10 @@ pub struct CapturePipeline<I: WindowInspector> {
     client_size_hint: Option<ClientSizeHint>,
     last_target_geometry: Option<(String, TargetWindowGeometry, Instant)>,
     geometry_cache_ttl: Duration,
+    degraded_info: Option<CaptureDegradedInfo>,
+    degraded_since: Option<Instant>,
+    last_recovery_probe: Option<Instant>,
+    recovery_probe_interval: Duration,
     post_processor: FramePostProcessor,
 }
 
@@ -887,9 +946,11 @@ impl<I: WindowInspector> CapturePipeline<I> {
         inspector: I,
         sources: Vec<Box<dyn FrameSource>>,
     ) -> Self {
+        let source_count = sources.len();
         Self {
             inspector,
             sources,
+            unsupported_sources: vec![false; source_count],
             pipeline_name,
             preference: CaptureBackendPreference::Auto,
             active_source_idx: None,
@@ -903,6 +964,10 @@ impl<I: WindowInspector> CapturePipeline<I> {
             client_size_hint: None,
             last_target_geometry: None,
             geometry_cache_ttl: DEFAULT_GEOMETRY_CACHE_TTL,
+            degraded_info: None,
+            degraded_since: None,
+            last_recovery_probe: None,
+            recovery_probe_interval: DEFAULT_RECOVERY_PROBE_INTERVAL,
             post_processor: FramePostProcessor::new(),
         }
     }
@@ -917,6 +982,18 @@ impl<I: WindowInspector> CapturePipeline<I> {
     pub fn with_geometry_cache_ttl(mut self, ttl: Duration) -> Self {
         self.geometry_cache_ttl = ttl;
         self
+    }
+
+    /// Configure how frequently `Auto` mode probes higher-priority capture backends to recover
+    /// after a temporary fallback (default `5s`).
+    pub fn with_recovery_probe_interval(mut self, interval: Duration) -> Self {
+        self.recovery_probe_interval = interval;
+        self
+    }
+
+    /// Return degradation details when `Auto` mode is temporarily running on a lower-priority backend.
+    pub fn degraded_info(&self) -> Option<&CaptureDegradedInfo> {
+        self.degraded_info.as_ref()
     }
 
     /// Install an optional cooperative cancellation flag propagated to every [`FrameSource`].
@@ -964,6 +1041,7 @@ impl<I: WindowInspector> CapturePipeline<I> {
         self.close_active_source();
         self.last_backend_id = None;
         self.last_backend_name = None;
+        self.clear_degraded_state();
         self.preference = preference;
     }
 
@@ -1040,6 +1118,52 @@ impl<I: WindowInspector> CapturePipeline<I> {
         self.open_first_available_from(0, native_id)
     }
 
+    fn clear_degraded_state(&mut self) {
+        self.degraded_info = None;
+        self.degraded_since = None;
+        self.last_recovery_probe = None;
+    }
+
+    fn primary_supported_source_idx(&self) -> Option<usize> {
+        self.unsupported_sources
+            .iter()
+            .position(|&unsupported| !unsupported)
+    }
+
+    fn record_degradation_if_needed(&mut self, active_idx: usize, reason: Option<String>) {
+        let Some(primary_idx) = self.primary_supported_source_idx() else {
+            self.clear_degraded_state();
+            return;
+        };
+        if active_idx <= primary_idx {
+            self.clear_degraded_state();
+            return;
+        }
+        let now = Instant::now();
+        let primary_id = self.sources[primary_idx].backend_id();
+        let primary_name = self.sources[primary_idx].display_name();
+        let active_name = self.sources[active_idx].display_name();
+        let resolved_reason = reason
+            .or_else(|| self.degraded_info.as_ref().map(|d| d.reason.clone()))
+            .unwrap_or_else(|| "高优先级抓帧后端暂不可用".to_string());
+        if self.degraded_since.is_none() {
+            self.degraded_since = Some(now);
+            tracing::warn!(
+                primary_backend = primary_id,
+                fallback_backend = self.sources[active_idx].backend_id(),
+                reason = %resolved_reason,
+                probe_interval_secs = self.recovery_probe_interval.as_secs_f32(),
+                "capture pipeline temporarily degraded from {primary_name} to {active_name}; periodic recovery enabled"
+            );
+        }
+        self.last_recovery_probe = Some(now);
+        self.degraded_info = Some(CaptureDegradedInfo {
+            primary_backend_id: primary_id,
+            primary_backend_name: primary_name,
+            reason: resolved_reason,
+        });
+    }
+
     fn open_first_available_from(
         &mut self,
         start_idx: usize,
@@ -1051,23 +1175,121 @@ impl<I: WindowInspector> CapturePipeline<I> {
             ));
         }
         let mut last_err: Option<PlatformError> = None;
+        let mut first_transient_err: Option<String> = None;
         for idx in start_idx..self.sources.len() {
+            if self.unsupported_sources.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
             match self.sources[idx].open(native_id) {
                 Ok(()) => {
                     self.active_source_idx = Some(idx);
                     self.last_backend_id = Some(self.sources[idx].backend_id());
                     self.last_backend_name = Some(self.sources[idx].display_name());
+                    self.record_degradation_if_needed(idx, first_transient_err);
                     return Ok(idx);
                 }
-                Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+                Err(err @ PlatformError::PermissionDenied(_)) => {
+                    self.sources[idx].close();
+                    return Err(err);
+                }
+                Err(err @ PlatformError::Unsupported(_)) => {
+                    self.sources[idx].close();
+                    if let Some(slot) = self.unsupported_sources.get_mut(idx) {
+                        *slot = true;
+                    }
+                    last_err = Some(err);
+                }
                 Err(err) => {
                     self.sources[idx].close();
+                    if first_transient_err.is_none() {
+                        first_transient_err = Some(err.to_string());
+                    }
                     last_err = Some(err);
                 }
             }
         }
         Err(last_err
             .unwrap_or_else(|| PlatformError::CaptureFailed("所有抓帧后端均打开失败".to_string())))
+    }
+
+    fn try_recover_higher_priority_source(
+        &mut self,
+        active_idx: usize,
+        native_id: &str,
+    ) -> Result<Option<(RawFrame, &'static str, &'static str)>, PlatformError> {
+        let Some(primary_idx) = self.primary_supported_source_idx() else {
+            self.clear_degraded_state();
+            return Ok(None);
+        };
+        if active_idx <= primary_idx {
+            self.clear_degraded_state();
+            return Ok(None);
+        }
+        if let Some(last_probe) = self.last_recovery_probe
+            && last_probe.elapsed() < self.recovery_probe_interval
+        {
+            return Ok(None);
+        }
+        self.last_recovery_probe = Some(Instant::now());
+
+        let mut latest_reason: Option<String> = None;
+        for idx in primary_idx..active_idx {
+            if self.unsupported_sources.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            match self.sources[idx].open(native_id) {
+                Ok(()) => match self.sources[idx].grab() {
+                    Ok(raw) => {
+                        let old_id = self.sources[active_idx].backend_id();
+                        self.sources[active_idx].close();
+                        self.active_source_idx = Some(idx);
+                        let id = self.sources[idx].backend_id();
+                        let name = self.sources[idx].display_name();
+                        self.record_degradation_if_needed(idx, latest_reason);
+                        tracing::info!(
+                            recovered_backend = id,
+                            previous_backend = old_id,
+                            "capture pipeline recovered higher-priority backend {name}"
+                        );
+                        return Ok(Some((raw, id, name)));
+                    }
+                    Err(err @ PlatformError::PermissionDenied(_)) => {
+                        self.sources[idx].close();
+                        return Err(err);
+                    }
+                    Err(err @ PlatformError::Unsupported(_)) => {
+                        self.sources[idx].close();
+                        if let Some(slot) = self.unsupported_sources.get_mut(idx) {
+                            *slot = true;
+                        }
+                        latest_reason = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        self.sources[idx].close();
+                        latest_reason = Some(err.to_string());
+                    }
+                },
+                Err(err @ PlatformError::PermissionDenied(_)) => {
+                    self.sources[idx].close();
+                    return Err(err);
+                }
+                Err(err @ PlatformError::Unsupported(_)) => {
+                    self.sources[idx].close();
+                    if let Some(slot) = self.unsupported_sources.get_mut(idx) {
+                        *slot = true;
+                    }
+                    latest_reason = Some(err.to_string());
+                }
+                Err(err) => {
+                    self.sources[idx].close();
+                    latest_reason = Some(err.to_string());
+                }
+            }
+        }
+        // Re-evaluate degradation status (a permanently unsupported higher backend may have
+        // promoted `active_idx` to become the effective primary).
+        self.record_degradation_if_needed(active_idx, latest_reason);
+        Ok(None)
     }
 
     fn grab_with_fallback(
@@ -1082,6 +1304,7 @@ impl<I: WindowInspector> CapturePipeline<I> {
 
         // Locked preference mode: strictly use only the chosen backend with clear diagnostics.
         if let Some(locked_idx) = self.resolve_locked_source_idx()? {
+            self.clear_degraded_state();
             if self.active_source_idx != Some(locked_idx) {
                 self.close_active_source();
                 self.open_preferred_source(native_id)?;
@@ -1105,7 +1328,12 @@ impl<I: WindowInspector> CapturePipeline<I> {
         }
 
         let start_idx = match self.active_source_idx {
-            Some(idx) => idx,
+            Some(idx) => {
+                if let Some(recovered) = self.try_recover_higher_priority_source(idx, native_id)? {
+                    return Ok(recovered);
+                }
+                idx
+            }
             None => self.open_first_available_from(0, native_id)?,
         };
 
@@ -1118,30 +1346,59 @@ impl<I: WindowInspector> CapturePipeline<I> {
             }
             Err(err @ PlatformError::PermissionDenied(_)) => Err(err),
             Err(first_err) => {
+                if matches!(first_err, PlatformError::Unsupported(_))
+                    && let Some(slot) = self.unsupported_sources.get_mut(start_idx)
+                {
+                    *slot = true;
+                }
+                let degrade_reason = first_err.to_string();
                 self.sources[start_idx].close();
                 self.active_source_idx = None;
                 let mut last_err = first_err;
 
-                // Automatically fall back to lower-priority sources.
-                for idx in (start_idx + 1)..self.sources.len() {
+                // Automatically fall back to lower-priority sources first, then retry any
+                // higher-priority supported sources if a fallback backend itself failed.
+                let candidates = ((start_idx + 1)..self.sources.len()).chain(0..start_idx);
+                for idx in candidates {
+                    if self.unsupported_sources.get(idx).copied().unwrap_or(false) {
+                        continue;
+                    }
                     match self.sources[idx].open(native_id) {
                         Ok(()) => match self.sources[idx].grab() {
                             Ok(raw) => {
                                 self.active_source_idx = Some(idx);
                                 let id = self.sources[idx].backend_id();
                                 let name = self.sources[idx].display_name();
+                                self.record_degradation_if_needed(idx, Some(degrade_reason));
                                 return Ok((raw, id, name));
                             }
                             Err(err @ PlatformError::PermissionDenied(_)) => {
                                 self.sources[idx].close();
                                 return Err(err);
                             }
+                            Err(err @ PlatformError::Unsupported(_)) => {
+                                self.sources[idx].close();
+                                if let Some(slot) = self.unsupported_sources.get_mut(idx) {
+                                    *slot = true;
+                                }
+                                last_err = err;
+                            }
                             Err(err) => {
                                 self.sources[idx].close();
                                 last_err = err;
                             }
                         },
-                        Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+                        Err(err @ PlatformError::PermissionDenied(_)) => {
+                            self.sources[idx].close();
+                            return Err(err);
+                        }
+                        Err(err @ PlatformError::Unsupported(_)) => {
+                            self.sources[idx].close();
+                            if let Some(slot) = self.unsupported_sources.get_mut(idx) {
+                                *slot = true;
+                            }
+                            last_err = err;
+                        }
                         Err(err) => {
                             self.sources[idx].close();
                             last_err = err;
@@ -1262,6 +1519,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             buffer_to_game_scale: scale,
             raw_frame_size,
             client_crop,
+            degraded: self.degraded_info.clone(),
         })
     }
 
@@ -1295,6 +1553,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
         self.bound_window = None;
         self.bound_selector = None;
         self.last_target_geometry = None;
+        self.clear_degraded_state();
     }
 
     fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
@@ -1793,7 +2052,7 @@ impl OverlayCoordinatorCore {
         let mut last_error = None;
 
         if self.last_rendered_key.as_ref() != Some(&render_key) || !self.surface_visible {
-            let (cur_dirty, _damage) = self.renderer.render_to_size_with_opacity_into(
+            let (_cur_dirty, damage) = self.renderer.render_to_size_with_opacity_into(
                 input.scene,
                 input.opacity,
                 input.layer_mask,
@@ -1805,7 +2064,7 @@ impl OverlayCoordinatorCore {
             if let Err(err) = surface
                 .set_rect(snap.client_rect)
                 .and_then(|()| surface.set_visible(true))
-                .and_then(|()| surface.present_with_damage(&self.frame_buf, cur_dirty))
+                .and_then(|()| surface.present_with_damage(&self.frame_buf, damage))
             {
                 last_error = Some(err.to_string());
             } else {
@@ -2674,10 +2933,13 @@ pub fn should_skip_window_pid(pid: u32, current_pid: u32) -> bool {
 }
 
 /// Windows overlay foreground rule: treat the target window as overlay-visible when it is not
-/// minimized and the active foreground window is either the target window itself or any window
-/// owned by the current helper process (so side-by-side settings changes immediately preview on top).
+/// minimized and the active foreground window is the target window itself, another window in the
+/// same target process (e.g. Dalamud ImGui multi-viewport popups hosted in `ffxiv_dx11.exe`), or
+/// any window owned by the current helper process (so side-by-side settings changes immediately
+/// preview on top).
 pub fn is_windows_target_overlay_foreground(
     target_hwnd_raw: usize,
+    target_pid: u32,
     fg_hwnd_raw: usize,
     fg_pid: u32,
     current_pid: u32,
@@ -2686,5 +2948,6 @@ pub fn is_windows_target_overlay_foreground(
     if target_minimized || target_hwnd_raw == 0 || fg_hwnd_raw == 0 {
         return false;
     }
-    fg_hwnd_raw == target_hwnd_raw || (fg_pid != 0 && fg_pid == current_pid)
+    fg_hwnd_raw == target_hwnd_raw
+        || (fg_pid != 0 && (fg_pid == current_pid || (target_pid != 0 && fg_pid == target_pid)))
 }

@@ -19,6 +19,11 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use ::overlay::{LayerMask, OverlayFontSet, OverlayHostStatus, OverlayScene};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetProcessInformation,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -35,6 +40,7 @@ use crate::{
 };
 
 static DPI_AWARENESS_INIT: Once = Once::new();
+static ECO_QOS_EXEMPT_INIT: Once = Once::new();
 
 /// Idempotently enable Per-Monitor V2 DPI awareness for the current Windows process.
 ///
@@ -44,6 +50,33 @@ static DPI_AWARENESS_INIT: Once = Once::new();
 pub fn ensure_per_monitor_v2_dpi_awareness() {
     DPI_AWARENESS_INIT.call_once(|| unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
+
+/// Idempotently exempt the current Windows process from Windows 11 EcoQoS / Efficiency Mode
+/// (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) so background capture, vision, solver, and
+/// overlay threads are not throttled onto low-power E-cores while the main window is minimized
+/// or occluded behind the target game.
+pub fn disable_process_eco_qos() {
+    ECO_QOS_EXEMPT_INIT.call_once(|| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        unsafe {
+            if let Err(err) = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            ) {
+                tracing::debug!(
+                    error = %err,
+                    "SetProcessInformation(ProcessPowerThrottling) unsupported or declined"
+                );
+            }
+        }
     });
 }
 
@@ -67,6 +100,7 @@ impl WindowsCapturer {
 
     pub fn with_preference(preference: CaptureBackendPreference) -> Self {
         ensure_per_monitor_v2_dpi_awareness();
+        disable_process_eco_qos();
         let sources: Vec<Box<dyn FrameSource>> = vec![
             Box::new(WgcFrameSource::new()),
             Box::new(PrintWindowFrameSource::new()),
@@ -145,6 +179,7 @@ impl WindowsOverlayBackend {
 
     pub fn with_config(config: PlatformHostConfig) -> Self {
         ensure_per_monitor_v2_dpi_awareness();
+        disable_process_eco_qos();
         let coordinator = OverlayCoordinator::new(
             "win32-layered-window",
             config,

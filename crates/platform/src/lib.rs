@@ -31,7 +31,7 @@ pub mod windows;
 pub use pipeline::{
     CapturePipeline, FramePostProcessor, MacosClientCropResult, OverlayCoordinator,
     OverlayCoordinatorCore, OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState,
-    Win32VisibilityAction, compute_client_crop, is_browser_window,
+    Win32VisibilityAction, compute_client_crop, is_browser_window, is_imgui_auxiliary_window,
     is_windows_target_overlay_foreground, matches_window_selector, resolve_macos_client_crop,
     resolve_windows_client_crop, score_window_candidate, select_best_window,
     should_skip_window_pid, snapshot_matches_selector,
@@ -348,6 +348,16 @@ impl Default for TargetWindowGeometry {
     }
 }
 
+/// Diagnostic metadata attached when `Auto` capture mode is temporarily degraded to a
+/// lower-priority backend (e.g. `PrintWindow` / `BitBlt`) while periodically probing recovery
+/// back to a higher-priority backend (e.g. `Windows.Graphics.Capture`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureDegradedInfo {
+    pub primary_backend_id: &'static str,
+    pub primary_backend_name: &'static str,
+    pub reason: String,
+}
+
 /// Read-only captured RGBA8 frame from a target window.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -360,6 +370,8 @@ pub struct CapturedFrame {
     pub raw_frame_size: (u32, u32),
     /// Applied client-area crop inside `raw_frame_size` (`None` when captured frame was already client-only).
     pub client_crop: Option<CropRect>,
+    /// Populated when `Auto` mode temporarily fell back to a lower-priority capture backend.
+    pub degraded: Option<CaptureDegradedInfo>,
 }
 
 /// Strictly read-only desktop window capturer trait.

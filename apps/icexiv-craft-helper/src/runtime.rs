@@ -3,6 +3,7 @@
 //!
 //! Strictly 100% read-only: zero keyboard/mouse input injection.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -38,8 +39,8 @@ use ffprofile::{
 };
 use local_api::LocalApiServer;
 use platform::{
-    CaptureBackendPreference, ClientSizeHint, CropRect, PlatformError,
-    default_window_capturer_with_config, default_window_capturer_with_preference,
+    CaptureBackendPreference, CaptureDegradedInfo, ClientSizeHint, CropRect, OverlayBackend,
+    PlatformError, default_window_capturer_with_config, default_window_capturer_with_preference,
 };
 use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
@@ -57,6 +58,12 @@ use vision::{
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
+use crate::chart::ChartPoint;
+use crate::config::{
+    HudDockSide, HudMode, OverlayAnchor, OverlayLayerFlags, ResolvedDockSide,
+    default_hud_free_anchor,
+};
+use crate::state::LiveCraftView;
 
 /// Safety timeout for GCD dimming casting gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
@@ -258,6 +265,56 @@ impl CharacterStatsDebouncer {
     }
 }
 
+/// Read-only overlay rendering settings mirrored into the background worker so it can build
+/// and push [`overlay::OverlayScene`] directly to [`OverlayBackend`] without round-tripping
+/// through `eframe::App::update()` or OpenGL `SwapBuffers`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerOverlayConfig {
+    pub enabled: bool,
+    pub overlay_layers: OverlayLayerFlags,
+    pub overlay_anchor: OverlayAnchor,
+    pub overlay_margin_x: f32,
+    pub overlay_margin_y: f32,
+    pub overlay_hide_when_idle: bool,
+    pub overlay_compact_mode: bool,
+    pub overlay_show_sparkline: bool,
+    pub overlay_show_secondary_highlight: bool,
+    pub hud_mode: HudMode,
+    pub hud_dock_side: HudDockSide,
+    pub hud_free_anchor: [f32; 2],
+    pub supports_step_penalty_slider: bool,
+    pub supports_expected_steps: bool,
+}
+
+impl Default for WorkerOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            overlay_layers: OverlayLayerFlags::default(),
+            overlay_anchor: OverlayAnchor::TopRight,
+            overlay_margin_x: 18.0,
+            overlay_margin_y: 18.0,
+            overlay_hide_when_idle: true,
+            overlay_compact_mode: false,
+            overlay_show_sparkline: true,
+            overlay_show_secondary_highlight: true,
+            hud_mode: HudMode::DockSynthesis,
+            hud_dock_side: HudDockSide::Auto,
+            hud_free_anchor: default_hud_free_anchor(),
+            supports_step_penalty_slider: true,
+            supports_expected_steps: true,
+        }
+    }
+}
+
+/// Shared overlay backend handle + read-only config passed to `icexiv-live-worker`.
+#[derive(Clone)]
+pub struct WorkerOverlayTarget {
+    pub backend: Arc<dyn OverlayBackend>,
+    pub config: WorkerOverlayConfig,
+    pub last_resolved_hud_dock_side: Arc<Mutex<Option<ResolvedDockSide>>>,
+}
+
 /// Live worker config shared cleanly between UI main thread and capture/solver thread.
 #[derive(Clone)]
 pub struct SharedWorkerConfig {
@@ -278,6 +335,7 @@ pub struct SharedWorkerConfig {
     pub solver_rev: u64,
     pub reset_seq: u64,
     pub local_api: Option<Arc<LocalApiServer>>,
+    pub overlay: Option<WorkerOverlayTarget>,
 }
 
 /// Real-time out-of-craft detection diagnostics for `WKSMission` and `WKSRecipeNotebook`
@@ -323,6 +381,7 @@ enum CosmicNotebookLogState {
 #[derive(Debug, Clone)]
 pub struct RuntimeSamplePayload {
     pub backend_name: String,
+    pub capture_degraded: Option<CaptureDegradedInfo>,
     #[allow(dead_code)]
     pub window_title: String,
     pub capture_ms: f32,
@@ -1779,6 +1838,7 @@ impl LiveCopilotPipeline {
             suppressed_obs.window_open = false;
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
+                capture_degraded: None,
                 window_title: window_title.to_string(),
                 capture_ms,
                 read_ms,
@@ -1922,6 +1982,7 @@ impl LiveCopilotPipeline {
 
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
+                capture_degraded: None,
                 window_title: window_title.to_string(),
                 capture_ms,
                 read_ms,
@@ -2123,6 +2184,7 @@ impl LiveCopilotPipeline {
                     suppressed_obs.window_open = false;
                     return Ok(RuntimeSamplePayload {
                         backend_name: backend_name.to_string(),
+                        capture_degraded: None,
                         window_title: window_title.to_string(),
                         capture_ms,
                         read_ms,
@@ -2207,6 +2269,7 @@ impl LiveCopilotPipeline {
             self.specialist_debouncer.clear_streaks();
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
+                capture_degraded: None,
                 window_title: window_title.to_string(),
                 capture_ms,
                 read_ms,
@@ -2531,6 +2594,7 @@ impl LiveCopilotPipeline {
             self.cached_solve_step = None;
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
+                capture_degraded: None,
                 window_title: window_title.to_string(),
                 capture_ms,
                 read_ms,
@@ -3826,6 +3890,7 @@ impl LiveCopilotPipeline {
 
         Ok(RuntimeSamplePayload {
             backend_name: backend_name.to_string(),
+            capture_degraded: None,
             window_title: window_title.to_string(),
             capture_ms,
             read_ms,
@@ -3891,6 +3956,7 @@ impl LiveCopilotPipeline {
     ) -> RuntimeSamplePayload {
         RuntimeSamplePayload {
             backend_name: backend_name.to_string(),
+            capture_degraded: None,
             window_title: window_title.to_string(),
             capture_ms,
             read_ms,
@@ -5140,6 +5206,244 @@ fn client_size_hint_from_snapshot(snap: &FfxivProfileSnapshot) -> ClientSizeHint
     }
 }
 
+/// Collapse backlogged `RuntimeUpdate` items drained on the UI thread without losing any
+/// ordered persistence ops, `.DAT` reload snapshots, splendorous detections, or terminal sessions.
+pub(crate) fn coalesce_runtime_updates(updates: Vec<RuntimeUpdate>) -> Vec<RuntimeUpdate> {
+    if updates.len() <= 1 {
+        return updates;
+    }
+    let mut out: Vec<RuntimeUpdate> = Vec::with_capacity(updates.len());
+    for upd in updates {
+        match upd {
+            RuntimeUpdate::Sampled(mut next) => {
+                // Drop any superseded `PendingSolve` right before a completed sample.
+                if matches!(out.last(), Some(RuntimeUpdate::PendingSolve { .. })) {
+                    out.pop();
+                }
+                if let Some(RuntimeUpdate::Sampled(prev)) = out.last_mut() {
+                    let mut merged_ops = std::mem::take(&mut prev.persist_ops);
+                    merged_ops.extend(next.persist_ops);
+                    next.persist_ops = merged_ops;
+                    next.splendorous_good_detected |= prev.splendorous_good_detected;
+                    if !next.dat_reloaded && prev.dat_reloaded {
+                        next.dat_reloaded = true;
+                        next.reloaded_snapshot = prev.reloaded_snapshot.take();
+                    }
+                    if next.finished_session.is_none()
+                        && prev.finished_session.is_some()
+                        && !next.observation.window_open
+                    {
+                        next.finished_session = prev.finished_session.take();
+                    }
+                    *prev = next;
+                } else {
+                    out.push(RuntimeUpdate::Sampled(next));
+                }
+            }
+            RuntimeUpdate::PendingSolve { step } => {
+                if let Some(RuntimeUpdate::PendingSolve { step: prev_step }) = out.last_mut() {
+                    *prev_step = step;
+                } else {
+                    out.push(RuntimeUpdate::PendingSolve { step });
+                }
+            }
+            RuntimeUpdate::WindowVisibility { visible, detail } => {
+                if let Some(RuntimeUpdate::WindowVisibility {
+                    visible: prev_vis,
+                    detail: prev_detail,
+                }) = out.last_mut()
+                {
+                    *prev_vis = visible;
+                    *prev_detail = detail;
+                } else {
+                    out.push(RuntimeUpdate::WindowVisibility { visible, detail });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Lightweight background-thread overlay mirror that builds and pushes [`overlay::OverlayScene`]
+/// directly from `icexiv-live-worker` with zero `eframe` / `winit` / OpenGL coupling.
+pub(crate) struct WorkerOverlayPusher {
+    live: LiveCraftView,
+    live_points: Vec<ChartPoint>,
+    last_chart_step_key: Option<(u16, u32, u32)>,
+}
+
+impl WorkerOverlayPusher {
+    pub(crate) fn new(backend_label: &str, max_cp: u32) -> Self {
+        let mut live = LiveCraftView::idle(backend_label, max_cp);
+        live.monitoring = true;
+        Self {
+            live,
+            live_points: Vec::new(),
+            last_chart_step_key: None,
+        }
+    }
+
+    pub(crate) fn push_scene(&self, cfg: &SharedWorkerConfig, snap: Option<&FfxivProfileSnapshot>) {
+        let Some(ref target) = cfg.overlay else {
+            return;
+        };
+        if !target.config.enabled {
+            return;
+        }
+        if let Some(sz) = self.live.frame_size {
+            target.backend.set_frame_size_hint(Some(sz));
+        }
+        let last_side = target
+            .last_resolved_hud_dock_side
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        let ctx = crate::state::LiveOverlayBuildContext {
+            live: &self.live,
+            live_points: &self.live_points,
+            dat_snapshot: snap,
+            selected_job: cfg.job,
+            speed_mode: cfg.speed_preference,
+            roi_calibration: cfg.calibration,
+            experimental_cosmic_mission_mode: cfg.experimental_cosmic_mission_mode,
+            sim_mode: false,
+            overlay_cfg: &target.config,
+            last_resolved_hud_dock_side: last_side,
+        };
+        let (scene, resolved_side) = crate::state::build_live_overlay_scene_shared(&ctx);
+        if let Some(side) = resolved_side
+            && let Ok(mut guard) = target.last_resolved_hud_dock_side.lock()
+        {
+            *guard = Some(side);
+        }
+        target.backend.update_scene(scene);
+    }
+
+    pub(crate) fn on_window_status(
+        &mut self,
+        cfg: &SharedWorkerConfig,
+        snap: Option<&FfxivProfileSnapshot>,
+        connected: bool,
+        backend: &str,
+        window_size: Option<(u32, u32)>,
+        detail: &str,
+    ) {
+        self.live.monitoring = true;
+        self.live.window_connected = connected;
+        self.live.window_temporarily_hidden = false;
+        self.live.capture_backend_label = backend.to_string();
+        if let Some(sz) = window_size {
+            self.live.frame_size = Some(sz);
+            if let Some(ref target) = cfg.overlay
+                && target.config.enabled
+            {
+                target.backend.set_frame_size_hint(Some(sz));
+            }
+        }
+        self.live.window_status_text = detail.to_string();
+        if !connected {
+            self.live.capture_degraded = None;
+            self.live.raw_frame_size = None;
+            self.live.client_crop = None;
+            self.live.session_phase = SessionPhase::Idle;
+            self.live.is_crafting = false;
+            self.live.recipe_identified = false;
+            self.live.is_settling = false;
+            self.live.settling_detail = None;
+            self.live.terminal_outcome = None;
+            self.live.recommendations.clear();
+            self.live.last_observation = None;
+            self.push_scene(cfg, snap);
+        }
+    }
+
+    pub(crate) fn on_window_visibility(
+        &mut self,
+        cfg: &SharedWorkerConfig,
+        snap: Option<&FfxivProfileSnapshot>,
+        visible: bool,
+        detail: &str,
+    ) {
+        self.live.window_temporarily_hidden = !visible;
+        if !visible {
+            self.live.window_status_text = detail.to_string();
+            if let Some(ref target) = cfg.overlay
+                && target.config.enabled
+            {
+                target.backend.update_scene(overlay::OverlayScene::new());
+            }
+        } else {
+            self.push_scene(cfg, snap);
+        }
+    }
+
+    pub(crate) fn on_pending_solve(
+        &mut self,
+        cfg: &SharedWorkerConfig,
+        snap: Option<&FfxivProfileSnapshot>,
+        step: u16,
+    ) {
+        self.live.is_settling = true;
+        self.live.settling_detail = Some(format!("正在求解工次 #{step}…"));
+        self.push_scene(cfg, snap);
+    }
+
+    pub(crate) fn on_sample(
+        &mut self,
+        cfg: &SharedWorkerConfig,
+        snap: Option<&FfxivProfileSnapshot>,
+        payload: &RuntimeSamplePayload,
+    ) {
+        self.live.monitoring = true;
+        let (_, _, eff_cp) = cfg.profile.effective_stats();
+        crate::state::apply_sample_to_live_view(
+            &mut self.live,
+            &mut self.live_points,
+            &mut self.last_chart_step_key,
+            payload,
+            cfg.job,
+            u32::from(eff_cp),
+            cfg.calibration,
+            cfg.experimental_cosmic_mission_mode,
+            snap,
+        );
+        if let Some(ref target) = cfg.overlay
+            && target.config.enabled
+        {
+            target.backend.set_frame_size_hint(Some(payload.frame_size));
+            #[cfg(target_os = "windows")]
+            {
+                let _ = payload.target_is_foreground;
+                target.backend.clear_target_foreground_hint();
+            }
+            #[cfg(not(target_os = "windows"))]
+            target
+                .backend
+                .set_target_foreground(payload.target_is_foreground);
+        }
+        self.push_scene(cfg, snap);
+    }
+
+    pub(crate) fn on_disconnected(
+        &mut self,
+        cfg: &SharedWorkerConfig,
+        snap: Option<&FfxivProfileSnapshot>,
+        phase: SessionPhase,
+    ) {
+        self.live.session_phase = phase;
+        self.live.is_crafting = false;
+        self.live.recipe_identified = false;
+        self.live.cosmic_duty_state = CosmicDutyCraftState::default();
+        self.live.is_settling = false;
+        self.live.settling_detail = None;
+        self.live.terminal_outcome = None;
+        self.live.recommendations.clear();
+        self.live.last_observation = None;
+        self.push_scene(cfg, snap);
+    }
+}
+
 fn run_worker_loop(
     wake: Arc<WorkerWakeSignal>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
@@ -5194,6 +5498,11 @@ fn run_worker_loop(
     let mut last_not_found_reported = false;
     let mut transient_capture_failures: u8 = 0;
     const TRANSIENT_FAILURE_TOLERANCE: u8 = 3;
+    let (_, _, init_eff_cp) = init_cfg.profile.effective_stats();
+    let overlay_pusher = RefCell::new(WorkerOverlayPusher::new(
+        capturer.backend_name(),
+        u32::from(init_eff_cp),
+    ));
 
     while !wake.is_stopped() {
         let cfg = match shared_cfg.lock() {
@@ -5237,6 +5546,11 @@ fn run_worker_loop(
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
                 sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
+                overlay_pusher.borrow_mut().on_disconnected(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    tr.snapshot.phase,
+                );
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -5252,6 +5566,11 @@ fn run_worker_loop(
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
                 sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
+                overlay_pusher.borrow_mut().on_disconnected(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    tr.snapshot.phase,
+                );
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -5322,22 +5641,41 @@ fn run_worker_loop(
                     ));
                     cached_target_is_foreground = true;
                     last_not_found_reported = false;
+                    let detail = format!("已连接 FF14（{}×{}）", info.width, info.height);
+                    let window_size =
+                        (info.width > 0 && info.height > 0).then_some((info.width, info.height));
+                    overlay_pusher.borrow_mut().on_window_status(
+                        &cfg,
+                        local_snapshot.as_ref(),
+                        true,
+                        capturer.backend_name(),
+                        window_size,
+                        &detail,
+                    );
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
                         RuntimeUpdate::WindowStatus {
                             connected: true,
                             backend: capturer.backend_name().to_string(),
-                            window_size: (info.width > 0 && info.height > 0)
-                                .then_some((info.width, info.height)),
+                            window_size,
                             process_path: info.process_path.clone(),
-                            detail: format!("已连接 FF14（{}×{}）", info.width, info.height),
+                            detail,
                         },
                     );
                 }
                 Err(PlatformError::WindowNotFound(_)) => {
                     if !last_not_found_reported {
                         last_not_found_reported = true;
+                        let detail = "未检测到 FF14 窗口，启动游戏后自动连接".to_string();
+                        overlay_pusher.borrow_mut().on_window_status(
+                            &cfg,
+                            local_snapshot.as_ref(),
+                            false,
+                            capturer.backend_name(),
+                            None,
+                            &detail,
+                        );
                         let _ = send_worker_update(
                             &tx,
                             &wake_ctx,
@@ -5346,7 +5684,7 @@ fn run_worker_loop(
                                 backend: capturer.backend_name().to_string(),
                                 window_size: None,
                                 process_path: None,
-                                detail: "未检测到 FF14 窗口，启动游戏后自动连接".to_string(),
+                                detail,
                             },
                         );
                     }
@@ -5355,6 +5693,15 @@ fn run_worker_loop(
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    let detail = format!("抓帧初始化失败：{msg}");
+                    overlay_pusher.borrow_mut().on_window_status(
+                        &cfg,
+                        local_snapshot.as_ref(),
+                        false,
+                        capturer.backend_name(),
+                        None,
+                        &detail,
+                    );
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
@@ -5363,7 +5710,7 @@ fn run_worker_loop(
                             backend: capturer.backend_name().to_string(),
                             window_size: None,
                             process_path: None,
-                            detail: format!("抓帧初始化失败：{msg}"),
+                            detail,
                         },
                     );
                     let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Error(msg));
@@ -5378,12 +5725,19 @@ fn run_worker_loop(
             Ok(f) => {
                 if transient_capture_failures > 0 {
                     transient_capture_failures = 0;
+                    let detail = "已恢复游戏画面捕获".to_string();
+                    overlay_pusher.borrow_mut().on_window_visibility(
+                        &cfg,
+                        local_snapshot.as_ref(),
+                        true,
+                        &detail,
+                    );
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
                         RuntimeUpdate::WindowVisibility {
                             visible: true,
-                            detail: "已恢复游戏画面捕获".to_string(),
+                            detail,
                         },
                     );
                 }
@@ -5403,6 +5757,11 @@ fn run_worker_loop(
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
                 sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
+                overlay_pusher.borrow_mut().on_disconnected(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    tr.snapshot.phase,
+                );
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -5410,6 +5769,15 @@ fn run_worker_loop(
                         RuntimeUpdate::SessionDisconnected(Box::new(tr)),
                     );
                 }
+                let detail = "FF14 窗口已关闭，重新启动游戏后自动连接".to_string();
+                overlay_pusher.borrow_mut().on_window_status(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    false,
+                    capturer.backend_name(),
+                    None,
+                    &detail,
+                );
                 let _ = send_worker_update(
                     &tx,
                     &wake_ctx,
@@ -5418,7 +5786,7 @@ fn run_worker_loop(
                         backend: capturer.backend_name().to_string(),
                         window_size: None,
                         process_path: None,
-                        detail: "FF14 窗口已关闭，重新启动游戏后自动连接".to_string(),
+                        detail,
                     },
                 );
                 wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
@@ -5435,12 +5803,19 @@ fn run_worker_loop(
                 }
                 transient_capture_failures = transient_capture_failures.saturating_add(1);
                 if window_still_exists || transient_capture_failures < TRANSIENT_FAILURE_TOLERANCE {
+                    let detail = "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string();
+                    overlay_pusher.borrow_mut().on_window_visibility(
+                        &cfg,
+                        local_snapshot.as_ref(),
+                        false,
+                        &detail,
+                    );
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
                         RuntimeUpdate::WindowVisibility {
                             visible: false,
-                            detail: "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string(),
+                            detail,
                         },
                     );
                     wake.sleep_interruptible(compute_worker_poll_interval_ms(true, false, false));
@@ -5456,6 +5831,11 @@ fn run_worker_loop(
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
                 sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
+                overlay_pusher.borrow_mut().on_disconnected(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    tr.snapshot.phase,
+                );
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -5463,6 +5843,15 @@ fn run_worker_loop(
                         RuntimeUpdate::SessionDisconnected(Box::new(tr)),
                     );
                 }
+                let detail = format!("游戏窗口连接已断开，正在重连… ({err})");
+                overlay_pusher.borrow_mut().on_window_status(
+                    &cfg,
+                    local_snapshot.as_ref(),
+                    false,
+                    capturer.backend_name(),
+                    None,
+                    &detail,
+                );
                 let _ = send_worker_update(
                     &tx,
                     &wake_ctx,
@@ -5471,7 +5860,7 @@ fn run_worker_loop(
                         backend: capturer.backend_name().to_string(),
                         window_size: None,
                         process_path: None,
-                        detail: format!("游戏窗口连接已断开，正在重连… ({err})"),
+                        detail,
                     },
                 );
                 wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
@@ -5609,6 +5998,9 @@ fn run_worker_loop(
         };
 
         let on_solve_start = |step: u16| {
+            overlay_pusher
+                .borrow_mut()
+                .on_pending_solve(&cfg, Some(snap), step);
             let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::PendingSolve { step });
         };
 
@@ -5903,6 +6295,7 @@ fn run_worker_loop(
             Some(&on_solve_start),
         ) {
             Ok(mut payload) => {
+                payload.capture_degraded = captured.degraded.clone();
                 payload.raw_frame_size = Some(captured.raw_frame_size);
                 payload.client_crop = captured.client_crop;
                 payload.buffer_to_game_scale = buffer_to_game_scale;
@@ -5939,6 +6332,12 @@ fn run_worker_loop(
                 if wake.is_stopped() {
                     break;
                 }
+
+                // Push updated overlay scene directly from the background worker so overlay
+                // updates NEVER block on main-window `eframe::App::update()` or OpenGL SwapBuffers.
+                overlay_pusher
+                    .borrow_mut()
+                    .on_sample(&cfg, Some(snap), &payload);
 
                 // Publish directly to local read-only WS/HTTP API when active.
                 if let Some(ref api) = cfg.local_api {
@@ -5990,6 +6389,13 @@ fn run_worker_loop(
 
     drop(dat_watcher);
     let tr = pipeline.disconnect(unix_timestamp_ms());
+    if let Ok(cfg) = shared_cfg.lock() {
+        overlay_pusher.borrow_mut().on_disconnected(
+            &cfg,
+            local_snapshot.as_ref(),
+            tr.snapshot.phase,
+        );
+    }
     if !tr.persist_ops.is_empty() {
         let _ = send_worker_update(
             &tx,
@@ -6368,6 +6774,7 @@ mod specialist_availability_tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         (spec, cfg)
     }
@@ -9019,6 +9426,7 @@ mod specialist_availability_tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
 
@@ -9883,6 +10291,7 @@ mod publish_gating_tests {
             solver_rev: 0,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         }
     }
 

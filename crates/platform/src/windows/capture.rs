@@ -3,18 +3,18 @@
 //! 2. [`PrintWindowFrameSource`]: `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` with cached GDI resources
 //! 3. [`BitBltFrameSource`]: `BitBlt(SRCCOPY)` with cached GDI resources
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -34,7 +34,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::core::Interface;
+use windows::core::{IInspectable, Interface};
 
 use crate::PlatformError;
 use crate::pipeline::resolve_windows_client_crop;
@@ -45,21 +45,59 @@ use crate::windows::inspector::{
 
 const PW_CLIENTONLY: u32 = 0x0000_0001;
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const WGC_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
+const WGC_STEADY_FRAME_WAIT: Duration = Duration::from_millis(16);
+const WGC_WAIT_SLICE: Duration = Duration::from_millis(25);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 1. Primary: Windows.Graphics.Capture (WGC) + D3D11 staging texture
 // ═══════════════════════════════════════════════════════════════════════════════
+
+struct WgcSharedState {
+    latest_frame: Mutex<Option<Direct3D11CaptureFrame>>,
+    closed: AtomicBool,
+    cvar: Condvar,
+}
+
+impl WgcSharedState {
+    fn new() -> Self {
+        Self {
+            latest_frame: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn take_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        self.latest_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WgcLastFrameMeta {
+    width: u32,
+    height: u32,
+    stride: u32,
+}
 
 struct WgcSession {
     hwnd_raw: isize,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    frame_arrived_token: i64,
+    closed_token: i64,
+    shared: Arc<WgcSharedState>,
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
+    cpu_buf: Vec<u8>,
+    last_frame_meta: Option<WgcLastFrameMeta>,
 }
 
 // SAFETY: `WgcSession` is exclusively owned by a single capture thread at a time;
@@ -69,6 +107,11 @@ unsafe impl Send for WgcSession {}
 
 impl Drop for WgcSession {
     fn drop(&mut self) {
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
+        let _ = self.item.RemoveClosed(self.closed_token);
+        if let Some(frame) = self.shared.take_latest_frame() {
+            let _ = frame.Close();
+        }
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -113,7 +156,13 @@ impl WgcSession {
             })?;
         let item: GraphicsCaptureItem = unsafe {
             interop.CreateForWindow(hwnd).map_err(|e| {
-                PlatformError::CaptureFailed(format!("WGC CreateForWindow 失败: {e}"))
+                if e.code() == E_ACCESSDENIED {
+                    PlatformError::PermissionDenied(
+                        "检测到游戏窗口以管理员权限运行，WGC 无法跨权限抓取；请以管理员身份运行本助手，或改用普通权限启动游戏/卫月".to_string(),
+                    )
+                } else {
+                    PlatformError::CaptureFailed(format!("WGC CreateForWindow 失败: {e}"))
+                }
             })?
         };
         let item_size = item
@@ -133,13 +182,77 @@ impl WgcSession {
         )
         .map_err(|e| PlatformError::CaptureFailed(format!("创建 WGC FramePool 失败: {e}")))?;
 
+        let shared = Arc::new(WgcSharedState::new());
+
+        // Drain the free-threaded pool immediately on every FrameArrived into a single latest-frame
+        // slot so the 2-buffer pool never stalls on stale frames while the worker sleeps.
+        let shared_arrived = Arc::clone(&shared);
+        let frame_arrived_handler =
+            TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                move |sender, _args| {
+                    if let Some(pool) = sender.as_ref() {
+                        let mut newest: Option<Direct3D11CaptureFrame> = None;
+                        while let Ok(frame) = pool.TryGetNextFrame() {
+                            if let Some(prev) = newest.replace(frame) {
+                                let _ = prev.Close();
+                            }
+                        }
+                        if let Some(frame) = newest {
+                            let displaced = {
+                                let mut slot = shared_arrived
+                                    .latest_frame
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let prev = slot.replace(frame);
+                                shared_arrived.cvar.notify_all();
+                                prev
+                            };
+                            if let Some(prev) = displaced {
+                                let _ = prev.Close();
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+        let frame_arrived_token = frame_pool
+            .FrameArrived(&frame_arrived_handler)
+            .map_err(|e| {
+                let _ = frame_pool.Close();
+                PlatformError::CaptureFailed(format!("注册 WGC FrameArrived 失败: {e}"))
+            })?;
+
+        let shared_closed = Arc::clone(&shared);
+        let closed_handler =
+            TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_sender, _args| {
+                let _guard = shared_closed
+                    .latest_frame
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shared_closed.closed.store(true, Ordering::Release);
+                shared_closed.cvar.notify_all();
+                Ok(())
+            });
+        let closed_token = item.Closed(&closed_handler).map_err(|e| {
+            let _ = frame_pool.RemoveFrameArrived(frame_arrived_token);
+            let _ = frame_pool.Close();
+            PlatformError::CaptureFailed(format!("注册 WGC Closed 事件失败: {e}"))
+        })?;
+
         let session = frame_pool.CreateCaptureSession(&item).map_err(|e| {
+            let _ = frame_pool.RemoveFrameArrived(frame_arrived_token);
+            let _ = item.RemoveClosed(closed_token);
+            let _ = frame_pool.Close();
             PlatformError::CaptureFailed(format!("创建 WGC CaptureSession 失败: {e}"))
         })?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         // Disable the yellow capture border when supported (Win10 2104+ / Win11).
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().map_err(|e| {
+            let _ = frame_pool.RemoveFrameArrived(frame_arrived_token);
+            let _ = item.RemoveClosed(closed_token);
+            let _ = session.Close();
+            let _ = frame_pool.Close();
             PlatformError::CaptureFailed(format!("启动 WGC StartCapture 失败: {e}"))
         })?;
 
@@ -148,12 +261,56 @@ impl WgcSession {
             device,
             context,
             winrt_device,
-            _item: item,
+            item,
             frame_pool,
             session,
+            frame_arrived_token,
+            closed_token,
+            shared,
             pool_size: item_size,
             staging: None,
+            cpu_buf: Vec::new(),
+            last_frame_meta: None,
         })
+    }
+
+    fn wait_for_latest_frame(
+        &self,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<Direct3D11CaptureFrame>, PlatformError> {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self
+            .shared
+            .latest_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(frame) = slot.take() {
+                return Ok(Some(frame));
+            }
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
+            }
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(PlatformError::CaptureFailed(
+                    "WGC 捕获会话已关闭".to_string(),
+                ));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let slice = remaining.min(WGC_WAIT_SLICE);
+            let (next_slot, _) = self
+                .shared
+                .cvar
+                .wait_timeout(slot, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = next_slot;
+        }
     }
 
     fn ensure_staging_texture(
@@ -199,9 +356,31 @@ impl WgcSession {
         Ok(tex)
     }
 
+    fn resolve_client_crop(
+        hwnd: HWND,
+        frame_size: (u32, u32),
+        client_geo: crate::TargetWindowGeometry,
+    ) -> Option<crate::primitives::CropRect> {
+        let dwm_bounds =
+            query_extended_frame_bounds(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
+        let win_rect = query_window_rect(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
+        resolve_windows_client_crop(
+            frame_size,
+            dwm_bounds,
+            win_rect,
+            (client_geo.x, client_geo.y),
+            (client_geo.width, client_geo.height),
+        )
+    }
+
     fn grab(&mut self, stop: Option<&AtomicBool>) -> Result<RawFrame, PlatformError> {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(PlatformError::CaptureFailed(
+                "WGC 捕获会话已关闭".to_string(),
+            ));
         }
         let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
         let client_geo = query_client_rect_screen(hwnd)
@@ -212,39 +391,35 @@ impl WgcSession {
             ));
         }
 
-        // Drain queued frames to get the newest frame; wait briefly when the pool just started.
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let mut latest_frame = None;
-        loop {
-            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
-            }
-            match self.frame_pool.TryGetNextFrame() {
-                Ok(frame) => {
-                    if let Some(prev) = latest_frame.replace(frame) {
-                        let _ = prev.Close();
-                    }
-                    // Keep draining any additional queued frames non-blockingly.
-                    while let Ok(newer) = self.frame_pool.TryGetNextFrame() {
-                        if let Some(prev) = latest_frame.replace(newer) {
-                            let _ = prev.Close();
-                        }
-                    }
-                    break;
-                }
-                Err(_) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(4));
-                }
-                Err(e) => {
-                    return Err(PlatformError::CaptureFailed(format!(
-                        "WGC 等待新帧超时: {e}"
-                    )));
-                }
-            }
-        }
+        let wait_timeout = if self.last_frame_meta.is_some() {
+            WGC_STEADY_FRAME_WAIT
+        } else {
+            WGC_FIRST_FRAME_TIMEOUT
+        };
 
-        let frame = latest_frame
-            .ok_or_else(|| PlatformError::CaptureFailed("WGC 未返回有效帧".to_string()))?;
+        let maybe_frame = self.wait_for_latest_frame(wait_timeout, stop)?;
+        let Some(frame) = maybe_frame else {
+            // Static/unchanged window while WGC session is still alive: reuse the last cached
+            // frame instead of returning CaptureFailed and tearing down WGC into PrintWindow.
+            if let Some(meta) = self.last_frame_meta
+                && self.cpu_buf.len() == (meta.stride as usize).saturating_mul(meta.height as usize)
+            {
+                let client_crop =
+                    Self::resolve_client_crop(hwnd, (meta.width, meta.height), client_geo);
+                return Ok(RawFrame {
+                    width: meta.width,
+                    height: meta.height,
+                    stride: meta.stride,
+                    format: PixelFormat::Bgra8,
+                    bytes: self.cpu_buf.clone(),
+                    client_crop,
+                    buffer_to_game_scale: 1.0,
+                });
+            }
+            return Err(PlatformError::CaptureFailed(
+                "WGC 首帧等待超时（未收到窗口画面帧）".to_string(),
+            ));
+        };
 
         let content_size = frame.ContentSize().unwrap_or(self.pool_size);
         if content_size.Width > 0 && content_size.Height > 0 && content_size != self.pool_size {
@@ -284,16 +459,24 @@ impl WgcSession {
 
         let staging = self.ensure_staging_texture(&src_desc)?;
         let row_bytes = (width as usize) * 4;
-        let mut bytes = vec![0u8; row_bytes * (height as usize)];
+        let needed = row_bytes.saturating_mul(height as usize);
+        if self.cpu_buf.len() != needed {
+            self.cpu_buf.resize(needed, 0);
+        }
 
         unsafe {
             self.context.CopyResource(&staging, &src_tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
+            if let Err(e) = self
+                .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| {
-                    PlatformError::CaptureFailed(format!("D3D11 staging texture Map 失败: {e}"))
-                })?;
+            {
+                let _ = frame.Close();
+                let removed = self.device.GetDeviceRemovedReason();
+                return Err(PlatformError::CaptureFailed(format!(
+                    "D3D11 staging texture Map 失败: {e} (device_reason={removed:?})"
+                )));
+            }
 
             if !mapped.pData.is_null() {
                 let src_pitch = mapped.RowPitch as usize;
@@ -302,30 +485,27 @@ impl WgcSession {
                     let src_row =
                         std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes);
                     let dst_off = y * row_bytes;
-                    bytes[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+                    self.cpu_buf[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
                 }
             }
             self.context.Unmap(&staging, 0);
         }
         let _ = frame.Close();
 
-        let dwm_bounds =
-            query_extended_frame_bounds(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
-        let win_rect = query_window_rect(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
-        let client_crop = resolve_windows_client_crop(
-            (width, height),
-            dwm_bounds,
-            win_rect,
-            (client_geo.x, client_geo.y),
-            (client_geo.width, client_geo.height),
-        );
+        let stride = width * 4;
+        self.last_frame_meta = Some(WgcLastFrameMeta {
+            width,
+            height,
+            stride,
+        });
+        let client_crop = Self::resolve_client_crop(hwnd, (width, height), client_geo);
 
         Ok(RawFrame {
             width,
             height,
-            stride: width * 4,
+            stride,
             format: PixelFormat::Bgra8,
-            bytes,
+            bytes: self.cpu_buf.clone(),
             client_crop,
             buffer_to_game_scale: 1.0,
         })

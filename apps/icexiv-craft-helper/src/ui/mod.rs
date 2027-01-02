@@ -192,14 +192,26 @@ fn render_status_bar(
     actions: &mut Vec<Message>,
 ) {
     let connected = state.live.monitoring && state.live.window_connected;
-    let dot_color = if connected { p.progress } else { p.text_muted };
+    let degraded = connected && state.live.capture_degraded.is_some();
+    let dot_color = if degraded {
+        p.warning_border
+    } else if connected {
+        p.progress
+    } else {
+        p.text_muted
+    };
     let conn_label = if !state.live.monitoring {
         "监控已暂停".to_string()
     } else if state.live.window_connected {
-        if let Some((w, h)) = state.live.frame_size.filter(|(w, h)| *w > 0 && *h > 0) {
+        let base = if let Some((w, h)) = state.live.frame_size.filter(|(w, h)| *w > 0 && *h > 0) {
             format!("已连接 FF14 ({w}×{h})")
         } else {
             "已连接 FF14".to_string()
+        };
+        if degraded {
+            format!("{base} · 抓帧已降级")
+        } else {
+            base
         }
     } else {
         "未检测到 FF14".to_string()

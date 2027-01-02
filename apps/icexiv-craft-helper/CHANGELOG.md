@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 修复
+- 修复 Windows 悬浮窗在停留在 FF14 期间卡住不动、切窗后才突然刷新以及宇宙探索必报「单炉回退 · 中途开启」的问题：
+  - 将 `Windows.Graphics.Capture (WGC)` 抓屏会话重构为 `FrameArrived` / `Closed` 事件驱动的单槽最新帧架构，消除 2 槽帧池被旧帧塞满导致的整周期滞后；窗口存活但画面静止时直接复用最近成功帧，不再把无新帧误判为抓帧失败并销毁 WGC；同步复用 CPU 读回缓冲并就地完成 BGRA→RGBA 转码与裁切，减少每帧重复大内存拷贝
+  - 修复自动抓帧管线在一次瞬时异常后永久锁死在 `PrintWindow (GDI)`（导致 DX11 独立翻转前台画面冻结）的问题：区分永久不支持与临时错误，临时降级后每 5 秒自动探活并无缝恢复至 WGC，同时在状态栏与「设置 → 抓帧方案」准确展示当前实际后端（区分 `WGC` / `PrintWindow (GDI)` / `BitBlt (GDI)`）及降级原因
+  - 精确识别 Windows UIPI 权限差（`CreateForWindow` 返回 `E_ACCESSDENIED`），当游戏或卫月以管理员权限运行导致普通权限 WGC 无法抓取时立即给出明确权限提示，不再静默吞错降级到冻结的 `PrintWindow`
+  - 悬浮窗渲染推送彻底脱离主窗口 `eframe::App::update()` 与 OpenGL `SwapBuffers` 循环，改为由后台监控线程直接构建场景并推送至 `OverlayBackend`；主线程退回控制面板与仪表盘观测者，对积压的实时采样做合并处理，并将本地 SQLite 历史写盘移至后台写盘线程（退出时自动安全落盘）
+  - Windows 下启动时通过 `SetProcessInformation(ProcessPowerThrottling)` 豁免 Windows 11 效率模式（EcoQoS），避免主窗口被游戏遮挡或最小化时后台抓屏、识别与求解线程被降频限速
+  - Win32 透明悬浮窗接入完整屏幕损伤脏矩形（`union(prev_dirty, cur_dirty)`）增量提交（`UpdateLayeredWindowIndirect` + `prcDirty`），常规更新仅转码并提交变化区域而非整屏重传
+  - 加固 Windows 目标窗口匹配与前台聚焦判定：对 `FFXIVGAME` 窗口类加权并排除同进程卫月 ImGui Multi-Viewport 副窗口（`ImGui Platform`），避免配合改标题插件时误绑副窗口；点击同属游戏进程的卫月独立副窗口时不再误判游戏失焦而隐藏悬浮窗
+
 ## [0.2.0] - 2027-01-01
 
 ### 新增

@@ -492,7 +492,7 @@ fn overlay_player_card(
             scale,
             synthesis_rect: Some(syn_rect),
             obstacles: &obstacle_rects,
-            last_resolved_side: state.last_resolved_hud_dock_side.get(),
+            last_resolved_side: state.get_last_resolved_hud_dock_side(),
             is_idle_pill: false,
         });
 
@@ -1687,14 +1687,33 @@ fn capture_backend_card(
                 });
 
             let friendly_backend = friendly_capture_backend_name(&state.live.capture_backend_label);
-            pill_badge(
-                ui,
-                &format!("当前生效：{friendly_backend}"),
-                p.text_muted,
-                p.surface_alt,
-            )
-            .on_hover_text(state.live.capture_diagnostics_tooltip());
+            let (badge_text, badge_fg, badge_bg) = if state.live.capture_degraded.is_some() {
+                (
+                    format!("当前生效：{friendly_backend}（已降级）"),
+                    p.warning_text,
+                    p.warning_bg,
+                )
+            } else {
+                (
+                    format!("当前生效：{friendly_backend}"),
+                    p.text_muted,
+                    p.surface_alt,
+                )
+            };
+            pill_badge(ui, &badge_text, badge_fg, badge_bg)
+                .on_hover_text(state.live.capture_diagnostics_tooltip());
         });
+        if let Some(ref deg) = state.live.capture_degraded {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "⚠ 已从 {} 临时降级（每 5 秒自动尝试恢复）：{}；若长期处于 GDI 降级且画面冻结，请确认未以管理员权限运行游戏或切回窗口全屏",
+                    deg.primary_backend_name, deg.reason
+                ))
+                .size(12.0)
+                .color(p.warning_text),
+            );
+        }
         ui.add_space(5.0);
         ui.label(
             egui::RichText::new(
@@ -2863,9 +2882,11 @@ fn friendly_capture_backend_name(raw: &str) -> String {
     } else if lower.contains("x11") {
         "X11 窗口抓帧".to_string()
     } else if lower.contains("wgc") {
-        "Windows 窗口抓帧 (WGC)".to_string()
-    } else if lower.contains("bitblt") || lower.contains("gdi") {
-        "Windows 兼容抓帧 (BitBlt)".to_string()
+        "Windows.Graphics.Capture (WGC)".to_string()
+    } else if lower.contains("printwindow") {
+        "PrintWindow (GDI)".to_string()
+    } else if lower.contains("bitblt") {
+        "BitBlt (GDI)".to_string()
     } else if lower.contains("sck") || lower.contains("macos") {
         "macOS 屏幕抓帧".to_string()
     } else if lower.contains("sim") {

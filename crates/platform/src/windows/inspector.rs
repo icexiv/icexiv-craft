@@ -34,12 +34,15 @@ fn is_overlay_foreground_for_target(
     if fg_raw == target_raw {
         return true;
     }
+    let mut target_pid: u32 = 0;
     let mut fg_pid: u32 = 0;
     unsafe {
+        let _ = GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
         let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
     }
     is_windows_target_overlay_foreground(
         target_raw,
+        target_pid,
         fg_raw,
         fg_pid,
         std::process::id(),

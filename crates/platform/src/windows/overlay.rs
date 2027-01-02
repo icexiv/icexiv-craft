@@ -5,8 +5,10 @@
 //! - Contains zero window enumeration or rendering logic; responds purely to `set_rect`,
 //!   `set_visible`, `present`, `poll_events`, and `shutdown` from [`crate::OverlayCoordinator`].
 
-use ::overlay::RenderedFrame;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use ::overlay::{DirtyRect, RenderedFrame};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
@@ -17,8 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
     PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect,
+    WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -76,7 +79,7 @@ impl LayeredDibBacking {
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<(HDC, HBITMAP, *mut u8), PlatformError> {
+    ) -> Result<(HDC, HBITMAP, *mut u8, bool), PlatformError> {
         if self.hdc_mem != 0
             && self.hbm != 0
             && self.bits_ptr != 0
@@ -87,6 +90,7 @@ impl LayeredDibBacking {
                 HDC(self.hdc_mem as *mut core::ffi::c_void),
                 HBITMAP(self.hbm as *mut core::ffi::c_void),
                 self.bits_ptr as *mut u8,
+                false,
             ));
         }
 
@@ -135,7 +139,7 @@ impl LayeredDibBacking {
             self.bits_ptr = raw_bits as usize;
             self.width = width;
             self.height = height;
-            Ok((hdc_mem, hbm, raw_bits.cast::<u8>()))
+            Ok((hdc_mem, hbm, raw_bits.cast::<u8>(), true))
         }
     }
 }
@@ -145,6 +149,7 @@ pub struct WindowsOverlaySurface {
     hwnd_raw: isize,
     backing: LayeredDibBacking,
     zorder: Win32OverlayZOrderState,
+    has_presented: bool,
     last_error: Option<String>,
 }
 
@@ -213,6 +218,7 @@ impl WindowsOverlaySurface {
                 hwnd_raw: hwnd.0 as isize,
                 backing: LayeredDibBacking::default(),
                 zorder: Win32OverlayZOrderState::new(),
+                has_presented: false,
                 last_error: None,
             })
         }
@@ -273,6 +279,124 @@ impl WindowsOverlaySurface {
             }
         }
     }
+    fn present_internal(
+        &mut self,
+        frame: &RenderedFrame,
+        damage: Option<DirtyRect>,
+        force_full: bool,
+    ) -> Result<(), PlatformError> {
+        let Some(hwnd) = self.hwnd() else {
+            return Err(PlatformError::OverlayUnavailable(
+                "浮层窗口已销毁".to_string(),
+            ));
+        };
+        let w = frame.width;
+        let h = frame.height;
+        let byte_len = (w as usize) * (h as usize) * 4;
+        if w == 0 || h == 0 || frame.rgba_premul.len() != byte_len {
+            return Ok(());
+        }
+
+        let (hdc_mem, hbm, bits_ptr, resized) = self.backing.ensure_size(w, h)?;
+        let need_full = force_full || resized || !self.has_presented;
+        let clamped_damage = if need_full {
+            None
+        } else {
+            match damage.and_then(|r| r.clamp(w, h)) {
+                None => {
+                    // Unchanged transparent frame after an existing full commit: skip DWM upload.
+                    let post_action = self.zorder.on_post_present(w, h);
+                    self.apply_zorder_action(hwnd, post_action, true);
+                    self.last_error = None;
+                    return Ok(());
+                }
+                Some(r) if r.x == 0 && r.y == 0 && r.width == w && r.height == h => None,
+                Some(r) => Some(r),
+            }
+        };
+
+        let dst_origin = self
+            .zorder
+            .rect()
+            .map(|r| POINT { x: r.x, y: r.y })
+            .unwrap_or_default();
+
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(bits_ptr, byte_len);
+            if let Some(rect) = clamped_damage {
+                frame.write_bgra_premul_rect_into(dst, rect);
+            } else {
+                frame.write_bgra_premul_into(dst);
+            }
+
+            let old = SelectObject(hdc_mem, hbm.into());
+            let size = SIZE {
+                cx: w as i32,
+                cy: h as i32,
+            };
+            let src_pos = POINT { x: 0, y: 0 };
+            // Opacity is already premultiplied into `frame.rgba_premul` by OverlayCoordinator.
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let res = if let Some(rect) = clamped_damage {
+                let dirty_win = RECT {
+                    left: rect.x as i32,
+                    top: rect.y as i32,
+                    right: rect.right() as i32,
+                    bottom: rect.bottom() as i32,
+                };
+                let info = UPDATELAYEREDWINDOWINFO {
+                    cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    hdcDst: HDC::default(),
+                    pptDst: &dst_origin,
+                    psize: &size,
+                    hdcSrc: hdc_mem,
+                    pptSrc: &src_pos,
+                    crKey: COLORREF(0),
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &dirty_win,
+                };
+                UpdateLayeredWindowIndirect(hwnd, &info).ok()
+            } else {
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&dst_origin),
+                    Some(&size),
+                    Some(hdc_mem),
+                    Some(&src_pos),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            };
+            SelectObject(hdc_mem, old);
+            if let Err(e) = res {
+                let msg = format!("UpdateLayeredWindow 失败: {e}");
+                tracing::warn!(
+                    error = %e,
+                    width = w,
+                    height = h,
+                    x = dst_origin.x,
+                    y = dst_origin.y,
+                    incremental = clamped_damage.is_some(),
+                    "win32 overlay UpdateLayeredWindow failed"
+                );
+                self.last_error = Some(msg.clone());
+                return Err(PlatformError::OverlayUnavailable(msg));
+            }
+        }
+        self.has_presented = true;
+        let post_action = self.zorder.on_post_present(w, h);
+        self.apply_zorder_action(hwnd, post_action, true);
+        self.last_error = None;
+        Ok(())
+    }
 }
 
 impl OverlaySurface for WindowsOverlaySurface {
@@ -306,72 +430,15 @@ impl OverlaySurface for WindowsOverlaySurface {
     }
 
     fn present(&mut self, frame: &RenderedFrame) -> Result<(), PlatformError> {
-        let Some(hwnd) = self.hwnd() else {
-            return Err(PlatformError::OverlayUnavailable(
-                "浮层窗口已销毁".to_string(),
-            ));
-        };
-        let w = frame.width;
-        let h = frame.height;
-        let byte_len = (w as usize) * (h as usize) * 4;
-        if w == 0 || h == 0 || frame.rgba_premul.len() != byte_len {
-            return Ok(());
-        }
+        self.present_internal(frame, None, true)
+    }
 
-        let (hdc_mem, hbm, bits_ptr) = self.backing.ensure_size(w, h)?;
-        let dst_origin = self
-            .zorder
-            .rect()
-            .map(|r| POINT { x: r.x, y: r.y })
-            .unwrap_or_default();
-
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(bits_ptr, byte_len);
-            frame.write_bgra_premul_into(dst);
-
-            let old = SelectObject(hdc_mem, hbm.into());
-            let size = SIZE {
-                cx: w as i32,
-                cy: h as i32,
-            };
-            let src_pos = POINT { x: 0, y: 0 };
-            // Opacity is already premultiplied into `frame.rgba_premul` by OverlayCoordinator.
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let res = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&dst_origin),
-                Some(&size),
-                Some(hdc_mem),
-                Some(&src_pos),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            SelectObject(hdc_mem, old);
-            if let Err(e) = res {
-                let msg = format!("UpdateLayeredWindow 失败: {e}");
-                tracing::warn!(
-                    error = %e,
-                    width = w,
-                    height = h,
-                    x = dst_origin.x,
-                    y = dst_origin.y,
-                    "win32 overlay UpdateLayeredWindow failed"
-                );
-                self.last_error = Some(msg.clone());
-                return Err(PlatformError::OverlayUnavailable(msg));
-            }
-        }
-        let post_action = self.zorder.on_post_present(w, h);
-        self.apply_zorder_action(hwnd, post_action, true);
-        self.last_error = None;
-        Ok(())
+    fn present_with_damage(
+        &mut self,
+        frame: &RenderedFrame,
+        dirty_rect: Option<DirtyRect>,
+    ) -> Result<(), PlatformError> {
+        self.present_internal(frame, dirty_rect, false)
     }
 
     fn poll_events(&mut self) -> Result<(), PlatformError> {
@@ -398,6 +465,7 @@ impl OverlaySurface for WindowsOverlaySurface {
             self.hwnd_raw = 0;
         }
         self.zorder.reset();
+        self.has_presented = false;
     }
 
     fn status(&self) -> OverlaySurfaceStatus {

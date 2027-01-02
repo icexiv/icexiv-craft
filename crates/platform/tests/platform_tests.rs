@@ -2434,18 +2434,30 @@ fn win32_overlay_zorder_state_reasserts_topmost_on_every_hide_show_and_post_pres
 #[test]
 fn win32_overlay_foreground_rule_allows_target_and_own_process_unless_minimized() {
     let ffxiv_hwnd = 0x1001;
+    let dalamud_hwnd = 0x1002;
     let helper_hwnd = 0x2002;
     let browser_hwnd = 0x3003;
+    let ffxiv_pid = 1111;
     let helper_pid = 4242;
     let other_pid = 9999;
 
     // FFXIV itself is foreground and not minimized -> visible.
     assert!(is_windows_target_overlay_foreground(
-        ffxiv_hwnd, ffxiv_hwnd, 1111, helper_pid, false
+        ffxiv_hwnd, ffxiv_pid, ffxiv_hwnd, ffxiv_pid, helper_pid, false
+    ));
+    // Dalamud independent multi-viewport window in the same ffxiv_dx11.exe PID -> stays visible!
+    assert!(is_windows_target_overlay_foreground(
+        ffxiv_hwnd,
+        ffxiv_pid,
+        dalamud_hwnd,
+        ffxiv_pid,
+        helper_pid,
+        false
     ));
     // Helper app (same PID) is foreground side-by-side while FFXIV is not minimized -> visible.
     assert!(is_windows_target_overlay_foreground(
         ffxiv_hwnd,
+        ffxiv_pid,
         helper_hwnd,
         helper_pid,
         helper_pid,
@@ -2454,28 +2466,39 @@ fn win32_overlay_foreground_rule_allows_target_and_own_process_unless_minimized(
     // Unrelated third-party window is foreground -> hidden.
     assert!(!is_windows_target_overlay_foreground(
         ffxiv_hwnd,
+        ffxiv_pid,
         browser_hwnd,
         other_pid,
         helper_pid,
         false
     ));
-    // Target is minimized -> ALWAYS hidden even when helper or target HWND is foreground.
+    // Target is minimized -> ALWAYS hidden even when helper, Dalamud, or target HWND is foreground.
     assert!(!is_windows_target_overlay_foreground(
         ffxiv_hwnd,
+        ffxiv_pid,
         helper_hwnd,
         helper_pid,
         helper_pid,
         true
     ));
     assert!(!is_windows_target_overlay_foreground(
-        ffxiv_hwnd, ffxiv_hwnd, 1111, helper_pid, true
+        ffxiv_hwnd,
+        ffxiv_pid,
+        dalamud_hwnd,
+        ffxiv_pid,
+        helper_pid,
+        true
+    ));
+    assert!(!is_windows_target_overlay_foreground(
+        ffxiv_hwnd, ffxiv_pid, ffxiv_hwnd, ffxiv_pid, helper_pid, true
     ));
     // Null HWNDs -> hidden.
     assert!(!is_windows_target_overlay_foreground(
-        ffxiv_hwnd, 0, helper_pid, helper_pid, false
+        ffxiv_hwnd, ffxiv_pid, 0, helper_pid, helper_pid, false
     ));
     assert!(!is_windows_target_overlay_foreground(
         0,
+        ffxiv_pid,
         helper_hwnd,
         helper_pid,
         helper_pid,
@@ -2813,4 +2836,514 @@ fn capture_pipeline_propagates_client_size_hint_and_records_raw_frame_size_and_c
         })
     );
     assert_eq!(captured.image.get_pixel(0, 0).0, [33, 22, 11, 255]);
+}
+
+#[test]
+fn capture_pipeline_recovers_to_wgc_after_temporary_degradation_and_skips_unsupported() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let win = mk_window(
+        "0x99",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        1280,
+        720,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x99".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let inspector = MockInspector {
+        state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+    };
+
+    struct FlakyPrimary {
+        should_fail: Arc<AtomicBool>,
+        open_calls: Arc<AtomicUsize>,
+    }
+
+    impl FrameSource for FlakyPrimary {
+        fn backend_id(&self) -> &'static str {
+            "windows-wgc"
+        }
+        fn display_name(&self) -> &'static str {
+            "Windows.Graphics.Capture (WGC)"
+        }
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            self.open_calls.fetch_add(1, Ordering::Relaxed);
+            if self.should_fail.load(Ordering::Relaxed) {
+                return Err(PlatformError::CaptureFailed(
+                    "transient timeout".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            if self.should_fail.load(Ordering::Relaxed) {
+                return Err(PlatformError::CaptureFailed(
+                    "transient grab timeout".to_string(),
+                ));
+            }
+            Ok(RawFrame::packed(
+                1,
+                1,
+                PixelFormat::Bgra8,
+                vec![10, 20, 30, 255],
+            ))
+        }
+    }
+
+    struct StableFallback;
+    impl FrameSource for StableFallback {
+        fn backend_id(&self) -> &'static str {
+            "windows-printwindow"
+        }
+        fn display_name(&self) -> &'static str {
+            "PrintWindow (GDI)"
+        }
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            Ok(RawFrame::packed(
+                1,
+                1,
+                PixelFormat::Bgra8,
+                vec![99, 88, 77, 255],
+            ))
+        }
+    }
+
+    let primary_fail = Arc::new(AtomicBool::new(false));
+    let primary_opens = Arc::new(AtomicUsize::new(0));
+    let sources: Vec<Box<dyn FrameSource>> = vec![
+        Box::new(FlakyPrimary {
+            should_fail: Arc::clone(&primary_fail),
+            open_calls: Arc::clone(&primary_opens),
+        }),
+        Box::new(StableFallback),
+    ];
+
+    let mut pipeline = CapturePipeline::new("mock-auto-recover", inspector, sources)
+        .with_recovery_probe_interval(Duration::from_millis(15));
+    pipeline
+        .connect(&WindowSelector::Class("ffxiv_dx11.exe".to_string()))
+        .expect("connect");
+
+    // 1. Healthy primary WGC capture.
+    let f1 = pipeline.capture_frame().expect("initial WGC capture");
+    assert_eq!(f1.backend, "windows-wgc");
+    assert!(f1.degraded.is_none());
+
+    // 2. Primary temporarily fails -> degrades to PrintWindow with degraded metadata.
+    primary_fail.store(true, Ordering::Relaxed);
+    let f2 = pipeline
+        .capture_frame()
+        .expect("degraded PrintWindow capture");
+    assert_eq!(f2.backend, "windows-printwindow");
+    let degraded = f2.degraded.expect("must report temporary degradation");
+    assert_eq!(degraded.primary_backend_id, "windows-wgc");
+    assert!(degraded.reason.contains("transient"));
+
+    // 3. Before probe interval elapses, stays on PrintWindow without probing WGC.
+    let opens_before = primary_opens.load(Ordering::Relaxed);
+    let f3 = pipeline
+        .capture_frame()
+        .expect("still PrintWindow before probe");
+    assert_eq!(f3.backend, "windows-printwindow");
+    assert_eq!(primary_opens.load(Ordering::Relaxed), opens_before);
+
+    // 4. Primary recovers + probe interval elapses -> automatically switches back to WGC!
+    primary_fail.store(false, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(25));
+    let f4 = pipeline.capture_frame().expect("recovered WGC capture");
+    assert_eq!(f4.backend, "windows-wgc");
+    assert!(f4.degraded.is_none(), "recovery must clear degraded status");
+    assert_eq!(f4.image.get_pixel(0, 0).0, [30, 20, 10, 255]);
+}
+
+#[test]
+fn capture_pipeline_marks_unsupported_permanently_and_never_swallows_permission_denied() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let win = mk_window(
+        "0x77",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        1280,
+        720,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x77".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let inspector = MockInspector {
+        state: Arc::new(Mutex::new((vec![win.clone()], vec![snap.clone()]))),
+    };
+
+    struct UnsupportedPrimary(Arc<AtomicUsize>);
+    impl FrameSource for UnsupportedPrimary {
+        fn backend_id(&self) -> &'static str {
+            "windows-wgc"
+        }
+        fn display_name(&self) -> &'static str {
+            "Windows.Graphics.Capture (WGC)"
+        }
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(PlatformError::Unsupported("old Windows".to_string()))
+        }
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            unreachable!()
+        }
+    }
+
+    struct StableFallback;
+    impl FrameSource for StableFallback {
+        fn backend_id(&self) -> &'static str {
+            "windows-printwindow"
+        }
+        fn display_name(&self) -> &'static str {
+            "PrintWindow (GDI)"
+        }
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            Ok(RawFrame::packed(
+                1,
+                1,
+                PixelFormat::Rgba8,
+                vec![1, 2, 3, 255],
+            ))
+        }
+    }
+
+    let unsupported_opens = Arc::new(AtomicUsize::new(0));
+    let mut pipeline = CapturePipeline::new(
+        "mock-unsupported",
+        inspector,
+        vec![
+            Box::new(UnsupportedPrimary(Arc::clone(&unsupported_opens))),
+            Box::new(StableFallback),
+        ],
+    )
+    .with_recovery_probe_interval(Duration::from_millis(1));
+    pipeline
+        .connect(&WindowSelector::Class("ffxiv_dx11.exe".to_string()))
+        .expect("connect fallback");
+    assert_eq!(unsupported_opens.load(Ordering::Relaxed), 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let frame = pipeline.capture_frame().expect("fallback frame");
+    assert_eq!(frame.backend, "windows-printwindow");
+    assert!(
+        frame.degraded.is_none(),
+        "permanent Unsupported promotes fallback to effective primary without degraded warning"
+    );
+    assert_eq!(
+        unsupported_opens.load(Ordering::Relaxed),
+        1,
+        "permanently Unsupported source must not be re-probed"
+    );
+
+    // UIPI PermissionDenied must surface immediately without silently falling back to PrintWindow.
+    struct PermissionDeniedPrimary;
+    impl FrameSource for PermissionDeniedPrimary {
+        fn backend_id(&self) -> &'static str {
+            "windows-wgc"
+        }
+        fn display_name(&self) -> &'static str {
+            "Windows.Graphics.Capture (WGC)"
+        }
+        fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+            Err(PlatformError::PermissionDenied(
+                "UIPI E_ACCESSDENIED".to_string(),
+            ))
+        }
+        fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+            unreachable!()
+        }
+    }
+
+    let inspector2 = MockInspector {
+        state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+    };
+    let mut uipi_pipeline = CapturePipeline::new(
+        "mock-uipi",
+        inspector2,
+        vec![Box::new(PermissionDeniedPrimary), Box::new(StableFallback)],
+    );
+    let err = uipi_pipeline
+        .connect(&WindowSelector::Class("ffxiv_dx11.exe".to_string()))
+        .expect_err("PermissionDenied must not silently fall back to PrintWindow");
+    assert!(matches!(err, PlatformError::PermissionDenied(_)));
+}
+
+#[test]
+fn window_selector_rejects_imgui_platform_and_prefers_ffxivgame_over_same_process_windows() {
+    let selector = WindowSelector::Any {
+        classes: vec![
+            "FFXIVGAME".to_string(),
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+        ],
+        title_guarded_classes: Vec::new(),
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+
+    let dalamud_imgui = WindowInfo {
+        native_id: "0x201".to_string(),
+        class: "ImGui Platform".to_string(),
+        title: "最终幻想XIV".to_string(),
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: Some(std::path::PathBuf::from(r"D:\FFXIV\game\ffxiv_dx11.exe")),
+        width: 1920,
+        height: 1080,
+        visible: true,
+    };
+    assert!(
+        score_window_candidate(&dalamud_imgui, &selector).is_none(),
+        "ImGui Platform multi-viewport popup must be rejected even inside ffxiv_dx11.exe"
+    );
+
+    let same_pid_aux = WindowInfo {
+        native_id: "0x202".to_string(),
+        class: "SomeAuxPopupClass".to_string(),
+        title: "最终幻想XIV".to_string(),
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: Some(std::path::PathBuf::from(r"D:\FFXIV\game\ffxiv_dx11.exe")),
+        width: 1920,
+        height: 1080,
+        visible: true,
+    };
+    let renamed_game = WindowInfo {
+        native_id: "0x203".to_string(),
+        class: "FFXIVGAME".to_string(),
+        title: "FF14 [TitleEdit Plugin]".to_string(),
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: Some(std::path::PathBuf::from(r"D:\FFXIV\game\ffxiv_dx11.exe")),
+        width: 1920,
+        height: 1080,
+        visible: true,
+    };
+    let candidates = [dalamud_imgui, same_pid_aux, renamed_game];
+    let best = select_best_window(&candidates, &selector).expect("must select main game window");
+    assert_eq!(best.native_id, "0x203");
+    assert_eq!(best.class, "FFXIVGAME");
+
+    // snapshot_matches_selector must also reject ImGui Platform on re-validation.
+    let imgui_snap = WindowSnapshot {
+        native_id: "0x201".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: Some(std::path::PathBuf::from(r"D:\FFXIV\game\ffxiv_dx11.exe")),
+        class_name: "ImGui Platform".to_string(),
+        title: "最终幻想XIV".to_string(),
+        monitor: None,
+    };
+    assert!(!snapshot_matches_selector(&imgui_snap, &selector));
+}
+
+#[test]
+fn overlay_coordinator_core_passes_union_damage_rect_to_present_with_damage() {
+    use overlay::DirtyRect;
+
+    #[derive(Default)]
+    struct DamageRecordingSurface {
+        visible: bool,
+        damages: Vec<Option<DirtyRect>>,
+    }
+
+    impl OverlaySurface for DamageRecordingSurface {
+        fn backend_name(&self) -> &'static str {
+            "damage-recorder"
+        }
+        fn uses_physical_pixels(&self) -> bool {
+            true
+        }
+        fn set_rect(&mut self, _rect: TargetWindowGeometry) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn set_visible(&mut self, visible: bool) -> Result<(), PlatformError> {
+            self.visible = visible;
+            Ok(())
+        }
+        fn present(&mut self, _frame: &RenderedFrame) -> Result<(), PlatformError> {
+            self.damages.push(None);
+            Ok(())
+        }
+        fn present_with_damage(
+            &mut self,
+            _frame: &RenderedFrame,
+            dirty_rect: Option<DirtyRect>,
+        ) -> Result<(), PlatformError> {
+            self.damages.push(dirty_rect);
+            Ok(())
+        }
+        fn shutdown(&mut self) {}
+        fn status(&self) -> OverlaySurfaceStatus {
+            OverlaySurfaceStatus {
+                connected: true,
+                surface_active: self.visible,
+                visible: self.visible,
+                bound_output: None,
+                canvas_size: Some((400, 300)),
+                last_error: None,
+            }
+        }
+    }
+
+    let win = mk_window(
+        "0x55",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        400,
+        300,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x55".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let inspector = MockInspector {
+        state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+    };
+    let mut surface = DamageRecordingSurface::default();
+    let mut core = OverlayCoordinatorCore::new(OverlayRenderer::new_bitmap_only());
+
+    let mut scene1 = OverlayScene::new();
+    scene1.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 10.0,
+            y: 10.0,
+            width: 40.0,
+            height: 40.0,
+            fill: Some(Color::rgba(255, 0, 0, 255)),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    let mut input = OverlayCoordinatorInput {
+        enabled: true,
+        target_selector: WindowSelector::Class("ffxiv_dx11.exe".to_string()),
+        scene: scene1,
+        scene_generation: 1,
+        opacity: 1.0,
+        frame_size_hint: Some((400, 300)),
+        ..OverlayCoordinatorInput::default()
+    };
+
+    // Frame 1 (first frame -> full canvas damage).
+    core.step(&inspector, &mut surface, &input, Duration::from_secs(1));
+    assert_eq!(surface.damages.len(), 1);
+    assert_eq!(surface.damages[0], Some(DirtyRect::full(400, 300)));
+
+    // Frame 2: primitive moves to (200, 150) -> damage MUST cover BOTH old (10..50) and new (200..240)!
+    let mut scene2 = OverlayScene::new();
+    scene2.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 200.0,
+            y: 150.0,
+            width: 40.0,
+            height: 40.0,
+            fill: Some(Color::rgba(0, 255, 0, 255)),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    input.scene = scene2;
+    input.scene_generation = 2;
+    core.step(&inspector, &mut surface, &input, Duration::from_secs(1));
+    assert_eq!(surface.damages.len(), 2);
+    let dmg2 = surface.damages[1].expect("frame 2 must report union damage");
+    assert!(
+        dmg2.x <= 10 && dmg2.y <= 10,
+        "damage must cover previous rect: {dmg2:?}"
+    );
+    assert!(
+        dmg2.right() >= 240 && dmg2.bottom() >= 190,
+        "damage must cover new rect: {dmg2:?}"
+    );
+    assert!(
+        dmg2.width < 400 || dmg2.height < 300,
+        "damage should remain tighter than full canvas: {dmg2:?}"
+    );
+
+    // Frame 3: cleared to empty scene -> damage MUST still cover frame 2's old rect so Win32 clears it!
+    input.scene = OverlayScene::new();
+    input.scene_generation = 3;
+    core.step(&inspector, &mut surface, &input, Duration::from_secs(1));
+    assert_eq!(surface.damages.len(), 3);
+    let dmg3 = surface.damages[2].expect("clearing scene must report previous rect as damage");
+    assert!(dmg3.x <= 200 && dmg3.right() >= 240);
+    assert!(dmg3.y <= 150 && dmg3.bottom() >= 190);
 }

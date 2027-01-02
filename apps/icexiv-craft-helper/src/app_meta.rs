@@ -345,12 +345,39 @@ mod tests {
                 None,
                 "FINAL FANTASY XIV",
             ),
+            mk_win(
+                "ImGui Platform",
+                Some("ffxiv_dx11.exe"),
+                Some(r"D:\最终幻想XIV\game\ffxiv_dx11.exe"),
+                "最终幻想XIV",
+            ),
         ] {
             assert!(
                 score_window_candidate(&bad, &sel).is_none(),
                 "Windows selector must reject non-FFXIV window: {bad:?}"
             );
         }
+
+        // Renamed FFXIVGAME main window (e.g. via Dalamud title plugin) must still outrank
+        // any non-FFXIVGAME same-process auxiliary window carrying the exact default title.
+        let main_renamed = mk_win(
+            "FFXIVGAME",
+            Some("ffxiv_dx11.exe"),
+            Some(r"D:\最终幻想XIV\game\ffxiv_dx11.exe"),
+            "FF14 - Custom Title",
+        );
+        let aux_same_pid = mk_win(
+            "AuxPluginHostWindow",
+            Some("ffxiv_dx11.exe"),
+            Some(r"D:\最终幻想XIV\game\ffxiv_dx11.exe"),
+            "最终幻想XIV",
+        );
+        let main_score = score_window_candidate(&main_renamed, &sel).expect("main window score");
+        let aux_score = score_window_candidate(&aux_same_pid, &sel).expect("aux window score");
+        assert!(
+            main_score > aux_score,
+            "FFXIVGAME class ({main_score}) must strictly outrank same-PID aux window ({aux_score})"
+        );
     }
 
     #[test]

@@ -688,7 +688,10 @@ fn attach_parent_console_if_needed() {
 
 fn main() {
     #[cfg(target_os = "windows")]
-    platform::windows::ensure_per_monitor_v2_dpi_awareness();
+    {
+        platform::windows::ensure_per_monitor_v2_dpi_awareness();
+        platform::windows::disable_process_eco_qos();
+    }
 
     let action = match parse_cli_args(std::env::args().skip(1)) {
         Ok(act) => act,
@@ -1294,6 +1297,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let obs1 = SynthesisObservation {
             window_open: true,
@@ -1800,6 +1804,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: Some(Arc::clone(&server)),
+            overlay: None,
         };
 
         let obs = SynthesisObservation {
@@ -2181,6 +2186,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let obs1 = SynthesisObservation {
@@ -2421,6 +2427,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         // Step #21: quality already maxed, 1 BasicSynthesis away from finishing
@@ -2587,6 +2594,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let obs1 = SynthesisObservation {
@@ -3599,6 +3607,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let ingest = |pl: &mut LiveCopilotPipeline,
@@ -4771,6 +4780,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec, 0);
         let obs_closed = SynthesisObservation {
@@ -4888,6 +4898,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec, 0);
         let obs_closed = SynthesisObservation {
@@ -5566,6 +5577,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let obs = SynthesisObservation {
             window_open: true,
@@ -5724,6 +5736,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
 
         let mut pipeline = runtime::LiveCopilotPipeline::new(cosmic_spec.clone(), 1);
@@ -6153,6 +6166,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         // 1. Unknown/ambiguous (p, q) with durability=None MUST NOT leak placeholder waterway spec or solve!
@@ -6768,6 +6782,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
 
@@ -8005,6 +8020,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let obs_s1 = SynthesisObservation {
             window_open: true,
@@ -8819,6 +8835,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut obs = SynthesisObservation {
             window_open: true,
@@ -12152,6 +12169,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
         let gcd_bright = Some(HotbarGcdReading {
@@ -12372,6 +12390,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
         let solve_count = Cell::new(0usize);
@@ -12504,6 +12523,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
         let solve_count = Cell::new(0usize);
@@ -12681,6 +12701,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let gcd_bright = Some(HotbarGcdReading {
             gcd_active: false,
@@ -13054,6 +13075,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
@@ -13198,6 +13220,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         // Construct a real HotbarGcdDetector with 4 visible in-frame slots and warm up its baseline.
@@ -13366,6 +13389,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
@@ -14068,6 +14092,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         // 1. Complete a real craft so `state.live_points` is populated, then close window back to Idle.
@@ -14303,6 +14328,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let make_active_pipeline = |start_ts: u64| -> LiveCopilotPipeline {
@@ -15258,6 +15284,7 @@ mod tests {
             solver_rev: 0,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
 
         let mut pipeline = LiveCopilotPipeline::new(init_spec, 0);
@@ -15784,6 +15811,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
 
         let mut pipeline = LiveCopilotPipeline::new(u1392_spec.clone(), cfg.reset_seq);
@@ -16712,6 +16740,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = runtime::LiveCopilotPipeline::new(u1392_spec.clone(), 0);
         let gcd_off = HotbarGcdReading {
@@ -16989,6 +17018,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         let mut pipeline = runtime::LiveCopilotPipeline::new(u1396_spec.clone(), 0);
         let gcd_off = HotbarGcdReading {
@@ -17482,6 +17512,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         let obs_step1 = SynthesisObservation {
             window_open: true,
@@ -18292,6 +18323,7 @@ mod tests {
             solver_rev: 1,
             reset_seq: 1,
             local_api: None,
+            overlay: None,
         };
         let obs_step1 = SynthesisObservation {
             window_open: true,
@@ -19957,6 +19989,7 @@ mod tests {
             solver_rev: state.solver_rev,
             reset_seq: 0,
             local_api: None,
+            overlay: None,
         };
         let obs = SynthesisObservation {
             window_open: true,

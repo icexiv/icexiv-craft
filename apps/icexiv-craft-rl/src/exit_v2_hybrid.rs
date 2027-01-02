@@ -25,19 +25,15 @@ use std::time::Instant;
 
 use craft_rl::features_v2::{StaticFeatureContextV2, condition_index_v2};
 use craft_rl::{
-    AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue, AfterstateNnueGrads,
-    AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver, AfterstateStaticContext,
-    AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS, HybridRootActionStats, NNUE_COND_DUEL_DIM,
-    PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, PiTinyGrads,
-    SparseFeature, action_index, apply_zero_step_free_action, compute_completed_q_and_policy,
-    encode_afterstate_dynamic_versioned, eval_action_1ply_with_max_steps,
-    eval_action_2ply_with_max_steps, eval_state_1ply_best_with_max_steps,
-    expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
-    speed_pref_to_lambda,
+    AfterstateBranch, AfterstateNnue, AfterstateNnueGrads, AfterstateSearchConfig,
+    AfterstateSearchMode, AfterstateSolver, AfterstateStaticContext,
+    BROKEN_TERMINAL_PENALTY_SECONDS, HybridRootActionStats, NNUE_COND_DUEL_DIM, PI_TINY_H1_DIM,
+    PI_TINY_H2_DIM, PI_TINY_IN_DIM, PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, SparseFeature, ValuePair,
+    action_index, apply_zero_step_free_action, compute_completed_q_and_policy,
+    expand_action_afterstates_into, is_zero_step_free_action, speed_pref_to_lambda,
 };
 use craft_sim::{
-    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState,
-    unified_terminal_reward,
+    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertState, unified_terminal_reward,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -50,6 +46,12 @@ use crate::curriculum_v1::{
     sample_curriculum_v1_task_with_boost,
 };
 use crate::rng::FastRng;
+use crate::train_v2_rules::{
+    DEFAULT_DELINEATION_COST_MAX, HS_ACTIVE_COUNTERFACTUAL_PROB, adjust_exit_root_stats_for_train,
+    combine_afterstate_sparse, eval_action_1ply_train, eval_action_2ply_train,
+    eval_state_1ply_best_train, filter_legal_actions_train_with_base,
+    generate_random_start_state_train, is_hs_cf_eligible, make_hs_active_counterfactual_twin,
+};
 use crate::universal::perturb_conditions_dirichlet;
 
 /// Configuration for Stage 3 Hybrid-MCTS ExIt 2.1 (`exit-v2-hybrid`).
@@ -110,6 +112,8 @@ pub struct ExitHybridConfig {
     pub contested_prob: f32,
     pub random_start_prob: f32,
     pub perturb_prob: f32,
+    #[serde(default = "default_exit_delin_cost")]
+    pub delin_cost_max: f32,
     #[serde(default)]
     pub curriculum_boost: CurriculumBoostConfig,
     pub value_epochs: usize,
@@ -166,6 +170,10 @@ fn default_selfplay_neyman_voi() -> bool {
     true
 }
 
+fn default_exit_delin_cost() -> f32 {
+    DEFAULT_DELINEATION_COST_MAX
+}
+
 impl Default for ExitHybridConfig {
     fn default() -> Self {
         Self {
@@ -194,6 +202,7 @@ impl Default for ExitHybridConfig {
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
+            delin_cost_max: DEFAULT_DELINEATION_COST_MAX,
             curriculum_boost: CurriculumBoostConfig::default(),
             value_epochs: 3,
             value_batch_size: 256,
@@ -461,6 +470,7 @@ struct RecordedAfterstate {
     duel_cond_idx: u8,
     duel_valid: bool,
     duel_orb_probs: [f32; NNUE_COND_DUEL_DIM],
+    hs_cf_eligible: bool,
 }
 
 struct WorkerRolloutAcc {
@@ -563,7 +573,7 @@ fn sample_exit_task(
         let st = ExpertState::initial(&t.spec);
         let sec_cost = speed_pref_to_lambda(t.step_cost_u) / 2.5;
         let mut leaves = 0u64;
-        let (_, vp) = eval_state_1ply_best_with_max_steps(
+        let (_, vp) = eval_state_1ply_best_train(
             value_model,
             &acc,
             &st,
@@ -572,6 +582,7 @@ fn sample_exit_task(
             sec_cost,
             t.horizon_limit,
             0,
+            false,
             max_steps_u16,
             &mut leaves,
         );
@@ -586,87 +597,33 @@ fn sample_exit_task(
     }
 }
 
-fn generate_random_start_state(
-    task: &CurriculumTaskV1,
-    ctx: &AfterstateStaticContext,
-    rng: &mut FastRng,
-) -> (ExpertState, Option<u16>) {
-    let mut state = ExpertState::initial(&task.spec);
-    let mut h_rem = task.horizon_limit;
-    let target_k = rng.gen_range_i32(1, 16) as usize;
-    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-
-    for _ in 0..target_k {
-        if state.is_terminal(&task.spec) || h_rem == Some(0) {
-            break;
-        }
-        let n = filter_legal_actions_into(&state, &task.spec, ctx, h_rem, false, &mut actions);
-        if n == 0 {
-            break;
-        }
-        let act = actions[rng.gen_usize(n)];
-        let next_st = if is_zero_step_free_action(act) {
-            apply_zero_step_free_action(&state, &task.spec, act)
-        } else {
-            let sr = f32::from(ExpertSim::success_rate(&state, act)) / 100.0;
-            let succ = sr >= 1.0 || rng.next_f32() < sr;
-            let next_cond =
-                task.spec
-                    .conditions
-                    .sample_next_for_action(&state, act, rng.next_f32());
-            ExpertSim::apply_step(&state, &task.spec, act, succ, next_cond).map(|o| o.next_state)
-        };
-        let Some(ns) = next_st else {
-            break;
-        };
-        if ns.is_terminal(&task.spec) {
-            break;
-        }
-        if act.advances_step() {
-            h_rem = h_rem.map(|h| h.saturating_sub(1));
-        }
-        state = ns;
-    }
-
-    (state, h_rem)
-}
-
-#[inline]
-fn combine_sparse(
-    feature_version: AfterstateFeatureVersion,
-    ctx: &AfterstateStaticContext,
-    afterstate: &AfterstateV2,
-    spec: &craft_sim::ExpertRecipeSpec,
-    horizon_rem: Option<u16>,
-    max_steps: u16,
-) -> Vec<SparseFeature> {
-    let dyn_f = encode_afterstate_dynamic_versioned(
-        feature_version,
-        afterstate,
-        spec,
-        ctx,
-        horizon_rem,
-        max_steps,
-    );
-    let st_s = ctx.static_features.as_slice();
-    let dy_s = dyn_f.as_slice();
-    let mut out = Vec::with_capacity(st_s.len() + dy_s.len());
-    out.extend_from_slice(st_s);
-    out.extend_from_slice(dy_s);
-    out
-}
-
 /// Build an improved policy target over root legal actions combining Gumbel Completed-Q
 /// (`compute_completed_q_and_policy`) with the normalized HybridMcts visit distribution.
+/// `extra_legal_bits` lets JIT-HS-masked actions remain in the softmax denominator with 0.0 target
+/// probability so `PiTiny` learns to suppress them online as well.
 fn build_improved_root_policy_target(
     root_stats: &[HybridRootActionStats],
+    extra_legal_bits: u64,
     root_v_pi: f32,
     c_scale: f32,
     visit_blend: f32,
 ) -> Option<(u64, [f32; PI_TINY_OUT_DIM], u8)> {
     let m = root_stats.len();
-    if m < 2 {
+    if m == 0 {
         return None;
+    }
+    let mut union_bits = extra_legal_bits;
+    for st in root_stats {
+        union_bits |= 1u64 << action_index(st.action);
+    }
+    if union_bits.count_ones() < 2 {
+        return None;
+    }
+    if m == 1 {
+        let a_idx = action_index(root_stats[0].action);
+        let mut target_probs = [0.0f32; PI_TINY_OUT_DIM];
+        target_probs[a_idx] = 1.0;
+        return Some((union_bits, target_probs, a_idx as u8));
     }
 
     let mut priors = [0.0f32; EXPERT_ACTION_COUNT];
@@ -722,7 +679,7 @@ fn build_improved_root_policy_target(
     };
     let inv_v = if v_sum > 0 { 1.0 / v_sum as f32 } else { 0.0 };
 
-    let mut legal_bits = 0u64;
+    let mut legal_bits = union_bits;
     let mut target_probs = [0.0f32; PI_TINY_OUT_DIM];
     let mut sum_t = 0.0f32;
     let mut best_idx = 0usize;
@@ -787,7 +744,7 @@ fn run_exit_game(
     solver.reset_search_cache();
 
     let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
-        generate_random_start_state(&task, &v_ctx, &mut rng)
+        generate_random_start_state_train(&task, &v_ctx, &mut rng)
     } else {
         (ExpertState::initial(spec), task.horizon_limit)
     };
@@ -800,6 +757,7 @@ fn run_exit_game(
     }; 2];
     let mut steps = 0usize;
     let mut zero_streak = 0u8;
+    let mut just_used_hs = false;
     let mut truncated = false;
     let full_prob = cfg.full_prob.clamp(0.0, 1.0);
 
@@ -828,6 +786,7 @@ fn run_exit_game(
             enable_adaptive_time: false,
             enable_cond_duel: cfg.selfplay_cond_duel,
             enable_neyman_voi: cfg.selfplay_neyman_voi,
+            enable_jit_hs: true,
             hybrid_root_noise_eps: step_noise_eps,
             hybrid_root_noise_seed: game_seed ^ (steps as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
             step_cost_u: task.step_cost_u,
@@ -836,7 +795,7 @@ fn run_exit_game(
             ..AfterstateSearchConfig::default()
         };
 
-        let (solve_out, root_stats) = solver.solve_hybrid_with_root_stats(
+        let (solve_out, raw_root_stats) = solver.solve_hybrid_with_root_stats(
             value_model,
             policy_model,
             &state,
@@ -846,10 +805,19 @@ fn run_exit_game(
             &pi_ctx,
             &pi_acc,
         );
-        if root_stats.is_empty() {
+        let Some(adj_root) = adjust_exit_root_stats_for_train(
+            &raw_root_stats,
+            &state,
+            spec,
+            &v_ctx,
+            h_rem,
+            zero_streak,
+            just_used_hs,
+        ) else {
             truncated = true;
             break;
-        }
+        };
+        let root_stats = &adj_root.stats;
 
         if !solve_out.in_deterministic_kill_zone {
             acc.sims_sum += solve_out.sims;
@@ -861,17 +829,23 @@ fn run_exit_game(
             }
         }
 
-        let root_v = solve_out.v_craft.clamp(0.0, 1.0);
-        let root_s = solve_out.seconds.clamp(1.0, 180.0);
+        let root_v = adj_root.best_vp.v_craft.clamp(0.0, 1.0);
+        let root_s = adj_root.best_vp.seconds.clamp(1.0, 180.0);
         let root_v_pi = root_v - sec_cost * root_s;
 
         // KataGo PCR policy target pruning: collect PiTiny targets strictly on full-search steps
-        // (using clean un-noised root priors + Gumbel Completed-Q with low `visit_blend`).
+        // (using clean un-noised root priors + Gumbel Completed-Q under JIT-HS and smooth c_delin).
         let improved_policy = if is_full_step
             && !solve_out.in_deterministic_kill_zone
-            && root_stats.len() >= 2
+            && adj_root.base_legal_bits.count_ones() >= 2
         {
-            build_improved_root_policy_target(&root_stats, root_v_pi, cfg.c_scale, cfg.visit_blend)
+            build_improved_root_policy_target(
+                root_stats,
+                adj_root.base_legal_bits,
+                root_v_pi,
+                cfg.c_scale,
+                cfg.visit_blend,
+            )
         } else {
             None
         };
@@ -895,13 +869,15 @@ fn run_exit_game(
             });
         }
 
-        // Action selection: greedy HybridMcts action (with small exploration sampled from improved policy)
-        let mut chosen = solve_out.action;
+        // Action selection: greedy JIT-HS + c_delin action (with small exploration sampled from improved policy)
+        let greedy_action = adj_root.best_action;
+        let mut chosen = greedy_action;
         if let Some((_, ref target_probs, _)) = improved_policy
+            && root_stats.len() > 1
             && rng.next_f32() < cfg.explore_eps
         {
             let mut u = rng.next_f32();
-            for st in &root_stats {
+            for st in root_stats {
                 if zero_streak >= 2 && is_zero_step_free_action(st.action) {
                     continue;
                 }
@@ -925,7 +901,7 @@ fn run_exit_game(
             }
         }
 
-        let is_greedy = chosen == solve_out.action;
+        let is_greedy = chosen == greedy_action;
         let dt = f32::from(chosen.animation_seconds());
 
         if let Some(prev) = traj.last_mut()
@@ -947,6 +923,7 @@ fn run_exit_game(
 
         if is_zero_step_free_action(chosen) {
             zero_streak += 1;
+            just_used_hs = chosen == ExpertAction::HeartAndSoul;
             let Some(ns) = apply_zero_step_free_action(&state, spec, chosen) else {
                 truncated = true;
                 break;
@@ -956,6 +933,7 @@ fn run_exit_game(
         }
 
         zero_streak = 0;
+        just_used_hs = false;
         if chosen.advances_step() {
             h_rem = h_rem.map(|h| h.saturating_sub(1));
         }
@@ -985,7 +963,7 @@ fn run_exit_game(
                 break;
             }
             AfterstateBranch::NonTerminal { afterstate, .. } => {
-                let feats = combine_sparse(
+                let feats = combine_afterstate_sparse(
                     value_model.feature_version,
                     &v_ctx,
                     &afterstate,
@@ -1010,6 +988,7 @@ fn run_exit_game(
                     duel_cond_idx: condition_index_v2(next_st.condition) as u8,
                     duel_valid: orb_len >= 2,
                     duel_orb_probs,
+                    hs_cf_eligible: is_hs_cf_eligible(&afterstate),
                 });
                 state = next_st;
             }
@@ -1065,10 +1044,28 @@ fn run_exit_game(
                 g_v = (1.0 - lambda) * rec.next_b_v + lambda * g_v;
                 g_s = (1.0 - lambda) * rec.next_b_s + lambda * (rec.dt_after + g_s);
             }
+            let tv = g_v.clamp(0.0, 1.0);
+            let ts = g_s.clamp(1.0, 180.0);
+            if !is_val
+                && rec.hs_cf_eligible
+                && rng.next_f32() < HS_ACTIVE_COUNTERFACTUAL_PROB
+                && let Some(twin_feats) =
+                    make_hs_active_counterfactual_twin(value_model.feature_version, &rec.features)
+            {
+                ep_samples.push(AviSample {
+                    features: twin_feats,
+                    target_v: tv,
+                    target_s: ts,
+                    duel_cond_idx: rec.duel_cond_idx,
+                    duel_valid: false,
+                    duel_next_b_v: 0.0,
+                    duel_orb_probs: [0.0; NNUE_COND_DUEL_DIM],
+                });
+            }
             ep_samples.push(AviSample {
                 features: rec.features,
-                target_v: g_v.clamp(0.0, 1.0),
-                target_s: g_s.clamp(1.0, 180.0),
+                target_v: tv,
+                target_s: ts,
                 duel_cond_idx: rec.duel_cond_idx,
                 duel_valid: rec.duel_valid && rec.has_next_b_v,
                 duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
@@ -1118,7 +1115,7 @@ fn run_anchor_game(
     let pi_sample_prob = cfg.full_prob.clamp(0.15, 1.0);
 
     let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
-        generate_random_start_state(&task, &v_ctx, &mut rng)
+        generate_random_start_state_train(&task, &v_ctx, &mut rng)
     } else {
         (ExpertState::initial(spec), task.horizon_limit)
     };
@@ -1130,8 +1127,11 @@ fn run_anchor_game(
         state,
     }; 2];
     let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut base_actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut vps = [ValuePair::default(); EXPERT_ACTION_COUNT];
     let mut steps = 0usize;
     let mut zero_streak = 0u8;
+    let mut just_used_hs = false;
     let mut truncated = false;
     let mut leaves = 0u64;
 
@@ -1140,39 +1140,48 @@ fn run_anchor_game(
             truncated = true;
             break;
         }
-        let n = filter_legal_actions_into(&state, spec, &v_ctx, h_rem, true, &mut actions);
+        let (n, base_n) = filter_legal_actions_train_with_base(
+            &state,
+            spec,
+            &v_ctx,
+            h_rem,
+            true,
+            zero_streak,
+            just_used_hs,
+            &mut actions,
+            &mut base_actions,
+        );
         if n == 0 {
             truncated = true;
             break;
         }
 
-        let mut scores = [f32::NEG_INFINITY; EXPERT_ACTION_COUNT];
-        let mut best_i = 0usize;
-        let mut best_vp = craft_rl::ValuePair::default();
-        let mut best_sc = f32::NEG_INFINITY;
         for i in 0..n {
-            let a = actions[i];
-            if zero_streak >= 2 && is_zero_step_free_action(a) {
-                continue;
-            }
-            let vp = eval_action_1ply_with_max_steps(
+            vps[i] = eval_action_1ply_train(
                 anchor_v,
                 &v_acc,
                 &state,
                 spec,
                 &v_ctx,
-                a,
+                actions[i],
                 sec_cost,
                 h_rem,
                 zero_streak,
                 max_steps_u16,
                 &mut leaves,
             );
-            let sc = vp.score(sec_cost);
+        }
+
+        let mut scores = [f32::NEG_INFINITY; EXPERT_ACTION_COUNT];
+        let mut best_i = 0usize;
+        let mut best_vp = vps[0];
+        let mut best_sc = f32::NEG_INFINITY;
+        for i in 0..n {
+            let sc = vps[i].score(sec_cost);
             scores[i] = sc;
             if sc > best_sc {
                 best_sc = sc;
-                best_vp = vp;
+                best_vp = vps[i];
                 best_i = i;
             }
         }
@@ -1182,9 +1191,9 @@ fn run_anchor_game(
         }
 
         // Exact Stage 2 1-ply (75%) / 2-ply (25%) masked softmax anchor policy sample
-        if n >= 2 && rng.next_f32() < pi_sample_prob {
+        if base_n >= 2 && rng.next_f32() < pi_sample_prob {
             let mut q_final = scores;
-            if rng.next_f32() < 0.25 {
+            if n >= 2 && rng.next_f32() < 0.25 {
                 let mut order = [0usize; EXPERT_ACTION_COUNT];
                 let mut m = 0usize;
                 for (i, &sc) in scores.iter().enumerate().take(n) {
@@ -1196,7 +1205,7 @@ fn run_anchor_game(
                 order[..m].sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
                 let top_k = m.min(8);
                 for &idx in &order[..top_k] {
-                    let vp2 = eval_action_2ply_with_max_steps(
+                    let vp2 = eval_action_2ply_train(
                         anchor_v,
                         &v_acc,
                         &state,
@@ -1215,6 +1224,9 @@ fn run_anchor_game(
 
             let mut max_q = f32::NEG_INFINITY;
             let mut legal_bits = 0u64;
+            for &ba in &base_actions[..base_n] {
+                legal_bits |= 1u64 << action_index(ba);
+            }
             let mut best_a_idx = action_index(actions[best_i]);
             for i in 0..n {
                 if q_final[i].is_finite() {
@@ -1299,6 +1311,7 @@ fn run_anchor_game(
         steps += 1;
         if is_zero_step_free_action(chosen) {
             zero_streak += 1;
+            just_used_hs = chosen == ExpertAction::HeartAndSoul;
             let Some(ns) = apply_zero_step_free_action(&state, spec, chosen) else {
                 truncated = true;
                 break;
@@ -1307,6 +1320,7 @@ fn run_anchor_game(
             continue;
         }
         zero_streak = 0;
+        just_used_hs = false;
         if chosen.advances_step() {
             h_rem = h_rem.map(|h| h.saturating_sub(1));
         }
@@ -1335,7 +1349,7 @@ fn run_anchor_game(
                 break;
             }
             AfterstateBranch::NonTerminal { afterstate, .. } => {
-                let feats = combine_sparse(
+                let feats = combine_afterstate_sparse(
                     anchor_v.feature_version,
                     &v_ctx,
                     &afterstate,
@@ -1360,6 +1374,7 @@ fn run_anchor_game(
                     duel_cond_idx: condition_index_v2(next_st.condition) as u8,
                     duel_valid: orb_len >= 2,
                     duel_orb_probs,
+                    hs_cf_eligible: is_hs_cf_eligible(&afterstate),
                 });
                 state = next_st;
             }
@@ -1403,10 +1418,27 @@ fn run_anchor_game(
                 g_v = (1.0 - lambda) * rec.next_b_v + lambda * g_v;
                 g_s = (1.0 - lambda) * rec.next_b_s + lambda * (rec.dt_after + g_s);
             }
+            let tv = g_v.clamp(0.0, 1.0);
+            let ts = g_s.clamp(1.0, 180.0);
+            if rec.hs_cf_eligible
+                && rng.next_f32() < HS_ACTIVE_COUNTERFACTUAL_PROB
+                && let Some(twin_feats) =
+                    make_hs_active_counterfactual_twin(anchor_v.feature_version, &rec.features)
+            {
+                ep_samples.push(AviSample {
+                    features: twin_feats,
+                    target_v: tv,
+                    target_s: ts,
+                    duel_cond_idx: rec.duel_cond_idx,
+                    duel_valid: false,
+                    duel_next_b_v: 0.0,
+                    duel_orb_probs: [0.0; NNUE_COND_DUEL_DIM],
+                });
+            }
             ep_samples.push(AviSample {
                 features: rec.features,
-                target_v: g_v.clamp(0.0, 1.0),
-                target_s: g_s.clamp(1.0, 180.0),
+                target_v: tv,
+                target_s: ts,
                 duel_cond_idx: rec.duel_cond_idx,
                 duel_valid: rec.duel_valid && rec.has_next_b_v,
                 duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
@@ -2023,7 +2055,7 @@ pub fn run_exit_v2_hybrid(cfg: &ExitHybridConfig) -> Result<ExitHybridSummary, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_rl::{AfterstateActivation, NNUE_H2_DIM_V21};
+    use craft_rl::{AfterstateActivation, AfterstateFeatureVersion, NNUE_H2_DIM_V21};
 
     #[test]
     fn value_l2_anchor_grad_pulls_parameters_toward_anchor() {

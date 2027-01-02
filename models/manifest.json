@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "generated_at": "2027-01-01T15:35:00Z",
+  "generated_at": "2027-01-02T14:40:00Z",
   "base_mirrors": {
     "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
     "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
   },
-  "default_model_id": "craft-rl-v2",
+  "default_model_id": "craft-rl-v2-0102",
   "models": [
     {
       "id": "craft-rl-v1",
@@ -98,7 +98,7 @@
       "id": "craft-rl-v2",
       "version": "v2",
       "display_name": "Craft RL v2 (Route4 V_as+PiTiny · ICXV v2 FP16 · 38 动作)",
-      "summary": "默认新一代双小网模型（250.5 KiB，需客户端 >= 0.2.0）：单炉 45 题 98.43%（高难 +2.23pp），宇宙 16 档 DualBox 与 cap1-litas1 全口径提升。",
+      "summary": "v2 首版双小网模型（250.5 KiB，保留共存，需客户端 >= 0.2.0）：单炉 45 题 98.43%（高难 +2.23pp），宇宙 16 档 DualBox 与 cap1-litas1 全口径提升，可按需切回。",
       "notes_url": "https://craft.icexiv.top/docs/models/v2",
       "released_at": "2027-01-01T15:35:00Z",
       "abi_version": 2,
@@ -132,6 +132,48 @@
         "suite": "craft-solver-bench (45 single + 16-tier cosmic DualBox & cap1-litas1)",
         "pure_latency_us": 1.03,
         "notes": "ICXV abi=2 FP16（256,516 B，125,867 参数，FP32 常驻 491.7 KiB；V_as 0.734 us + PiTiny 0.294 us；提交 5d53103 通用 Release 构建）。45 题单炉外部盲测（1T 20ms，era_bis，max_steps=250）：全集 98.43%（+1.06pp vs v1-1231 PUCT 20ms，p=0.0000，完工 99.32%）、高难 11 题 95.09%（+2.23pp，均步 40.61，ew_6_5 82.50% +14.00pp，ew_6_3 88.00% +7.50pp，dt_7_55 99.00% +2.50pp，5.51/6.51 5 题均值 96.80%）。宇宙 16 档全量盲测（1T 20ms）：DualBox 全 16 档 Std7 77.89% / Timed3 12,592.2（CORE4 88.81% / 14,531.8，最低配 4 档 52.14%，Max RSS 20.69 MiB）；cap1-litas1 全 16 档 Std7 75.33% / Timed3 12,670.3（CORE4 86.67% / 14,771.5，U1067 76.67%，Max RSS 14.59 MiB）。1P 独占微基准：单炉均耗 13.43 ms（P50 11.51 / P95 31.21 ms，RSS 11.66 MiB），宇宙均耗 10.45 ms（P50 11.53 / P95 13.02 ms，单炉 267.2 ms，RSS 10.03 MiB）。本地 530 局 val_ood_v1：Util 0.8793，349.1k sims/s，Peak RSS 15.09 MiB，4a+4b 0 炸炉，8.0 OOD 1.0000。"
+      },
+      "min_app_version": "0.2.0",
+      "deprecated": false
+    },
+    {
+      "id": "craft-rl-v2-0102",
+      "version": "v2-0102",
+      "display_name": "Craft RL v2-0102 (V_as+PiTiny · ICXV v2 FP16 · 38 动作)",
+      "summary": "当前默认（需客户端 >= 0.2.0）：根治「专心致志」过早空拍与长局浪费，无需升级客户端即可热更新；高难 11 题达标率提升至 95.32%，宇宙 16 档限时任务均分再涨 +279 分（12,871），单炉全集 98.34%。",
+      "notes_url": "https://craft.icexiv.top/docs/models/v2#v2-0102",
+      "released_at": "2027-01-02T14:40:00Z",
+      "abi_version": 2,
+      "format": "icxv",
+      "arch": {
+        "feature_dim": 296,
+        "hidden_dim": 256,
+        "num_res_blocks": 0,
+        "action_dim": 38,
+        "value_heads": 2,
+        "param_count": 125867
+      },
+      "capabilities": [
+        "expert_puct",
+        "unified_utility",
+        "splendorous_175",
+        "cosmic_steady_hand",
+        "step_penalty_slider",
+        "expected_steps",
+        "auto_speed_mode"
+      ],
+      "sha256": "f54892ca1697b2fa6b9ae920c662751b97ed9f039eeb681d2bc8355da588cbab",
+      "fnv1a_64": "fc9830f99f2b95b7",
+      "size_bytes": 256596,
+      "filename": "craft-rl-v2-0102.icxv",
+      "urls": {
+        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v2-0102/craft-rl-v2-0102.icxv",
+        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v2-0102/craft-rl-v2-0102.icxv"
+      },
+      "benchmarks": {
+        "suite": "craft-solver-bench (45 single + 16-tier cosmic DualBox & cap1-litas1)",
+        "pure_latency_us": 1.07,
+        "notes": "ICXV abi=2 FP16 纯权重热更新（256,596 B，125,867 参数，FP32 常驻 491.7 KiB；V_as 0.747 us + PiTiny 0.326 us；兼容 helper >= 0.2.0）。45 题单炉外部盲测（1T 20ms，era_bis，max_steps=250）：全集 98.34%（+0.97pp vs v1-1231 PUCT 20ms，p=0.0000，完工 99.33%）、高难 11 题 95.32%（+0.23pp vs v2，+2.45pp vs v1-1231；5.51/6.51 5 题均值 97.10% +0.30pp，ew_6_5 83.50% +1.00pp，shb_5_31 97.00% +1.00pp，dt_7_55 99.00%）。宇宙 16 档全量盲测（1T 20ms）：DualBox 全 16 档 Std7 77.80% / Timed3 12,870.9（+278.7 vs v2；CORE4 88.45% / 14,862.7 +330.9，最低配 4 档 52.50% / 7,043.6 +375.6，Max RSS 20.64 MiB）；cap1-litas1 全 16 档 Std7 75.21% / Timed3 12,810.1（+139.8 vs v2，CORE4 86.43% / 14,836.1，Max RSS 14.59 MiB）。1P 独占微基准：单炉均耗 14.36 ms（RSS 11.43 MiB），宇宙均耗 10.60 ms（单炉 282.2 ms，RSS 10.54 MiB）。本地专项验收：专心致志空拍均挂 0.00 拍、浪费率 0.0%（旧版 7.97-14.45 拍 / 12.5%-15.0%），530 局 val_ood_v1 Util 0.8883（@160 0.8902，过早比尔格降至 20/165）。"
       },
       "min_app_version": "0.2.0",
       "deprecated": false

@@ -25,6 +25,7 @@ use icexiv_craft_rl::eval::run_dual_env_eval;
 use icexiv_craft_rl::exit_v2_hybrid::{ExitHybridConfig, run_exit_v2_hybrid};
 use icexiv_craft_rl::metrics::StepCostMode;
 use icexiv_craft_rl::perf_bench::run_perf_bench;
+use icexiv_craft_rl::probe_v2::run_probe_v2;
 use icexiv_craft_rl::train::{TrainConfig, run_train};
 use icexiv_craft_rl::val_ood_v2_afterstate::{
     ValOodV2AfterstateConfig, run_bench_v2_afterstate, run_val_ood_v2_afterstate,
@@ -1281,6 +1282,11 @@ fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--delin-cost" => {
+                cfg.delin_cost_max = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--boost-b4-no-robust" => {
                 cfg.curriculum_boost.b4_no_robust_boost = next_val(args, &mut i, key)?
                     .parse()
@@ -1409,6 +1415,11 @@ fn run_distill_pi_v2_cmd(args: &[String]) -> Result<(), String> {
             }
             "--max-steps" => {
                 cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--delin-cost" => {
+                cfg.delin_cost_max = next_val(args, &mut i, key)?
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
@@ -1572,6 +1583,11 @@ fn run_exit_v2_hybrid_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--delin-cost" => {
+                cfg.delin_cost_max = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--selfplay-cond-duel" => cfg.selfplay_cond_duel = true,
             "--no-selfplay-cond-duel" => cfg.selfplay_cond_duel = false,
             "--selfplay-neyman-voi" => cfg.selfplay_neyman_voi = true,
@@ -1702,6 +1718,11 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--max-eval-steps" => {
+                cfg.max_eval_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--width" => {
                 cfg.width = next_val(args, &mut i, key)?
                     .parse()
@@ -1753,6 +1774,8 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
             "--no-cond-duel" => cfg.enable_cond_duel = false,
             "--neyman-voi" => cfg.enable_neyman_voi = true,
             "--no-neyman-voi" => cfg.enable_neyman_voi = false,
+            "--jit-hs" => cfg.enable_jit_hs = true,
+            "--no-jit-hs" => cfg.enable_jit_hs = false,
             "--threads" => {
                 cfg.num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -1778,7 +1801,7 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "val-ood-v2-afterstate requires --weights <FILE>".to_string())?;
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     println!(
-        "val-ood-v2-afterstate: weights={} | policy={} | search={} | budget_ms={} | width={} | threads={}",
+        "val-ood-v2-afterstate: weights={} | policy={} | search={} | budget_ms={} | width={} | jit_hs={} | threads={}",
         wp.display(),
         cfg.policy_path
             .as_deref()
@@ -1787,6 +1810,7 @@ fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
         cfg.search_mode.name(),
         cfg.budget_ms,
         cfg.width,
+        cfg.enable_jit_hs,
         cfg.num_threads,
     );
     let report = run_val_ood_v2_afterstate(wp, &cfg)?;
@@ -1985,6 +2009,48 @@ fn run_export_icxv2_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_probe_v2_cmd(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut games = 40usize;
+    let mut budget_ms = 20u64;
+    let mut step_cost_u = 0.5f32;
+    let mut enable_jit_hs = true;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" | "--model" => {
+                model_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--games" => {
+                games = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--budget-ms" => {
+                budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--u" | "--step-cost-u" => {
+                step_cost_u = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--jit-hs" => enable_jit_hs = true,
+            "--no-jit-hs" => enable_jit_hs = false,
+            other => return Err(format!("unknown probe-v2 argument: {other}")),
+        }
+        i += 1;
+    }
+    let mp = model_path.ok_or_else(|| "probe-v2 requires --model <FILE.icxv>".to_string())?;
+    run_probe_v2(&mp, games, budget_ms, step_cost_u, enable_jit_hs)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -2008,6 +2074,7 @@ fn main() {
         "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
         "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
         "export-icxv2" => run_export_icxv2_cmd(&args[1..]),
+        "probe-v2" => run_probe_v2_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())

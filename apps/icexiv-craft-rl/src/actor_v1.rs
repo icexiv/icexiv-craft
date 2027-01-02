@@ -7182,7 +7182,7 @@ mod tests {
             full_search_prob: 0.25,
             full_sims: 32,
             fast_sims: 8,
-            seed: 4242,
+            seed: 4243,
             ..ActorV1Config::default()
         };
         let (_, sum_b1) = run_actor_v1_self_play(

@@ -44,6 +44,15 @@ const CANONICAL_EXPECTED: &[(&str, &str, &str, u32, u64, &str, &str)] = &[
         "4979b6f0d08df2882bb7c0db40932c544b4082dc3a65c9d0273d778f18fd95bf",
         "ca7ce3eecf018b86",
     ),
+    (
+        "craft-rl-v2-0102",
+        "v2-0102",
+        "craft-rl-v2-0102.icxv",
+        2,
+        256_596,
+        "f54892ca1697b2fa6b9ae920c662751b97ed9f039eeb681d2bc8355da588cbab",
+        "fc9830f99f2b95b7",
+    ),
 ];
 
 fn workspace_root() -> &'static Path {
@@ -200,8 +209,8 @@ fn test_committed_manifest_matches_registry_and_contract() {
     .expect("committed models/manifest.json must pass verification");
 
     assert_eq!(verified.schema_version, MANIFEST_SCHEMA_VERSION);
-    assert_eq!(registry.release_tag, "model-v2");
-    assert_eq!(verified.default_model_id, "craft-rl-v2");
+    assert_eq!(registry.release_tag, "model-v2-0102");
+    assert_eq!(verified.default_model_id, "craft-rl-v2-0102");
     assert_eq!(verified.models.len(), CANONICAL_EXPECTED.len());
     assert_eq!(
         verified.base_mirrors.cn_cdn.as_deref(),
@@ -255,6 +264,7 @@ fn test_committed_manifest_matches_registry_and_contract() {
             "craft-rl-v1" => "https://craft.icexiv.top/docs/models/v1",
             "craft-rl-v1-1231" => "https://craft.icexiv.top/docs/models/v1#v1-1231",
             "craft-rl-v2" => "https://craft.icexiv.top/docs/models/v2",
+            "craft-rl-v2-0102" => "https://craft.icexiv.top/docs/models/v2#v2-0102",
             other => panic!("unexpected model id {other}"),
         };
         assert_eq!(m.notes_url.as_deref(), Some(expected_notes_url));

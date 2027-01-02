@@ -31,7 +31,7 @@ use crate::val_ood_v1::{
     build_frozen_val_ood_v1, read_peak_rss_mib,
 };
 
-const MAX_EVAL_STEPS: usize = 85;
+const DEFAULT_MAX_EVAL_STEPS: usize = 85;
 
 /// Options for `val-ood-v2-afterstate` (supporting B-Expectimax, B-Deep, Hybrid, and HybridMcts).
 #[derive(Debug, Clone)]
@@ -40,6 +40,7 @@ pub struct ValOodV2AfterstateConfig {
     /// Optional Pre-state `PiTiny` `.pxv2` checkpoint path (required when `search_mode == HybridMcts`).
     pub policy_path: Option<PathBuf>,
     pub budget_ms: u64,
+    pub max_eval_steps: usize,
     pub width: usize,
     pub selective_top_k: usize,
     pub deep_interior_width: usize,
@@ -55,6 +56,7 @@ pub struct ValOodV2AfterstateConfig {
     pub enable_dag_tt: bool,
     pub enable_cond_duel: bool,
     pub enable_neyman_voi: bool,
+    pub enable_jit_hs: bool,
     pub num_threads: usize,
     /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
     pub max_episodes: Option<usize>,
@@ -69,6 +71,7 @@ impl Default for ValOodV2AfterstateConfig {
             search_mode: AfterstateSearchMode::Expectimax,
             policy_path: None,
             budget_ms: def.budget_ms,
+            max_eval_steps: DEFAULT_MAX_EVAL_STEPS,
             width: def.width,
             selective_top_k: def.selective_top_k,
             deep_interior_width: def.deep_interior_width,
@@ -84,6 +87,7 @@ impl Default for ValOodV2AfterstateConfig {
             enable_dag_tt: def.enable_dag_tt,
             enable_cond_duel: def.enable_cond_duel,
             enable_neyman_voi: def.enable_neyman_voi,
+            enable_jit_hs: def.enable_jit_hs,
             num_threads: 1,
             max_episodes: None,
             bucket_filter: None,
@@ -195,7 +199,8 @@ fn eval_single_case(
             truncated = true;
             break;
         }
-        if steps >= MAX_EVAL_STEPS {
+        let max_eval_steps = cfg.max_eval_steps.max(1);
+        if steps >= max_eval_steps {
             truncated = true;
             break;
         }
@@ -203,7 +208,7 @@ fn eval_single_case(
         let rem_h = task
             .horizon_limit
             .map(|h| h.saturating_sub(adv_steps as u16));
-        let rem_eval_steps = MAX_EVAL_STEPS.saturating_sub(steps) as u16;
+        let rem_eval_steps = max_eval_steps.saturating_sub(steps) as u16;
         solver.config = AfterstateSearchConfig {
             mode: cfg.search_mode,
             budget_ms: cfg.budget_ms.max(1),
@@ -223,7 +228,7 @@ fn eval_single_case(
             enable_dag_tt: cfg.enable_dag_tt,
             enable_cond_duel: cfg.enable_cond_duel,
             enable_neyman_voi: cfg.enable_neyman_voi,
-            enable_jit_hs: true,
+            enable_jit_hs: cfg.enable_jit_hs,
             hybrid_root_noise_eps: 0.0,
             hybrid_root_noise_seed: 0,
             step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
@@ -231,7 +236,7 @@ fn eval_single_case(
             max_steps: state
                 .step
                 .saturating_add(rem_eval_steps)
-                .min(MAX_EVAL_STEPS as u16),
+                .min(max_eval_steps as u16),
         };
 
         let out = if cfg.search_mode == AfterstateSearchMode::HybridMcts

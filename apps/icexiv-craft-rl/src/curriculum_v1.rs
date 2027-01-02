@@ -932,6 +932,28 @@ fn sample_step_cost_u(rng: &mut FastRng) -> f32 {
     }
 }
 
+/// Task-aware step-cost sampler for training (`max_steps = 160`):
+/// - Strictly ONLY finite-horizon / timed tasks (`has_horizon == true`) tilt smoothly toward
+///   higher speed preference `u ∈ [0.55, 1.0]` so `V_as` and `PiTiny` sharpen the time-vs-quality
+///   trade-off slope in timed cosmic missions without hurting low-CP unlimited hard crafts;
+/// - Unlimited tasks (and all frozen `val_ood_v1` tasks) use exact baseline [`sample_step_cost_u`].
+fn sample_step_cost_u_for_train(has_horizon: bool, rng: &mut FastRng) -> f32 {
+    if has_horizon {
+        let r = rng.next_f32();
+        if r < 0.05 {
+            0.0
+        } else if r < 0.30 {
+            1.0
+        } else if r < 0.75 {
+            rng.gen_range_f32(0.55, 1.0)
+        } else {
+            rng.gen_range_f32(0.0, 0.55)
+        }
+    } else {
+        sample_step_cost_u(rng)
+    }
+}
+
 fn sample_horizon_limit_with_prob(
     max_durability: u16,
     is_expert: bool,
@@ -1183,17 +1205,19 @@ pub(crate) fn instantiate_clean_exd_entry(
     };
 
     let horizon_prob = if for_val_ood { 0.20 } else { 0.27 };
+    let horizon_limit =
+        sample_horizon_limit_with_prob(max_durability, r.is_expert, horizon_prob, rng);
+    let step_cost_u = if for_val_ood {
+        sample_step_cost_u(rng)
+    } else {
+        sample_step_cost_u_for_train(horizon_limit.is_some(), rng)
+    };
     Some(CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit_with_prob(
-            max_durability,
-            r.is_expert,
-            horizon_prob,
-            rng,
-        ),
+        step_cost_u,
+        horizon_limit,
         mechanics,
         wing: CurriculumWing::WingAExd,
         level_tier: tier,
@@ -1429,12 +1453,13 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
 
     debug_assert!(!is_spec_bench56_holdout(&spec));
 
+    let horizon_limit = sample_horizon_limit_with_prob(max_durability, is_expert, 0.27, rng);
     CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit_with_prob(max_durability, is_expert, 0.27, rng),
+        step_cost_u: sample_step_cost_u_for_train(horizon_limit.is_some(), rng),
+        horizon_limit,
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: tier,
@@ -1522,9 +1547,9 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         specialist: rng.next_f32() < 0.45,
     };
     // Rebalanced 3-regime 11-state coverage protecting non-Robust endgame expert capacity:
-    // ~19% RobustPlusSturdy (1459/1523 or random p_S>0), ~16% RobustOnly_pS0 (1363/1491), ~65% NoRobust
+    // ~20% RobustPlusSturdy (1459/1523 or random p_S>0), ~16% RobustOnly_pS0 (1363/1491), ~64% NoRobust
     let orb_roll = rng.next_f32();
-    let conditions = if orb_roll < 0.19 {
+    let conditions = if orb_roll < 0.20 {
         let flag = if rng.next_f32() < 0.70 {
             Some(if rng.next_f32() < 0.50 {
                 1459u16
@@ -1538,7 +1563,7 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
             Some(f | (1 << 10) | (1 << 5))
         };
         sample_continuous_robust_orb_dynamics(flag, rng)
-    } else if orb_roll < 0.35 {
+    } else if orb_roll < 0.36 {
         let flag = if rng.next_f32() < 0.75 {
             Some(if rng.next_f32() < 0.50 {
                 1363u16
@@ -1620,7 +1645,7 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
+        step_cost_u: sample_step_cost_u_for_train(false, rng),
         horizon_limit: None,
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
@@ -1664,7 +1689,7 @@ fn sample_wing_b_lv100_ssh1_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
     let orb_roll = rng.next_f32();
-    let conditions = if orb_roll < 0.48 {
+    let conditions = if orb_roll < 0.62 {
         let flag = if rng.next_f32() < 0.72 {
             Some(if rng.next_f32() < 0.50 {
                 1459u16
@@ -1677,7 +1702,7 @@ fn sample_wing_b_lv100_ssh1_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
             Some(f | (1 << 10) | (1 << 5))
         };
         sample_continuous_robust_orb_dynamics(flag, rng)
-    } else if orb_roll < 0.62 {
+    } else if orb_roll < 0.72 {
         let flag = if rng.next_f32() < 0.75 {
             Some(if rng.next_f32() < 0.50 {
                 1363u16
@@ -1782,12 +1807,13 @@ fn sample_wing_b_lv100_ssh1_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
     debug_assert!(!is_spec_bench56_holdout(&spec));
     debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
 
+    let horizon_limit = sample_horizon_limit_with_prob(max_durability, true, 0.14, rng);
     CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit_with_prob(max_durability, true, 0.12, rng),
+        step_cost_u: sample_step_cost_u_for_train(horizon_limit.is_some(), rng),
+        horizon_limit,
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: LevelTier::Lv91To100,
@@ -1799,7 +1825,7 @@ fn sample_wing_b_lv100_ssh1_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
 /// `Q_3 == Q_max`, `UtilityWeights::hard_threshold()`) and high-pressure 4-ball + `SSH ∈ {1, 2}`
 /// (`D ∈ {50, 55, 60}`, `TopTier` or `MultiTier`).
 fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) -> CurriculumTaskV1 {
-    let inject_ssh = rng.next_f32() < 0.30;
+    let inject_ssh = rng.next_f32() < 0.40;
     let ssh_charges: u8 = if inject_ssh {
         if rng.next_f32() < 0.40 { 1 } else { 2 }
     } else {
@@ -2174,7 +2200,7 @@ fn sample_b2_lv80_90_historical_expert_task(
         let max_progress =
             sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
-        let is_hard = rng.next_f32() < 0.52;
+        let is_hard = rng.next_f32() < 0.48;
         let (quality_tiers, utility_weights, utility_corner, is_collectable) = if is_hard {
             let q_req = if rng.next_f32() < 0.25 {
                 ((max_quality as f32 * rng.gen_range_f32(0.90, 0.99)).round() as u32)
@@ -2295,7 +2321,7 @@ fn sample_b2_lv80_90_historical_expert_task(
     let max_progress =
         sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
 
-    let (quality_tiers, utility_weights, utility_corner, is_collectable) = if rng.next_f32() < 0.35
+    let (quality_tiers, utility_weights, utility_corner, is_collectable) = if rng.next_f32() < 0.50
     {
         let q3 = if rng.next_f32() < 0.35 {
             ((max_quality as f32 * rng.gen_range_f32(0.82, 0.95)).round() as u32)
@@ -2390,7 +2416,7 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
     use_wing_a: bool,
     rng: &mut FastRng,
 ) -> CurriculumTaskV1 {
-    let inject_ssh = rng.next_f32() < 0.30;
+    let inject_ssh = rng.next_f32() < 0.42;
     let ssh_charges: u8 = if inject_ssh {
         if rng.next_f32() < 0.40 { 1 } else { 2 }
     } else {
@@ -2587,12 +2613,13 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
     debug_assert!(!is_spec_bench56_holdout(&spec));
     debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
 
+    let horizon_limit = sample_horizon_limit_with_prob(max_durability, false, 0.22, rng);
     CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit_with_prob(max_durability, false, 0.22, rng),
+        step_cost_u: sample_step_cost_u_for_train(horizon_limit.is_some(), rng),
+        horizon_limit,
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: LevelTier::Lv91To100,
@@ -2611,10 +2638,10 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
 pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     let tier = sample_level_tier(rng);
     const LV91_100_BUCKET4_WING_B_PROB: f32 = 0.340;
-    const LV91_100_SSH1_EXPERT_PROB: f32 = 0.056;
+    const LV91_100_SSH1_EXPERT_PROB: f32 = 0.072;
     const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.095;
     const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.125;
-    const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.560;
+    const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.600;
     const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.720;
 
     let task = if tier == LevelTier::Lv91To100 {
@@ -2828,7 +2855,7 @@ fn sample_wing_b_bucket4_no_robust_hard_expert(rng: &mut FastRng) -> CurriculumT
         spec,
         quality_tiers,
         utility_weights,
-        step_cost_u: sample_step_cost_u(rng),
+        step_cost_u: sample_step_cost_u_for_train(false, rng),
         horizon_limit: None,
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
@@ -3578,19 +3605,19 @@ mod tests {
             f(total_rob) * 100.0
         );
         assert!(
-            (0.035..=0.045).contains(&f(high_p_4ball_ssh)),
-            "high-pressure 4-ball + SSH must be in [3.5%, 4.5%], got {:.2}%",
+            (0.048..=0.064).contains(&f(high_p_4ball_ssh)),
+            "high-pressure 4-ball + SSH must be ~5.5% ([4.8%, 6.4%]), got {:.2}%",
             f(high_p_4ball_ssh) * 100.0
         );
         assert!(high_p_4ball_ssh_mt >= 100 && high_p_4ball_ssh_d50_60 >= 250);
         assert!(
-            (0.040..=0.052).contains(&f(lv90_hard)),
-            "Lv90 hard-threshold expert must be ~4.5% ([4.0%, 5.2%]), got {:.2}%",
+            (0.038..=0.052).contains(&f(lv90_hard)),
+            "Lv90 hard-threshold expert must stay in [3.8%, 5.2%], got {:.2}%",
             f(lv90_hard) * 100.0
         );
         assert!(
-            (0.030..=0.042).contains(&f(lv90_mt)),
-            "Lv90 MultiTier collectable must be ~3.5% ([3.0%, 4.2%]), got {:.2}%",
+            (0.035..=0.048).contains(&f(lv90_mt)),
+            "Lv90 MultiTier collectable must be ~4.0% ([3.5%, 4.8%]), got {:.2}%",
             f(lv90_mt) * 100.0
         );
         assert!(
@@ -3605,13 +3632,13 @@ mod tests {
             lv80_89_f499
         );
         assert!(
-            (0.030..=0.042).contains(&f(lv100_ssh1_exp)),
-            "Lv100 Expert + SSH=1 must be ~3.5% ([3.0%, 4.2%]), got {:.2}%",
+            (0.040..=0.056).contains(&f(lv100_ssh1_exp)),
+            "Lv100 Expert + SSH=1 must be ~4.6% ([4.0%, 5.6%]), got {:.2}%",
             f(lv100_ssh1_exp) * 100.0
         );
         assert!(
-            f(lv100_ssh1_rob_std) >= 0.012,
-            "Lv100 Expert + SSH=1 + Robust+Sturdy must be >= 1.2%, got {:.2}%",
+            (0.020..=0.032).contains(&f(lv100_ssh1_rob_std)),
+            "Lv100 Expert + SSH=1 + Robust+Sturdy must be ~2.5% ([2.0%, 3.2%]), got {:.2}%",
             f(lv100_ssh1_rob_std) * 100.0
         );
         assert!(lv100_ssh1_req_pos >= 150 && lv100_ssh1_req0 >= 150);

@@ -22,10 +22,8 @@ use std::time::Instant;
 use craft_rl::features_v2::StaticFeatureContextV2;
 use craft_rl::{
     AfterstateNnue, AfterstateStaticContext, PI_TINY_H1_DIM, PI_TINY_H2_DIM, PI_TINY_IN_DIM,
-    PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, action_index, apply_zero_step_free_action,
-    eval_action_1ply_with_max_steps, eval_action_2ply_with_max_steps,
-    eval_state_1ply_best_with_max_steps, features_v2_blocks, filter_legal_actions_into,
-    is_zero_step_free_action, speed_pref_to_lambda,
+    PI_TINY_OUT_DIM, PiTiny, PiTinyGrads, ValuePair, action_index, apply_zero_step_free_action,
+    features_v2_blocks, is_zero_step_free_action, speed_pref_to_lambda,
 };
 use craft_sim::{EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState};
 use rayon::prelude::*;
@@ -36,6 +34,11 @@ use crate::curriculum_v1::{
     sample_curriculum_v1_task_with_boost,
 };
 use crate::rng::FastRng;
+use crate::train_v2_rules::{
+    DEFAULT_DELINEATION_COST_MAX, eval_action_1ply_train, eval_action_2ply_train,
+    eval_state_1ply_best_train, filter_legal_actions_train_with_base,
+    generate_random_start_state_train,
+};
 use crate::universal::perturb_conditions_dirichlet;
 
 /// Configuration for `distill-pi-v2`.
@@ -56,6 +59,8 @@ pub struct DistillPiV2Config {
     pub contested_prob: f32,
     pub random_start_prob: f32,
     pub perturb_prob: f32,
+    #[serde(default = "default_distill_delin_cost")]
+    pub delin_cost_max: f32,
     #[serde(default)]
     pub curriculum_boost: CurriculumBoostConfig,
     pub num_threads: usize,
@@ -63,6 +68,10 @@ pub struct DistillPiV2Config {
     pub init_policy: Option<PathBuf>,
     pub output_path: PathBuf,
     pub metrics_path: Option<PathBuf>,
+}
+
+fn default_distill_delin_cost() -> f32 {
+    DEFAULT_DELINEATION_COST_MAX
 }
 
 impl Default for DistillPiV2Config {
@@ -83,6 +92,7 @@ impl Default for DistillPiV2Config {
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
+            delin_cost_max: DEFAULT_DELINEATION_COST_MAX,
             curriculum_boost: CurriculumBoostConfig::default(),
             num_threads: 8,
             seed: 2027_0101,
@@ -322,7 +332,7 @@ fn sample_distill_task(
         let st = ExpertState::initial(&t.spec);
         let sec_cost = speed_pref_to_lambda(t.step_cost_u) / 2.5;
         let mut leaves = 0u64;
-        let (_, vp) = eval_state_1ply_best_with_max_steps(
+        let (_, vp) = eval_state_1ply_best_train(
             teacher,
             &acc,
             &st,
@@ -331,6 +341,7 @@ fn sample_distill_task(
             sec_cost,
             t.horizon_limit,
             0,
+            false,
             max_steps_u16,
             &mut leaves,
         );
@@ -345,52 +356,8 @@ fn sample_distill_task(
     }
 }
 
-fn generate_random_start_state(
-    task: &CurriculumTaskV1,
-    ctx: &AfterstateStaticContext,
-    rng: &mut FastRng,
-) -> (ExpertState, Option<u16>) {
-    let mut state = ExpertState::initial(&task.spec);
-    let mut h_rem = task.horizon_limit;
-    let target_k = rng.gen_range_i32(1, 16) as usize;
-    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-
-    for _ in 0..target_k {
-        if state.is_terminal(&task.spec) || h_rem == Some(0) {
-            break;
-        }
-        let n = filter_legal_actions_into(&state, &task.spec, ctx, h_rem, false, &mut actions);
-        if n == 0 {
-            break;
-        }
-        let act = actions[rng.gen_usize(n)];
-        let next_st = if is_zero_step_free_action(act) {
-            apply_zero_step_free_action(&state, &task.spec, act)
-        } else {
-            let sr = f32::from(ExpertSim::success_rate(&state, act)) / 100.0;
-            let succ = sr >= 1.0 || rng.next_f32() < sr;
-            let next_cond =
-                task.spec
-                    .conditions
-                    .sample_next_for_action(&state, act, rng.next_f32());
-            ExpertSim::apply_step(&state, &task.spec, act, succ, next_cond).map(|o| o.next_state)
-        };
-        let Some(ns) = next_st else {
-            break;
-        };
-        if ns.is_terminal(&task.spec) {
-            break;
-        }
-        if act.advances_step() {
-            h_rem = h_rem.map(|h| h.saturating_sub(1));
-        }
-        state = ns;
-    }
-
-    (state, h_rem)
-}
-
-/// Collect exact 1-ply / 2-ply Afterstate Q-distillation samples from one self-play game.
+/// Collect exact 1-ply / 2-ply Afterstate Q-distillation samples from one self-play game
+/// under training-only JIT-HS and smooth `c_delin`.
 fn collect_distill_game(
     teacher: &AfterstateNnue,
     cfg: &DistillPiV2Config,
@@ -420,46 +387,44 @@ fn collect_distill_game(
     let temp = cfg.temperature.max(1e-3);
 
     let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
-        generate_random_start_state(&task, &v_ctx, &mut rng)
+        generate_random_start_state_train(&task, &v_ctx, &mut rng)
     } else {
         (ExpertState::initial(spec), task.horizon_limit)
     };
 
-    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
     let mut valid_acts = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut base_acts = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut vps = [ValuePair::default(); EXPERT_ACTION_COUNT];
     let mut q_scores = [0.0f32; EXPERT_ACTION_COUNT];
     let mut steps = 0usize;
     let mut zero_streak = 0u8;
+    let mut just_used_hs = false;
     let mut leaf_evals = 0u64;
 
     while !state.is_terminal(spec) {
         if h_rem == Some(0) || steps >= cfg.max_steps {
             break;
         }
-        let n = filter_legal_actions_into(&state, spec, &v_ctx, h_rem, false, &mut actions);
-        if n == 0 {
-            break;
-        }
-        let mut m = 0usize;
-        for &a in &actions[..n] {
-            if zero_streak >= 2 && is_zero_step_free_action(a) {
-                continue;
-            }
-            valid_acts[m] = a;
-            m += 1;
-        }
+        let (m, base_m) = filter_legal_actions_train_with_base(
+            &state,
+            spec,
+            &v_ctx,
+            h_rem,
+            false,
+            zero_streak,
+            just_used_hs,
+            &mut valid_acts,
+            &mut base_acts,
+        );
         if m == 0 {
             break;
         }
 
         let use_two_ply = m > 1 && rng.next_f32() < cfg.two_ply_prob;
-        let mut best_i = 0usize;
-        let mut best_q = f32::NEG_INFINITY;
-
         for i in 0..m {
             let a = valid_acts[i];
-            let vp = if use_two_ply {
-                eval_action_2ply_with_max_steps(
+            vps[i] = if use_two_ply {
+                eval_action_2ply_train(
                     teacher,
                     &v_acc,
                     &state,
@@ -473,7 +438,7 @@ fn collect_distill_game(
                     &mut leaf_evals,
                 )
             } else {
-                eval_action_1ply_with_max_steps(
+                eval_action_1ply_train(
                     teacher,
                     &v_acc,
                     &state,
@@ -487,7 +452,12 @@ fn collect_distill_game(
                     &mut leaf_evals,
                 )
             };
-            let sc = vp.score(sec_cost);
+        }
+
+        let mut best_i = 0usize;
+        let mut best_q = f32::NEG_INFINITY;
+        for i in 0..m {
+            let sc = vps[i].score(sec_cost);
             q_scores[i] = sc;
             if sc > best_q {
                 best_q = sc;
@@ -495,9 +465,14 @@ fn collect_distill_game(
             }
         }
 
-        // Record non-trivial decision states (m >= 2)
-        if m >= 2 && best_q.is_finite() {
+        // Record non-trivial decision states (`base_m >= 2`): include all `base_acts` in
+        // `legal_mask_bits` while assigning 0.0 probability to JIT-masked actions so PiTiny
+        // explicitly learns to suppress non-JIT HS transitions online as well.
+        if base_m >= 2 && best_q.is_finite() {
             let mut legal_bits = 0u64;
+            for &ba in &base_acts[..base_m] {
+                legal_bits |= 1u64 << action_index(ba);
+            }
             let mut target_probs = [0.0f32; PI_TINY_OUT_DIM];
             let mut sum_e = 0.0f32;
             for i in 0..m {
@@ -537,6 +512,7 @@ fn collect_distill_game(
         steps += 1;
         if is_zero_step_free_action(chosen) {
             zero_streak += 1;
+            just_used_hs = chosen == ExpertAction::HeartAndSoul;
             let Some(ns) = apply_zero_step_free_action(&state, spec, chosen) else {
                 break;
             };
@@ -544,6 +520,7 @@ fn collect_distill_game(
             continue;
         }
         zero_streak = 0;
+        just_used_hs = false;
         if chosen.advances_step() {
             h_rem = h_rem.map(|h| h.saturating_sub(1));
         }

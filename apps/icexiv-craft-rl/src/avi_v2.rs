@@ -22,16 +22,13 @@ use std::time::Instant;
 use craft_rl::features_v2::condition_index_v2;
 use craft_rl::{
     AfterstateActivation, AfterstateBranch, AfterstateFeatureVersion, AfterstateNnue,
-    AfterstateNnueGrads, AfterstateStaticContext, AfterstateV2, BROKEN_TERMINAL_PENALTY_SECONDS,
+    AfterstateNnueGrads, AfterstateStaticContext, BROKEN_TERMINAL_PENALTY_SECONDS,
     NNUE_COND_DUEL_DIM, NNUE_H1_DIM, NNUE_H2_DIM_V21, NNUE_H3_DIM, NNUE_OUT_DIM, SparseFeature,
-    afterstate_feature_blocks, apply_zero_step_free_action, encode_afterstate_dynamic_versioned,
-    eval_action_1ply_with_max_steps, eval_state_1ply_best_with_max_steps,
-    expand_action_afterstates_into, filter_legal_actions_into, is_zero_step_free_action,
-    speed_pref_to_lambda,
+    ValuePair, afterstate_feature_blocks, apply_zero_step_free_action,
+    expand_action_afterstates_into, is_zero_step_free_action, speed_pref_to_lambda,
 };
 use craft_sim::{
-    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertSim, ExpertState,
-    unified_terminal_reward,
+    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertState, unified_terminal_reward,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -41,6 +38,11 @@ use crate::curriculum_v1::{
     sample_curriculum_v1_task_with_boost,
 };
 use crate::rng::FastRng;
+use crate::train_v2_rules::{
+    DEFAULT_DELINEATION_COST_MAX, HS_ACTIVE_COUNTERFACTUAL_PROB, combine_afterstate_sparse,
+    eval_action_1ply_train, eval_state_1ply_best_train, filter_legal_actions_train_into,
+    generate_random_start_state_train, is_hs_cf_eligible, make_hs_active_counterfactual_twin,
+};
 use crate::universal::perturb_conditions_dirichlet;
 
 /// Configuration for pure-CPU AVI training (`train-v2-afterstate`).
@@ -66,6 +68,8 @@ pub struct AviTrainConfig {
     pub contested_prob: f32,
     pub random_start_prob: f32,
     pub perturb_prob: f32,
+    #[serde(default = "default_avi_delin_cost")]
+    pub delin_cost_max: f32,
     #[serde(default)]
     pub curriculum_boost: CurriculumBoostConfig,
     pub grad_clip_norm: f32,
@@ -74,6 +78,10 @@ pub struct AviTrainConfig {
     pub init_weights: Option<PathBuf>,
     pub output_path: PathBuf,
     pub metrics_path: Option<PathBuf>,
+}
+
+fn default_avi_delin_cost() -> f32 {
+    DEFAULT_DELINEATION_COST_MAX
 }
 
 impl Default for AviTrainConfig {
@@ -99,6 +107,7 @@ impl Default for AviTrainConfig {
             contested_prob: 0.60,
             random_start_prob: 0.30,
             perturb_prob: 0.35,
+            delin_cost_max: DEFAULT_DELINEATION_COST_MAX,
             curriculum_boost: CurriculumBoostConfig::default(),
             grad_clip_norm: 5.0,
             num_threads: 8,
@@ -497,6 +506,7 @@ struct RecordedAfterstate {
     duel_cond_idx: u8,
     duel_valid: bool,
     duel_orb_probs: [f32; NNUE_COND_DUEL_DIM],
+    hs_cf_eligible: bool,
 }
 
 struct EpisodeRollout {
@@ -556,7 +566,7 @@ fn sample_avi_task(
         let st = ExpertState::initial(&t.spec);
         let sec_cost = speed_pref_to_lambda(t.step_cost_u) / 2.5;
         let mut leaves = 0u64;
-        let (_, vp) = eval_state_1ply_best_with_max_steps(
+        let (_, vp) = eval_state_1ply_best_train(
             model,
             &acc,
             &st,
@@ -565,6 +575,7 @@ fn sample_avi_task(
             sec_cost,
             t.horizon_limit,
             0,
+            false,
             max_steps_u16,
             &mut leaves,
         );
@@ -581,80 +592,9 @@ fn sample_avi_task(
     }
 }
 
-/// RandomStarts 30%: advance `1..=16` valid semi-random steps from initial state to obtain a
-/// physically reachable mid/endgame starting state (never returning a terminal state).
-fn generate_random_start_state(
-    task: &CurriculumTaskV1,
-    ctx: &AfterstateStaticContext,
-    rng: &mut FastRng,
-) -> (ExpertState, Option<u16>) {
-    let mut state = ExpertState::initial(&task.spec);
-    let mut h_rem = task.horizon_limit;
-    let target_k = rng.gen_range_i32(1, 16) as usize;
-    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-
-    for _ in 0..target_k {
-        if state.is_terminal(&task.spec) || h_rem == Some(0) {
-            break;
-        }
-        let n = filter_legal_actions_into(&state, &task.spec, ctx, h_rem, false, &mut actions);
-        if n == 0 {
-            break;
-        }
-        let act = actions[rng.gen_usize(n)];
-        let next_st = if is_zero_step_free_action(act) {
-            apply_zero_step_free_action(&state, &task.spec, act)
-        } else {
-            let sr = f32::from(ExpertSim::success_rate(&state, act)) / 100.0;
-            let succ = sr >= 1.0 || rng.next_f32() < sr;
-            let next_cond =
-                task.spec
-                    .conditions
-                    .sample_next_for_action(&state, act, rng.next_f32());
-            ExpertSim::apply_step(&state, &task.spec, act, succ, next_cond).map(|o| o.next_state)
-        };
-        let Some(ns) = next_st else {
-            break;
-        };
-        if ns.is_terminal(&task.spec) {
-            break;
-        }
-        if act.advances_step() {
-            h_rem = h_rem.map(|h| h.saturating_sub(1));
-        }
-        state = ns;
-    }
-
-    (state, h_rem)
-}
-
-#[inline]
-fn combine_sparse(
-    feature_version: AfterstateFeatureVersion,
-    ctx: &AfterstateStaticContext,
-    afterstate: &AfterstateV2,
-    spec: &craft_sim::ExpertRecipeSpec,
-    horizon_rem: Option<u16>,
-    max_steps: u16,
-) -> Vec<SparseFeature> {
-    let dyn_f = encode_afterstate_dynamic_versioned(
-        feature_version,
-        afterstate,
-        spec,
-        ctx,
-        horizon_rem,
-        max_steps,
-    );
-    let st_s = ctx.static_features.as_slice();
-    let dy_s = dyn_f.as_slice();
-    let mut out = Vec::with_capacity(st_s.len() + dy_s.len());
-    out.extend_from_slice(st_s);
-    out.extend_from_slice(dy_s);
-    out
-}
-
 /// Run one self-play episode collecting exact `1-ply` Bellman backups and computing reverse `TD(λ)`
-/// targets (with non-greedy off-policy truncation and `MaxSteps` negative terminal penalty).
+/// targets (with non-greedy off-policy truncation, JIT-HS expansion, smooth `c_delin`, and
+/// `MaxSteps` negative terminal penalty).
 fn run_avi_episode(
     model: &AfterstateNnue,
     cfg: &AviTrainConfig,
@@ -676,13 +616,14 @@ fn run_avi_episode(
     let sec_cost = speed_pref_to_lambda(task.step_cost_u) / 2.5;
 
     let (mut state, mut h_rem) = if rng.next_f32() < cfg.random_start_prob {
-        generate_random_start_state(&task, &ctx, &mut rng)
+        generate_random_start_state_train(&task, &ctx, &mut rng)
     } else {
         (ExpertState::initial(spec), task.horizon_limit)
     };
 
     let mut traj: Vec<RecordedAfterstate> = Vec::with_capacity(48);
-    let mut actions = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut valid_cands = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let mut cand_vps = [ValuePair::default(); EXPERT_ACTION_COUNT];
     let mut branches = [AfterstateBranch::Terminal {
         prob: 0.0,
         succeeded: false,
@@ -690,6 +631,7 @@ fn run_avi_episode(
     }; 2];
     let mut steps = 0usize;
     let mut zero_streak = 0u8;
+    let mut just_used_hs = false;
     let mut leaf_evals = 0u64;
     let mut truncated = false;
     let max_steps_u16 = cfg.max_steps.min(u16::MAX as usize).max(1) as u16;
@@ -700,54 +642,49 @@ fn run_avi_episode(
             break;
         }
 
-        // filter_legal_actions_into enforces P0/P1 hazard & dominated-action guardrails
-        // (is_instant_break, is_rng_lethal_gamble, is_unsafe_low_dur_gamble, is_dominated_rl_action)
-        // so 1-ply self-play trajectories never pollute the replay buffer with suicide lines.
-        let n = filter_legal_actions_into(&state, spec, &ctx, h_rem, false, &mut actions);
-        if n == 0 {
+        let valid_len = filter_legal_actions_train_into(
+            &state,
+            spec,
+            &ctx,
+            h_rem,
+            false,
+            zero_streak,
+            just_used_hs,
+            &mut valid_cands,
+        );
+        if valid_len == 0 {
             truncated = true;
             break;
         }
 
-        // Exact 1-ply Afterstate Bellman evaluation for all legal actions (0 orb variance!)
-        let mut greedy_act = actions[0];
-        let mut greedy_vp = craft_rl::ValuePair {
-            v_craft: -1.0,
-            seconds: 1e6,
-        };
-        let mut greedy_score = f32::NEG_INFINITY;
-        let mut valid_cands = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
-        let mut valid_len = 0usize;
-
-        for &a in &actions[..n] {
-            if zero_streak >= 2 && is_zero_step_free_action(a) {
-                continue;
-            }
-            valid_cands[valid_len] = a;
-            valid_len += 1;
-            let vp = eval_action_1ply_with_max_steps(
+        // Exact 1-ply Afterstate Bellman evaluation for all JIT-HS-legal actions (pure score, c_delin = 0)
+        for i in 0..valid_len {
+            cand_vps[i] = eval_action_1ply_train(
                 model,
                 &static_acc,
                 &state,
                 spec,
                 &ctx,
-                a,
+                valid_cands[i],
                 sec_cost,
                 h_rem,
                 zero_streak,
                 max_steps_u16,
                 &mut leaf_evals,
             );
-            let sc = vp.score(sec_cost);
+        }
+
+        let mut greedy_act = valid_cands[0];
+        let mut greedy_vp = cand_vps[0];
+        let mut greedy_score = f32::NEG_INFINITY;
+        for i in 0..valid_len {
+            let a = valid_cands[i];
+            let sc = cand_vps[i].score(sec_cost);
             if sc > greedy_score {
                 greedy_score = sc;
                 greedy_act = a;
-                greedy_vp = vp;
+                greedy_vp = cand_vps[i];
             }
-        }
-        if valid_len == 0 {
-            truncated = true;
-            break;
         }
 
         // Epsilon-greedy action selection
@@ -780,6 +717,7 @@ fn run_avi_episode(
         // 0-step free non-orb-rolling action: do not emit Afterstate, keep orb condition
         if is_zero_step_free_action(chosen) {
             zero_streak += 1;
+            just_used_hs = chosen == ExpertAction::HeartAndSoul;
             let Some(ns) = apply_zero_step_free_action(&state, spec, chosen) else {
                 truncated = true;
                 break;
@@ -789,6 +727,7 @@ fn run_avi_episode(
         }
 
         zero_streak = 0;
+        just_used_hs = false;
         if chosen.advances_step() {
             h_rem = h_rem.map(|h| h.saturating_sub(1));
         }
@@ -819,7 +758,7 @@ fn run_avi_episode(
                 break;
             }
             AfterstateBranch::NonTerminal { afterstate, .. } => {
-                let feats = combine_sparse(
+                let feats = combine_afterstate_sparse(
                     model.feature_version,
                     &ctx,
                     &afterstate,
@@ -844,6 +783,7 @@ fn run_avi_episode(
                     duel_cond_idx: condition_index_v2(next_st.condition) as u8,
                     duel_valid: orb_len >= 2,
                     duel_orb_probs,
+                    hs_cf_eligible: is_hs_cf_eligible(&afterstate),
                 });
                 state = next_st;
             }
@@ -897,10 +837,27 @@ fn run_avi_episode(
                 g_s = (1.0 - lambda) * rec.next_b_s + lambda * (rec.dt_after + g_s);
             }
 
+            let tv = g_v.clamp(0.0, 1.0);
+            let ts = g_s.clamp(1.0, 180.0);
+            if rec.hs_cf_eligible
+                && rng.next_f32() < HS_ACTIVE_COUNTERFACTUAL_PROB
+                && let Some(twin_feats) =
+                    make_hs_active_counterfactual_twin(model.feature_version, &rec.features)
+            {
+                samples.push(AviSample {
+                    features: twin_feats,
+                    target_v: tv,
+                    target_s: ts,
+                    duel_cond_idx: rec.duel_cond_idx,
+                    duel_valid: false,
+                    duel_next_b_v: 0.0,
+                    duel_orb_probs: [0.0; NNUE_COND_DUEL_DIM],
+                });
+            }
             samples.push(AviSample {
                 features: rec.features,
-                target_v: g_v.clamp(0.0, 1.0),
-                target_s: g_s.clamp(1.0, 180.0),
+                target_v: tv,
+                target_s: ts,
                 duel_cond_idx: rec.duel_cond_idx,
                 duel_valid: rec.duel_valid && rec.has_next_b_v,
                 duel_next_b_v: rec.next_b_v.clamp(0.0, 1.0),
